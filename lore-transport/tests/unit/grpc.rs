@@ -1,19 +1,23 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
 use std::net::SocketAddr;
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use bytes::Bytes;
+use futures::StreamExt;
 use lore_base::error::AddressNotFound;
 use lore_base::types::Hash;
 use lore_transport::error::ProtocolError;
 use lore_transport::error::branch_push_error;
+use lore_transport::error::repository_rename_error;
 use tokio_stream::wrappers::TcpListenerStream;
 use tonic::Status;
 use tonic::service::Routes;
 use tower::ServiceBuilder;
 
 mod environment_client;
+mod repository_client;
 mod revision_client;
 mod storage_client;
 
@@ -35,15 +39,61 @@ fn test_connection() -> GRPCConnection {
 /// Serves `routes` on a loopback listener for the rest of the test, and returns the listener's
 /// address.
 pub(crate) async fn serve_on_loopback(routes: Routes) -> SocketAddr {
+    serve_counting_connections(routes).await.0
+}
+
+/// Serves `routes` as [`serve_on_loopback`] does, and returns the listener's address and the
+/// number of connections it has accepted.
+pub(crate) async fn serve_counting_connections(routes: Routes) -> (SocketAddr, Arc<AtomicUsize>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind a loopback listener");
     let address = listener.local_addr().expect("the listener's address");
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let counted = accepted.clone();
+    let incoming = TcpListenerStream::new(listener).inspect(move |_| {
+        counted.fetch_add(1, Ordering::AcqRel);
+    });
     lore_base::lore_spawn!(
         tonic::transport::Server::builder()
             .add_routes(routes)
-            .serve_with_incoming(TcpListenerStream::new(listener))
+            .serve_with_incoming(incoming)
     );
+    (address, accepted)
+}
+
+/// Forwards each connection to `backend`, and cuts the first once `cut` is notified.
+pub(crate) async fn cutting_proxy(
+    backend: SocketAddr,
+    cut: Arc<tokio::sync::Notify>,
+) -> SocketAddr {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind a loopback listener");
+    let address = listener.local_addr().expect("the listener's address");
+    lore_base::lore_spawn!(async move {
+        let mut cut = Some(cut);
+        while let Ok((mut inbound, _)) = listener.accept().await {
+            let mut outbound = tokio::net::TcpStream::connect(backend)
+                .await
+                .expect("reach the backend");
+            let cut = cut.take();
+            lore_base::lore_spawn!(async move {
+                let forward = tokio::io::copy_bidirectional(&mut inbound, &mut outbound);
+                match cut {
+                    Some(cut) => {
+                        tokio::select! {
+                            _ = forward => {}
+                            () = cut.notified() => {}
+                        }
+                    }
+                    None => {
+                        let _ = forward.await;
+                    }
+                }
+            });
+        }
+    });
     address
 }
 
@@ -351,6 +401,69 @@ fn an_unmarked_refusal_of_a_branch_push_is_internal() {
     let refused = branch_push_error(Status::failed_precondition("refused by a hook"));
 
     assert!(refused.is_internal(), "{refused:?}");
+}
+
+fn rename_error(status: Status) -> lore_transport::error::RepositoryRenameError {
+    repository_rename_error(status, lore_base::types::RepositoryId::default())
+}
+
+/// A remote without the rename RPC, or whose registry has no rename, answers `UNIMPLEMENTED`,
+/// which is `NotSupported`.
+#[test]
+fn an_unimplemented_rename_is_not_supported() {
+    let error = rename_error(Status::unimplemented("no rename"));
+
+    assert!(error.is_not_supported(), "{error:?}");
+}
+
+/// A name the remote refuses is `InvalidArguments`.
+#[test]
+fn a_refused_name_is_invalid_arguments() {
+    let error = rename_error(Status::invalid_argument("the name is reserved"));
+
+    assert!(error.is_invalid_arguments(), "{error:?}");
+}
+
+/// A rename the remote can have stopped after its checks passed, `ABORTED` for a concurrent
+/// change, `INTERNAL` for a failed store write, and `CANCELLED` or `DEADLINE_EXCEEDED` for a
+/// stopped handler, is `RepositoryRenameIncomplete`, naming the repository by its ID.
+#[test]
+fn a_rename_stopped_after_its_checks_is_incomplete() {
+    let id = lore_base::types::RepositoryId::from([7; 16]);
+    for status in [
+        Status::aborted("the name changed"),
+        Status::internal("store write failed"),
+        Status::cancelled("handler timeout"),
+        Status::deadline_exceeded("deadline"),
+    ] {
+        let error = repository_rename_error(status, id);
+
+        assert!(
+            matches!(
+                &error,
+                lore_transport::error::RepositoryRenameError::RepositoryRenameIncomplete(incomplete)
+                    if incomplete.repository == id.to_string()
+            ),
+            "{error:?}"
+        );
+    }
+}
+
+/// A rename refused before any change maps as any call's refusal does.
+#[test]
+fn a_refused_rename_maps_as_any_call() {
+    let missing = rename_error(Status::not_found("no such repository"));
+    let denied = rename_error(Status::permission_denied("not an administrator"));
+    let held = rename_error(Status::already_exists("name held by another repository"));
+    let unavailable = rename_error(Status::unavailable("restarting"));
+
+    assert!(
+        missing.is_not_found()
+            && denied.is_not_authorized()
+            && held.is_already_exists()
+            && unavailable.is_disconnected(),
+        "{missing:?}; {denied:?}; {held:?}; {unavailable:?}"
+    );
 }
 
 /// Details of any other length are not guessed at.

@@ -23,9 +23,7 @@ use crate::errors::PayloadNotFound;
 use crate::errors::SlowDown;
 use crate::errors::WriteRequired;
 use crate::event;
-use crate::event::EventError;
 use crate::immutable;
-use crate::interface::LoreError;
 use crate::lore::Address;
 use crate::lore::Context;
 use crate::lore::Hash;
@@ -35,7 +33,12 @@ use crate::metadata::store_binary_payload;
 use crate::repository;
 use crate::repository::RepositoryContext;
 
-/// Keys that cannot be modified or removed via the metadata API.
+/// The key holding the extensions whose files are unmergeable, a comma-separated list that
+/// [`UnmergeableExtensions`](crate::unmergeable::UnmergeableExtensions) parses. Absent or empty,
+/// no extension is unmergeable.
+pub const UNMERGEABLE: &str = "unmergeable";
+
+/// Keys that cannot be added, modified or removed via the metadata API.
 pub const READ_ONLY_KEYS: &[&str] = &[
     repository::NAME,
     repository::DEFAULT_BRANCH,
@@ -44,8 +47,8 @@ pub const READ_ONLY_KEYS: &[&str] = &[
     repository::CREATED,
 ];
 
-/// All built-in keys. These cannot be removed via clear, but `description` can be overwritten
-/// via set.
+/// All built-in keys. These cannot be removed via clear, but `description` and [`UNMERGEABLE`]
+/// can be overwritten via set.
 pub const BUILT_IN_KEYS: &[&str] = &[
     repository::NAME,
     repository::DESCRIPTION,
@@ -53,6 +56,7 @@ pub const BUILT_IN_KEYS: &[&str] = &[
     repository::DEFAULT_BRANCH_NAME,
     repository::CREATOR,
     repository::CREATED,
+    UNMERGEABLE,
 ];
 
 #[error_set]
@@ -75,19 +79,6 @@ pub enum RepositoryMetadataError {
     NotAuthorized,
     NotSupported,
     FileNotFound,
-}
-
-impl EventError for RepositoryMetadataError {
-    fn translated(&self) -> LoreError {
-        match self {
-            RepositoryMetadataError::Disconnected(_) => LoreError::Connection,
-            _ => LoreError::Internal,
-        }
-    }
-
-    fn inner(&self) -> String {
-        self.to_string()
-    }
 }
 
 fn is_read_only_key(key: &str) -> bool {
@@ -231,6 +222,22 @@ async fn commit_metadata_hash(
     Ok(())
 }
 
+/// The repository's metadata, read as [`fetch_metadata_hash`] finds it, or `None` where the
+/// repository holds none.
+pub(crate) async fn load(
+    repo: Arc<RepositoryContext>,
+    local: bool,
+) -> Result<Option<Metadata>, RepositoryMetadataError> {
+    let hash = fetch_metadata_hash(repo.clone(), local).await?;
+    if hash.is_zero() {
+        return Ok(None);
+    }
+    Metadata::deserialize(repo, hash)
+        .await
+        .forward::<RepositoryMetadataError>("deserializing repository metadata")
+        .map(Some)
+}
+
 /// Retrieve repository metadata. If `key` is provided, emits only that key's value. If `key`
 /// is `None`, emits all metadata entries.
 ///
@@ -240,14 +247,9 @@ pub(crate) async fn get(
     key: Option<&str>,
     local: bool,
 ) -> Result<(), RepositoryMetadataError> {
-    let hash = fetch_metadata_hash(repo.clone(), local).await?;
-    if hash.is_zero() {
+    let Some(metadata) = load(repo, local).await? else {
         return Ok(());
-    }
-
-    let metadata = Metadata::deserialize(repo, hash)
-        .await
-        .forward::<RepositoryMetadataError>("deserializing repository metadata")?;
+    };
 
     if let Some(key) = key {
         event::metadata::send_keyed(&metadata, key);

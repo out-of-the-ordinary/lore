@@ -68,24 +68,28 @@ use crate::fs::fuse::inode::Name;
 use crate::fs::fuse::inode::NewChild;
 use crate::fs::fuse::inode::ROOT_INO;
 use crate::fs::fuse::inode::claim_once;
+use crate::fs::fuse::inode::listed;
 use crate::fs::fuse::inode_number::Identity;
 use crate::fs::fuse::inode_number::IdentityKind;
 use crate::fs::fuse::inode_number::derive_inode_number;
 use crate::fs::fuse::listing::Hit;
+use crate::fs::fuse::listing::LeftOut;
 use crate::fs::fuse::listing::Listing;
 use crate::fs::fuse::listing::ListingEntry;
 use crate::fs::fuse::listing::NO_DIR;
+use crate::fs::fuse::listing::Undecided;
 use crate::fs::fuse::listing::entry_flags;
 use crate::fs::fuse::listing::holds_local;
 use crate::fs::fuse::listing::is_representable;
 use crate::fs::fuse::listing_cache::LISTING_BLOCK_BYTES;
 use crate::fs::fuse::listing_cache::LISTING_CACHE_BYTES;
 use crate::fs::fuse::listing_cache::ListingCache;
+use crate::fs::fuse::listing_cache::ListingKey;
 use crate::fs::fuse::local_tree::LocalEntry;
 use crate::fs::fuse::local_tree::LocalKind;
 use crate::fs::fuse::local_tree::LocalTree;
+use crate::fs::fuse::notifications::Invalidations;
 use crate::fs::fuse::notifications::NotificationQueue;
-use crate::fs::fuse::prefetch::PrefetchTracker;
 use crate::fs::fuse::read::FETCH_DEADLINE;
 use crate::fs::fuse::read::RecentMisses;
 use crate::fs::fuse::read::note_read;
@@ -104,7 +108,10 @@ use crate::fs::fuse::view::filter_states_to_u8;
 use crate::fs::fuse::view::view_line;
 use crate::fs::fuse::write::LocalFiles;
 use crate::fs::fuse::write::would_fetch;
+use crate::fs::hold;
 use crate::fs::hold::SwapHook;
+use crate::fs::linked::LinkedStates;
+use crate::fs::prefetch::PrefetchTasks;
 use crate::global::external_dir::WRITE_DIR;
 use crate::hash::hash_string;
 use crate::lore_warn;
@@ -151,13 +158,43 @@ struct DirHandle {
     view: Option<StreamView>,
 }
 
+/// What a READDIR at offset 0 finds before it awaits anything ([`FuseFilesystem::open_listing`]).
+enum Opened {
+    /// The view the READDIR serves: the cached listing with every answer it needs recorded.
+    View(StreamView),
+    /// What the READDIR still has to build or decide ([`FuseFilesystem::stream_cold`]).
+    Cold(Cold),
+}
+
+/// A READDIR's listing still to build or decide: the cached listing where it has a row to decide,
+/// with what the READDIR read before the listing: the pin, and the directory inode's [`listed`]
+/// byte where the view can leave a row to what lies below it, `None` under any other.
+struct Cold {
+    cached: Option<Arc<Listing>>,
+    pinned: Pinned,
+    listed: Option<u8>,
+}
+
+/// What serving the kernel `listing` records on its directory's inode ([`InodeEntry::listed`]),
+/// `recorded` saying whether every answer decided for it was recorded.
+fn listed_bits(listing: &Listing, recorded: bool) -> u8 {
+    let undecided = if listing.leaves_any_below() {
+        listed::UNDECIDED
+    } else {
+        0
+    };
+    undecided | if recorded { 0 } else { listed::UNRECORDED }
+}
+
 /// A directory stream's view: the listing its first READDIR read, with the swap count and the
-/// settle log's epoch read before it. Positions past `.` and `..` index the listing.
+/// settle log's epoch read before it, and the rows it leaves out as a plain instance doesn't
+/// create them ([`Listing::left_out`]). Positions past `.` and `..` index the listing.
 #[derive(Clone)]
 struct StreamView {
     listing: Arc<Listing>,
     swaps: u64,
     settles: u64,
+    unlisted: LeftOut,
 }
 
 /// What a request read before it resolved a name: the swap count, and the settle log's epoch
@@ -173,19 +210,25 @@ pub(crate) struct Pinned {
 enum Slot {
     /// The listing's entry at this index.
     Listed(usize),
-    /// A view-excluded entry, which READDIR does not report.
+    /// A view-excluded entry, or a directory a plain instance doesn't create, which READDIR does
+    /// not report.
     Hidden,
     End,
 }
 
 impl StreamView {
+    #[inline]
     fn slot(&self, position: u64) -> Slot {
         match position
             .checked_sub(2)
             .and_then(|index| usize::try_from(index).ok())
         {
             Some(index) if index < self.listing.len() => {
-                if self.listing.entry(index).flags & entry_flags::VIEW_EXCLUDED != 0 {
+                let flags = self.listing.entry(index).flags;
+                if flags & entry_flags::VIEW_EXCLUDED != 0
+                    || (flags & entry_flags::UNDECIDED != 0
+                        && self.unlisted.holds(&self.listing, index))
+                {
                     Slot::Hidden
                 } else {
                     Slot::Listed(index)
@@ -251,9 +294,12 @@ pub struct FuseFilesystem {
     /// The deletion list of a writable provider, kept open for appending.
     deletions: Option<DeletionList>,
     /// Background warm-ups a clone started.
-    pub(super) prefetch: PrefetchTracker,
-    /// Listing builds in flight by directory node.
-    listing_builds: DashMap<NodeID, Arc<ListingBuild>>,
+    pub(super) prefetch: PrefetchTasks,
+    /// Listing builds in flight by directory.
+    listing_builds: DashMap<ListingKey, Arc<ListingBuild>>,
+    /// The linked states the links this mount serves entered, which serve each link's content
+    /// (ADR-00036).
+    linked: LinkedStates,
     listings_built: AtomicU64,
     /// Whether a swap has published a revision; until one does, a swap onto an empty mount
     /// installs its State whole.
@@ -595,13 +641,13 @@ type ListingBuild = tokio::sync::OnceCell<Result<Arc<Listing>, Errno>>;
 /// whether the build completed or its caller was cancelled, it removes the build once no caller
 /// holds it.
 struct BuildShare<'a> {
-    builds: &'a DashMap<NodeID, Arc<ListingBuild>>,
-    key: NodeID,
+    builds: &'a DashMap<ListingKey, Arc<ListingBuild>>,
+    key: ListingKey,
     build: ManuallyDrop<Arc<ListingBuild>>,
 }
 
 impl<'a> BuildShare<'a> {
-    fn join(builds: &'a DashMap<NodeID, Arc<ListingBuild>>, key: NodeID) -> Self {
+    fn join(builds: &'a DashMap<ListingKey, Arc<ListingBuild>>, key: ListingKey) -> Self {
         // The entry guard lives for this statement only, inserting at most an empty cell.
         #[allow(clippy::disallowed_methods)]
         let build = builds.entry(key).or_default().clone();
@@ -640,8 +686,9 @@ async fn claim_provider_stores(
 /// The context every provider read goes through: without command locks, holding the provider's
 /// claims on its stores, so work done through it keeps them until it ends, over the provider's
 /// own remote, so content stored on the remote alone stays readable after a command run offline
-/// built or published it, and caching whatever it fetches whatever `repository` says, so content
-/// once served stays readable offline.
+/// built or published it, caching whatever it fetches whatever `repository` says, so content
+/// once served stays readable offline, and writing files through temporary files whatever
+/// `repository` writes.
 fn provider_context(
     repository: &RepositoryContext,
     stores: Option<&Arc<StoreHold>>,
@@ -652,6 +699,7 @@ fn provider_context(
         .with_shared_remote(remote)
         .with_shared_store_hold(stores.cloned());
     provider.set_disable_cache(false);
+    provider.set_write_in_place(false);
     Arc::new(provider)
 }
 
@@ -721,17 +769,24 @@ fn read_local_changes(
 
 /// `revision` loaded afresh under `repository`, with each path of `deleted` it holds detached and
 /// every entry of `local` added but those at or below a link, as [`FuseFilesystem::new_writable`]
-/// describes. Each directory holding local entries has its children read once, into an index by
-/// name hash, so a directory of `n` entries costs `O(n log n)`; nothing else is read, so a State
-/// with no local changes loads no block.
+/// describes. Where `staged`, the instance's staged state, is given, each link it holds is served
+/// as it holds it, and a link of `revision` it holds none of is taken away before the entries of
+/// `local` are added ([`take_away_unstaged_links`], [`place_staged_links`]). Each directory
+/// holding local entries has its children read once, into an index by name hash, so a directory
+/// of `n` entries costs `O(n log n)`; nothing else is read, so a State with no local changes and
+/// no staged state loads no block.
 async fn local_state(
     repository: &Arc<RepositoryContext>,
     revision: &State,
+    staged: Option<&Arc<State>>,
     deleted: Vec<RelativePath>,
     local: &LocalTree,
 ) -> Result<Arc<State>, StateError> {
     let state = fresh_state(repository, revision.revision()).await?;
     apply_deletions(&state, repository, deleted, local).await?;
+    if let Some(staged) = staged {
+        take_away_unstaged_links(&state, repository, revision, staged).await?;
+    }
     let mut held: Vec<(u64, NodeID, Node)> = Vec::new();
     let mut pending = vec![(local.top(), ROOT_NODE, false)];
     while let Some((entries, parent, added)) = pending.pop() {
@@ -760,7 +815,112 @@ async fn local_state(
             }
         }
     }
+    if let Some(staged) = staged {
+        let placing: crate::BoxFuture<'_, _> =
+            Box::pin(place_staged_links(&state, repository, staged));
+        placing.await?;
+    }
     Ok(state)
+}
+
+/// The instance's staged state, where it holds changes over `revision`, read as a command reads
+/// it; `None` where none does, or where it cannot be read, which leaves the links `revision`
+/// holds served.
+async fn staged_over(repository: &Arc<RepositoryContext>, revision: &State) -> Option<Arc<State>> {
+    let staged = crate::instance::load_staged_revision(repository)
+        .await
+        .ok()
+        .flatten()
+        .filter(|&staged| staged != revision.revision())?;
+    match State::deserialize_staged(repository.clone(), staged, revision.revision()).await {
+        Ok(staged) => Some(staged),
+        Err(error) => {
+            lore_warn!(
+                "FUSE serves each link at the current revision's pin: the staged state cannot be \
+                 read: {error}"
+            );
+            None
+        }
+    }
+}
+
+/// Takes away from `state` each link of `revision` that `staged` holds no link at, as a staged
+/// `lore link remove` leaves it, so the local entries added after it are added there.
+async fn take_away_unstaged_links(
+    state: &Arc<State>,
+    repository: &Arc<RepositoryContext>,
+    revision: &State,
+    staged: &Arc<State>,
+) -> Result<(), StateError> {
+    for reference in revision.link_list(repository.clone()).await? {
+        let path = revision
+            .node_path(repository.clone(), reference.local_node())
+            .await?;
+        let path = RelativePath::new_from_initial_path(&path)
+            .forward::<StateError>("Parsing the path of a link")?;
+        let kept = node_at_path(staged, repository, path.as_str())
+            .await?
+            .is_some_and(|(_, node)| node.is_link() && !node.is_staged_delete());
+        if !kept {
+            place_link_at(state, repository, &path, None).await?;
+        }
+    }
+    Ok(())
+}
+
+/// Places in `state` each link `staged` holds, as it holds it, unless `state` holds it so already,
+/// or holds a local change at its path, which stays, with a warning that the link is not served.
+/// One resolver reads `state`'s paths for every link: placing a link detaches what stood at its
+/// path and attaches a node, which a resolver allows.
+///
+/// Cold: once per mount, and boxed and erased where it is awaited. Inline, the hold's resolver it
+/// awaits, nested in each caller's future, overflows the check that the future is `Send`.
+async fn place_staged_links(
+    state: &Arc<State>,
+    repository: &Arc<RepositoryContext>,
+    staged: &Arc<State>,
+) -> Result<(), StateError> {
+    let mut paths = hold::Resolver::new((repository, state));
+    for reference in staged.link_list(repository.clone()).await? {
+        let node_id = reference.local_node();
+        let node = staged.node(repository.clone(), node_id).await?;
+        if !node.is_link() || node.is_staged_delete() {
+            continue;
+        }
+        let path = staged.node_path(repository.clone(), node_id).await?;
+        let path = RelativePath::new_from_initial_path(&path)
+            .forward::<StateError>("Parsing the path of a link")?;
+        if paths.holds_link(&path, &node).await? {
+            continue;
+        }
+        if paths.replaced_by_link(&path).await?.is_some() {
+            lore_warn!("FUSE does not serve the link at '{path}': local changes stand there");
+            continue;
+        }
+        place_link_at(state, repository, &path, Some(&node)).await?;
+    }
+    Ok(())
+}
+
+/// [`hold::place_link`] at `path` of `state`, where the directory leading to it stands.
+async fn place_link_at(
+    state: &Arc<State>,
+    repository: &Arc<RepositoryContext>,
+    path: &RelativePath,
+    link: Option<&Node>,
+) -> Result<(), StateError> {
+    let parent = path.parent_path();
+    let parent = match parent.is_empty() {
+        true => Some(ROOT_NODE),
+        false => node_at_path(state, repository, parent.as_str())
+            .await?
+            .filter(|(_, node)| node.is_directory())
+            .map(|(id, _)| id),
+    };
+    if let Some(parent) = parent {
+        hold::place_link((repository, state), parent, path.name(), link).await?;
+    }
+    Ok(())
 }
 
 /// Detaches each path of `deleted` that `state` holds, but for a link, and for one `local`
@@ -781,10 +941,9 @@ async fn apply_deletions(
         if has_ancestor_in(&detached, path) {
             continue;
         }
-        let Some(node_id) = node_at_path(state, repository, path).await? else {
+        let Some((node_id, node)) = node_at_path(state, repository, path).await? else {
             continue;
         };
-        let node = state.node(repository.clone(), node_id).await?;
         if node.is_link()
             || local
                 .find(path)
@@ -821,13 +980,14 @@ fn has_ancestor_in(sorted: &[&str], path: &str) -> bool {
     false
 }
 
-/// The node at `path` in `state`; `None` where there is none, or where the path passes through
-/// a file or a linked repository.
+/// The node at `path` in `state`, with its ID; `None` where there is none, or where the path
+/// passes through a file or a link, below which [`State::find_subnode`] finds nothing. Reads the
+/// last node alone.
 pub(crate) async fn node_at_path(
     state: &State,
     repository: &Arc<RepositoryContext>,
     path: &str,
-) -> Result<Option<NodeID>, StateError> {
+) -> Result<Option<(NodeID, Node)>, StateError> {
     let mut node_id = ROOT_NODE;
     for name in path.split('/') {
         match state
@@ -839,7 +999,10 @@ pub(crate) async fn node_at_path(
             Err(error) => return Err(error),
         }
     }
-    Ok(Some(node_id))
+    Ok(Some((
+        node_id,
+        state.node(repository.clone(), node_id).await?,
+    )))
 }
 
 /// Renames `node_id` to `name` where its stored name differs from it byte-wise, as a case-only
@@ -968,7 +1131,11 @@ impl FuseFilesystem {
     /// of the same path. A tracked file under `write/` stays its node, modified, even where it
     /// is also listed as deleted; a tracked directory under `write/` keeps its node and tracked
     /// children. A link stays as the revision holds it, whatever the deletion list or `write/`
-    /// holds at or below it, as no write changes a link. Writes change the State and `write/`
+    /// holds at or below it, as no write changes a link, unless the staged state holds it
+    /// otherwise: a link it removes is taken away, and one it adds or moves to another pin is
+    /// served at that pin (ADR-00036), as a command changing a link on the mount serves it. One
+    /// added where local changes stand leaves them served, and the mount warns. Writes change
+    /// the State and `write/`
     /// (`write.rs`), and lore reads them through the diff of the State (`operation.rs`).
     pub async fn new_writable(
         repository: Arc<RepositoryContext>,
@@ -994,14 +1161,11 @@ impl FuseFilesystem {
             lore_base::lore_spawn_blocking!(move || read_local_changes(&external))
                 .await
                 .internal("reading the local changes")??;
-        let state = local_state(
-            &provider_context(&repository, stores.as_ref(), &remote),
-            &revision,
-            deleted,
-            &local,
-        )
-        .await
-        .forward_any::<FuseProviderError>("building the filesystem State")?;
+        let provider = provider_context(&repository, stores.as_ref(), &remote);
+        let staged = staged_over(&provider, &revision).await;
+        let state = local_state(&provider, &revision, staged.as_ref(), deleted, &local)
+            .await
+            .forward_any::<FuseProviderError>("building the filesystem State")?;
         let write = external_dir.join(WRITE_DIR);
         let local = lore_base::lore_spawn_blocking!(move || LocalFiles::open(&write))
             .await
@@ -1099,8 +1263,9 @@ impl FuseFilesystem {
             swap_plan: tokio::sync::Mutex::new(SwapPlan::default()),
             local,
             deletions,
-            prefetch: PrefetchTracker::default(),
+            prefetch: PrefetchTasks::default(),
             listing_builds: DashMap::new(),
+            linked: LinkedStates::default(),
             listings_built: AtomicU64::new(0),
             published: AtomicBool::new(false),
             swaps: AtomicU64::new(0),
@@ -1244,7 +1409,7 @@ impl FuseFilesystem {
         if deleted.is_empty() && local.top().is_empty() {
             return load_revision(&repository, revision.revision()).await;
         }
-        local_state(&repository, revision, deleted, &local)
+        local_state(&repository, revision, None, deleted, &local)
             .await
             .forward_any::<FuseProviderError>("building the filesystem State")
     }
@@ -1542,45 +1707,274 @@ impl FuseFilesystem {
             .await
     }
 
-    /// The current listing of directory `dir_ino`: the cached one where its directory is
-    /// unchanged since the build, else a fresh build.
-    pub async fn listing_for(&self, served: &Served, dir_ino: u64) -> Result<Arc<Listing>, Errno> {
+    /// The current listing of directory `dir_ino`, with the rows READDIR leaves out of it
+    /// ([`Listing::left_out`]): the cached one where its directory is unchanged since the build,
+    /// else a fresh build.
+    #[cfg(feature = "test-util")]
+    pub async fn listing_for(
+        &self,
+        served: &Served,
+        dir_ino: u64,
+    ) -> Result<(Arc<Listing>, Result<LeftOut, Undecided>), Errno> {
         if let Some(listing) = self.cached_listing(served, dir_ino)? {
-            return Ok(listing);
+            let left_out = listing.left_out();
+            if !matches!(left_out, Err(Undecided::Outdated)) {
+                return Ok((listing, left_out));
+            }
         }
-        let (node, filter) = self.dir_node(dir_ino)?;
+        let listing = self.build_listed(served, dir_ino).await?;
+        let left_out = listing.left_out();
+        Ok((listing, left_out))
+    }
+
+    /// A fresh build of the listing of directory `dir_ino`, the cold path of
+    /// [`Self::listing_for`].
+    async fn build_listed(&self, served: &Served, dir_ino: u64) -> Result<Arc<Listing>, Errno> {
+        let (key, filter) = self.listed_dir(served, dir_ino).await?;
         let path = self.dir_path(dir_ino)?;
-        let stale = served.listings.get(node);
-        self.scoped(self.build_listing(served, node, filter, &path, stale.as_ref()))
+        let stale = served.listings.get(key);
+        self.scoped(self.build_listing(served, key, filter, &path, stale.as_ref()))
             .await
     }
 
-    /// The node and view state of directory inode `ino`; `ENOTDIR` for a file or symlink.
+    /// Forgets, in the listing of each parent of `cleared`, the directories a commit settled, the
+    /// answer recorded of whether a plain instance creates that directory, and drops the kernel's
+    /// listing of each parent that leaves it to what lies below it, as the commit may change that
+    /// answer: with no listing of the parent cached, where the kernel was served it with a row left
+    /// to what lies below it. Counts a write in each parent's inode ([`InodeTable::relist`]).
+    /// Reads the inode table and the cached listings alone, and nothing under a view that leaves
+    /// no row to what lies below it ([`ServedCell::decides`]).
+    pub(crate) fn relist_committed(&self, cleared: &[(NodeID, RelativePath)]) {
+        if !self.served.decides() {
+            return;
+        }
+        let served = self.served.load();
+        let mut relisted = Invalidations::default();
+        for (node, dir) in cleared {
+            let (Some(name), Some(parent)) = (
+                dir.as_str().rsplit('/').next(),
+                self.live_inode(&dir.parent_path()),
+            ) else {
+                continue;
+            };
+            if let Ok((parent_node, _)) = self.dir_node(parent)
+                && self.inodes.relist(
+                    parent,
+                    served
+                        .listings
+                        .forget_undecided(parent_node, *node, hash_string(name)),
+                )
+            {
+                relisted.inodes.push(parent);
+            }
+        }
+        relisted.inodes.sort_unstable();
+        relisted.inodes.dedup();
+        if !relisted.inodes.is_empty()
+            && let Some(queue) = self.notifications()
+        {
+            queue.post(relisted);
+        }
+    }
+
+    /// Forgets each answer recorded that a plain instance doesn't create a directory at or
+    /// above `dir`, the directory inode a write through the mount lands in, and drops the
+    /// kernel's listing of that directory's parent, so the next READDIR lists it, as a plain
+    /// instance creates the directories above what it writes, counting a write in the inode of
+    /// each directory above `dir` ([`InodeTable::relist`]). Reads the inode table and the cached
+    /// listings alone, and nothing under a view that leaves no row to what lies below it
+    /// ([`ServedCell::decides`]).
+    pub(crate) fn show_written(&self, dir: u64) {
+        if !self.served.decides() {
+            return;
+        }
+        let served = self.served.load();
+        let mut shown = Invalidations::default();
+        let mut ino = dir;
+        while ino != ROOT_INO {
+            let Some((node, parent, name_hash)) =
+                self.inodes.get(ino).and_then(|entry| match entry.kind {
+                    InodeKind::Dir { node, .. } => Some((node, entry.parent, entry.name_hash)),
+                    _ => None,
+                })
+            else {
+                break;
+            };
+            if let Ok((parent_node, _)) = self.dir_node(parent)
+                && self.inodes.relist(
+                    parent,
+                    served.listings.forget_hidden(parent_node, node, name_hash),
+                )
+            {
+                shown.inodes.push(parent);
+            }
+            ino = parent;
+        }
+        if !shown.inodes.is_empty()
+            && let Some(queue) = self.notifications()
+        {
+            queue.post(shown);
+        }
+    }
+
+    /// The node and view state of directory inode `ino` in the filesystem State; `ENOTDIR` for a
+    /// file or symlink, and `EROFS` for a directory a link serves, which that State does not hold.
     pub(crate) fn dir_node(&self, ino: u64) -> Result<(NodeID, FilterStates), Errno> {
         self.dir_of(ino, false)
     }
 
-    /// [`Self::dir_node`] of a directory a write changes: `EROFS` for a link.
+    /// [`Self::dir_node`] of a directory a write changes: `EROFS` for a link too.
     pub(crate) fn dir_to_change(&self, ino: u64) -> Result<(NodeID, FilterStates), Errno> {
         self.dir_of(ino, true)
     }
 
     /// [`Self::dir_node`], refusing a link with `EROFS` where `to_change`.
     fn dir_of(&self, ino: u64, to_change: bool) -> Result<(NodeID, FilterStates), Errno> {
+        let dir = self.dir_key(ino)?;
+        if dir.key.source != 0 || (to_change && dir.read_only) {
+            return Err(Errno::EROFS);
+        }
+        Ok((dir.key.node, dir.filter))
+    }
+
+    /// Directory inode `ino` as its listing is read: the State and node it is listed from, its
+    /// view state, and whether it is a link not yet entered or read-only; `ENOTDIR` for a file or
+    /// symlink.
+    fn dir_key(&self, ino: u64) -> Result<ListedDir, Errno> {
         if ino == ROOT_INO {
-            return Ok((ROOT_NODE, FilterStates::ROOT));
+            return Ok(ListedDir {
+                key: ROOT_NODE.into(),
+                filter: FilterStates::ROOT,
+                unentered: false,
+                read_only: false,
+            });
         }
         let entry = self.inodes.get(ino).ok_or(Errno::ENOENT)?;
         match entry.kind {
-            InodeKind::Dir { link: true, .. } if to_change => Err(Errno::EROFS),
             InodeKind::Dir {
                 node,
                 filter_state,
                 view_line,
+                link,
+                entered,
+                source,
                 ..
-            } => Ok((node, filter_states_from_packed(filter_state, view_line))),
+            } => Ok(ListedDir {
+                key: ListingKey { source, node },
+                filter: filter_states_from_packed(filter_state, view_line),
+                unentered: link && !entered,
+                read_only: link || source != 0,
+            }),
             InodeKind::File { .. } | InodeKind::Symlink => Err(Errno::ENOTDIR),
         }
+    }
+
+    /// The listing key and view state of directory inode `ino`, a link entered first where it
+    /// was not ([`Self::enter_link`]).
+    async fn listed_dir(
+        &self,
+        served: &Served,
+        ino: u64,
+    ) -> Result<(ListingKey, FilterStates), Errno> {
+        let dir = self.dir_key(ino)?;
+        if !dir.unentered {
+            return Ok((dir.key, dir.filter));
+        }
+        // Boxed: a cold path, kept out of every LOOKUP's future: once per link inode, and again on
+        // each request while its pin cannot be read.
+        let entered: crate::BoxFuture<'_, _> =
+            Box::pin(self.scoped(self.enter_link(served, ino, dir)));
+        Ok((entered.await, dir.filter))
+    }
+
+    /// Enters `dir`, the link inode `ino` stands for, not yet entered: the inode's node and source
+    /// become the directory the link mounts in the linked repository's state at its pin, which
+    /// the mount reads once per repository and pin (ADR-00036). A link that mounts no directory,
+    /// or whose source is a chain of links running past the depth links allow, stays itself,
+    /// served empty. One whose pin cannot be read is served empty for this request and stays
+    /// unentered, so the next enters it again, as SWFS reads the pin again on each resolve: the
+    /// kernel caches neither its listing (`opendir`) nor a miss below it
+    /// ([`Self::negative_entry`]). The mount warns once for each ([`Self::warn_unserved_link`]).
+    /// Answers the key the inode lists by.
+    async fn enter_link(&self, served: &Served, ino: u64, dir: ListedDir) -> ListingKey {
+        let entered = match self.state_of(served, dir.key.source) {
+            Some((state, repository)) => match state.node(repository.clone(), dir.key.node).await {
+                Ok(node) if node.is_link() => {
+                    self.linked
+                        .enter(repository.clone(), state.clone(), dir.key.node, node)
+                        .await
+                }
+                // No link stands for the inode any more: a swap or a stage replaced it, and
+                // orphans it.
+                Ok(_) => return dir.key,
+                Err(error) => Err(error),
+            },
+            None => Err(StateError::internal(format!(
+                "no linked state numbered {}",
+                dir.key.source
+            ))),
+        };
+        let key = match entered {
+            Ok(Some(entered)) if entered.node.is_directory() => Some(ListingKey {
+                source: entered.index,
+                node: entered.node_id,
+            }),
+            Ok(Some(_)) => {
+                self.warn_unserved_link(ino, &"it mounts no directory");
+                None
+            }
+            Ok(None) => {
+                self.warn_unserved_link(ino, &"its links nest too deep");
+                None
+            }
+            Err(error) => {
+                self.warn_unserved_link(ino, &error);
+                return dir.key;
+            }
+        };
+        if let Some(mut entry) = self.inodes.get_mut(ino)
+            && let InodeKind::Dir {
+                node,
+                source,
+                link: true,
+                entered: entered @ false,
+                ..
+            } = &mut entry.kind
+            && *node == dir.key.node
+            && *source == dir.key.source
+        {
+            if let Some(key) = key {
+                *node = key.node;
+                *source = key.source;
+            }
+            *entered = true;
+        }
+        key.unwrap_or(dir.key)
+    }
+
+    /// The State numbered `source`, with the context it is read through: `served`'s for 0, and
+    /// otherwise the linked state a link entered under that number. Takes no lock.
+    fn state_of<'a>(
+        &'a self,
+        served: &'a Served,
+        source: u32,
+    ) -> Option<(&'a Arc<State>, &'a Arc<RepositoryContext>)> {
+        if source == 0 {
+            return Some((&served.state, &served.repository));
+        }
+        self.linked
+            .get(source)
+            .map(|(repository, state)| (state, repository))
+    }
+
+    /// The context a file of the State numbered `source` is read through: `served`'s for 0.
+    fn repository_of<'a>(
+        &'a self,
+        served: &'a Served,
+        source: u32,
+    ) -> Option<&'a Arc<RepositoryContext>> {
+        self.state_of(served, source)
+            .map(|(_, repository)| repository)
     }
 
     /// The path of directory `ino`, which a listing build filters its children by.
@@ -1588,13 +1982,18 @@ impl FuseFilesystem {
         Ok(self.path_of(ino)?.0)
     }
 
-    /// The listing of directory `dir_ino` if it needs no build: the cached one where its
-    /// directory is unchanged since the build. `None` when a build is needed.
+    /// The listing of directory `dir_ino` if it needs no build: the cached one where its directory
+    /// is unchanged since the build. `None` when a build is needed, as for a link not yet entered.
+    /// A listing a child of which has moved its address since ([`Undecided::Outdated`]) is built
+    /// again by its caller.
     fn cached_listing(&self, served: &Served, dir_ino: u64) -> Result<Option<Arc<Listing>>, Errno> {
-        let (node, _) = self.dir_node(dir_ino)?;
+        let dir = self.dir_key(dir_ino)?;
+        if dir.unentered {
+            return Ok(None);
+        }
         Ok(served
             .listings
-            .get(node)
+            .get(dir.key)
             .filter(|listing| listing.is_current()))
     }
 
@@ -1606,20 +2005,24 @@ impl FuseFilesystem {
         dir_ino: u64,
         fetch: bool,
     ) -> Result<Option<Arc<Listing>>, Errno> {
-        let (node, filter) = self.dir_node(dir_ino)?;
-        if let Some(listing) = served.listings.get(node) {
+        let dir = self.dir_key(dir_ino)?;
+        if !dir.unentered
+            && let Some(listing) = served.listings.get(dir.key)
+        {
             return Ok(Some(listing));
         }
         if !fetch {
             return Ok(None);
         }
+        let (key, filter) = self.listed_dir(served, dir_ino).await?;
         let path = self.dir_path(dir_ino)?;
-        self.scoped(self.build_listing(served, node, filter, &path, None))
+        self.scoped(self.build_listing(served, key, filter, &path, None))
             .await
             .map(Some)
     }
 
-    /// The current listing of directory `node`, whose view state is `filter` at `path`.
+    /// The current listing of directory `node` of the filesystem State, whose view state is
+    /// `filter` at `path`.
     async fn current_listing(
         &self,
         served: &Served,
@@ -1633,7 +2036,7 @@ impl FuseFilesystem {
         {
             return Ok(listing.clone());
         }
-        self.scoped(self.build_listing(served, node, filter, path, stale.as_ref()))
+        self.scoped(self.build_listing(served, node.into(), filter, path, stale.as_ref()))
             .await
     }
 
@@ -1776,7 +2179,7 @@ impl FuseFilesystem {
         };
         let name_hash = hash_string(name);
         let read = block.as_deref().and_then(|block| {
-            block.read_node_and_name(Node::index(child), |node, held| {
+            block.read_node_and_name(child, |node, held| {
                 holds_name(node, dir, name_hash)
                     .then(|| (*node, held.map(|held| spelled_as(Some(held), name))))
             })
@@ -1902,7 +2305,7 @@ impl FuseFilesystem {
                 break;
             }
             listing = self
-                .scoped(self.build_listing(served, node, filter, path, Some(&listing)))
+                .scoped(self.build_listing(served, node.into(), filter, path, Some(&listing)))
                 .await?;
         }
         Ok(listing)
@@ -2044,7 +2447,7 @@ impl FuseFilesystem {
     async fn build_listing(
         &self,
         served: &Served,
-        node: NodeID,
+        node: ListingKey,
         filter: FilterStates,
         path: &RelativePath,
         stale: Option<&Arc<Listing>>,
@@ -2068,7 +2471,7 @@ impl FuseFilesystem {
     async fn shared_build(
         &self,
         served: &Served,
-        node: NodeID,
+        node: ListingKey,
         filter: FilterStates,
         path: &RelativePath,
         stale: Option<&Arc<Listing>>,
@@ -2092,11 +2495,13 @@ impl FuseFilesystem {
         Ok(listing)
     }
 
-    /// The build [`Self::build_listing`] shares.
+    /// The build [`Self::build_listing`] shares, from the State `node` names, keeping the answers
+    /// the listing it replaces recorded of its unchanged rows ([`Listing::keep_answers`]) and those
+    /// a sync settled ([`ListingCache::carry_into`]).
     async fn build_listing_once(
         &self,
         served: &Served,
-        node: NodeID,
+        node: ListingKey,
         filter: FilterStates,
         path: &RelativePath,
         stale: Option<&Arc<Listing>>,
@@ -2106,11 +2511,19 @@ impl FuseFilesystem {
         {
             return Ok(listing);
         }
+        let Some((state, repository)) = self.state_of(served, node.source) else {
+            lore_warn!(
+                "FUSE listing of '{path}' failed: no linked state {}",
+                node.source
+            );
+            return Err(Errno::EIO);
+        };
         self.listings_built.fetch_add(1, Ordering::Relaxed);
         let listing = self
-            .scoped(Listing::build_with(
+            .scoped(Listing::build_in(
+                (state, repository, node.source),
                 served,
-                node,
+                node.node,
                 filter,
                 path,
                 self.walk_hook.get(),
@@ -2121,8 +2534,14 @@ impl FuseFilesystem {
                 Errno::EIO
             })?;
         if let Some(hook) = self.listing_hook.get() {
-            hook(node).await;
+            hook(node.node).await;
         }
+        if listing.leaves_any_below()
+            && let Some(earlier) = served.listings.get(node)
+        {
+            listing.keep_answers(&earlier);
+        }
+        served.listings.carry_into(&listing);
         // Cached even where a swap or a rename ran during the build: the listing's log mark
         // precedes the walk, so a lookup replays what landed since.
         served.listings.insert(node, listing.clone());
@@ -2257,7 +2676,7 @@ impl FuseFilesystem {
                             served,
                             parent,
                             &mut None,
-                            (&child, spelled, (listing.dir, node), || {
+                            (&child, spelled, (listing.key(), node), || {
                                 listing.holds_entry(index)
                             }),
                             name_str,
@@ -2276,9 +2695,13 @@ impl FuseFilesystem {
                     }
                 }
                 NameHit::Added(node, block) => {
-                    let dir = listing.dir;
+                    let dir = listing.key();
                     if let Some(hook) = self.lookup_hook.get() {
-                        hook(LookupStep::Added { dir, node }).await;
+                        hook(LookupStep::Added {
+                            dir: dir.node,
+                            node,
+                        })
+                        .await;
                     }
                     match self
                         .added_child(
@@ -2391,13 +2814,15 @@ impl FuseFilesystem {
         parent: u64,
         name: &str,
     ) -> Result<NameHit, ReadFault> {
-        let (node, _) = self.dir_node(parent)?;
+        let dir = self.dir_key(parent)?;
+        // A link not yet entered lists nothing of its own.
+        if dir.unentered {
+            return Ok(NameHit::Miss);
+        }
+        let (state, repository) = self.state_of(served, dir.key.source).ok_or(Errno::EIO)?;
         // Boxed: a cold path, kept out of every LOOKUP's future.
-        let find: crate::BoxFuture<'_, _> = Box::pin(served.state.find_subnode(
-            served.repository.clone(),
-            node,
-            hash_string(name),
-        ));
+        let find: crate::BoxFuture<'_, _> =
+            Box::pin(state.find_subnode(repository.clone(), dir.key.node, hash_string(name)));
         let failed = |error: StateError| {
             lore_warn!("FUSE lookup of '{name}' failed: {error}");
             ReadFault::from(Errno::EIO)
@@ -2407,9 +2832,8 @@ impl FuseFilesystem {
             Err(error) if error.is_node_not_found() => return Ok(NameHit::Miss),
             Err(error) => return Err(failed(error)),
         };
-        let block = served
-            .state
-            .block_with_nametable(served.repository.clone(), NodeBlock::index(child))
+        let block = state
+            .block_with_nametable(repository.clone(), NodeBlock::index(child))
             .await
             .map_err(failed)?;
         Ok(NameHit::Added(child, block))
@@ -2422,9 +2846,9 @@ impl FuseFilesystem {
         parent: u64,
         stale: &Arc<Listing>,
     ) -> Result<Arc<Listing>, Errno> {
-        let (node, filter) = self.dir_node(parent)?;
+        let (key, filter) = self.listed_dir(served, parent).await?;
         let path = self.dir_path(parent)?;
-        self.scoped(self.build_listing(served, node, filter, &path, Some(stale)))
+        self.scoped(self.build_listing(served, key, filter, &path, Some(stale)))
             .await
     }
 
@@ -2461,14 +2885,14 @@ impl FuseFilesystem {
         &self,
         served: &Served,
         parent: u64,
-        (dir, node_id, block): (NodeID, NodeID, &NodeBlock),
+        (ListingKey { source, node: dir }, node_id, block): (ListingKey, NodeID, &NodeBlock),
         (requested, case): (&str, LookupCase),
         pinned: Pinned,
         on_arriving: OnArriving,
     ) -> Result<Added, ReadFault> {
         let index = Node::index(node_id);
         let name_hash = hash_string(requested);
-        let read = block.read_node_and_name(index, |node, name| {
+        let read = block.read_node_and_name(node_id, |node, name| {
             if !holds_name(node, dir, name_hash) {
                 return Read::Stale;
             }
@@ -2539,7 +2963,7 @@ impl FuseFilesystem {
             hook(LookupStep::Missing { dir, node: node_id }).await;
         }
         // Read again to copy: a rename since the first read leaves the name asked for absent.
-        let name = block.read_node_and_name(index, |node, name| match name {
+        let name = block.read_node_and_name(node_id, |node, name| match name {
             Ok(name) if holds_name(node, dir, name_hash) && fold_eq(name, requested) => {
                 Ok(Some(Name::from_slice(name.as_bytes())))
             }
@@ -2550,7 +2974,7 @@ impl FuseFilesystem {
             return Ok(Added::Stale);
         };
         let name = std::str::from_utf8(&name).map_err(|_invalid| Errno::EIO)?;
-        let parent_filter = self.dir_node(parent)?.1;
+        let parent_filter = self.dir_key(parent)?.filter;
         let (state, excluded) = self.view_filter(
             &served.repository,
             parent_filter,
@@ -2568,7 +2992,7 @@ impl FuseFilesystem {
                     served,
                     parent,
                     &mut None,
-                    (&child, name, node_id, || {
+                    (&child, name, (source, node_id), || {
                         holds_name(&block.node(index), dir, name_hash)
                     }),
                     pinned,
@@ -2582,14 +3006,16 @@ impl FuseFilesystem {
     }
 
     /// The negative reply for `name` in `parent`, which caches the absence in the kernel unless
-    /// `served` is superseded or the name's spellings are past their bound.
+    /// `served` is superseded, `parent` is a link not entered, whose pin could not be read and
+    /// is read again on the next lookup ([`Self::enter_link`]), or the name's spellings are past
+    /// their bound.
     pub(crate) fn negative_entry(
         &self,
         served: &Served,
         parent: u64,
         name: &str,
     ) -> Result<EntryReply, Errno> {
-        if served.superseded() {
+        if served.superseded() || self.dir_key(parent).is_ok_and(|dir| dir.unentered) {
             return Err(Errno::ENOENT);
         }
         let timeouts = self
@@ -2617,7 +3043,7 @@ impl FuseFilesystem {
         served: &Served,
         parent: u64,
         parent_path: &mut Option<(RelativePath, u32)>,
-        (child, name, (dir, node), holds): (&ListingEntry, &str, (NodeID, NodeID), Holds),
+        (child, name, (dir, node), holds): (&ListingEntry, &str, (ListingKey, NodeID), Holds),
         requested: &str,
         (pinned, on_arriving): (Pinned, OnArriving),
     ) -> Result<Option<(u64, Attr)>, ReadFault> {
@@ -2626,7 +3052,7 @@ impl FuseFilesystem {
         let found = self
             .child_matching(
                 parent,
-                (dir, node),
+                (dir.node, node),
                 (child.name_hash, requested),
                 on_arriving,
                 |entry, adopt| {
@@ -2660,7 +3086,7 @@ impl FuseFilesystem {
                 served,
                 parent,
                 parent_path,
-                (child, name, node, holds),
+                (child, name, (dir.source, node), holds),
                 pinned,
             )
             .await?)
@@ -2752,19 +3178,23 @@ impl FuseFilesystem {
     /// left the name: checked before the inode is indexed by name and after, under the shard
     /// lock, so an inode made during the settle, or for a node a RENAME or UNLINK detached, is
     /// rolled back before any other lookup counts it. The path is built only where a recorded
-    /// time or a link's warning needs it.
+    /// time needs it. The child is read from the State `source` numbers, the one the listing it
+    /// was found in was read from, and a link is entered once its content is listed
+    /// ([`Self::enter_link`]).
     async fn insert_child(
         &self,
         served: &Served,
         parent: u64,
         parent_path: &mut Option<(RelativePath, u32)>,
-        (child, name, node, holds): (&ListingEntry, &str, NodeID, impl Fn() -> bool),
+        (child, name, (source, node), holds): (
+            &ListingEntry,
+            &str,
+            (u32, NodeID),
+            impl Fn() -> bool,
+        ),
         pinned: Pinned,
     ) -> Result<Option<(u64, Attr)>, Errno> {
         let link = child.flags & entry_flags::LINK != 0;
-        if link {
-            self.warn_unserved_link(parent, parent_path, name);
-        }
         let mut mtime = 0;
         if !self.recorded.none() {
             let (parent_path, _) = match parent_path {
@@ -2783,6 +3213,8 @@ impl FuseFilesystem {
                 node,
                 local: child.flags & entry_flags::LOCAL != 0,
                 link,
+                entered: false,
+                source,
             }
         } else if child.flags & entry_flags::SYMLINK != 0 {
             InodeKind::Symlink
@@ -2792,6 +3224,7 @@ impl FuseFilesystem {
                 size: child.size,
                 executable: is_executable(child),
                 local: child.flags & entry_flags::LOCAL != 0,
+                source,
             }
         };
         let settling = (child.flags & entry_flags::LOCAL != 0
@@ -2836,30 +3269,20 @@ impl FuseFilesystem {
         Ok(Some((ino, attr)))
     }
 
-    /// Warns, once for each link this mount serves, that the link named `name` in directory
-    /// `parent` is served empty. `parent_path` caches `parent`'s path, as [`Self::insert_child`]
-    /// fills it in.
-    fn warn_unserved_link(
-        &self,
-        parent: u64,
-        parent_path: &mut Option<(RelativePath, u32)>,
-        name: &str,
-    ) {
-        let (parent_path, _) = match parent_path {
-            Some(known) => &*known,
-            None => match self.path_of(parent) {
-                Ok(found) => parent_path.insert(found),
-                Err(_) => return,
-            },
+    /// Warns that the link inode `ino` stands for is served empty, as its content cannot be served
+    /// for `why`: once for each link on this mount, the first time the mount enters it, on a lookup
+    /// below the link or a listing of it. A link listed in its parent, or looked up, but never
+    /// entered is not warned of.
+    fn warn_unserved_link(&self, ino: u64, why: &dyn std::fmt::Display) {
+        let Ok((path, _)) = self.path_of(ino) else {
+            return;
         };
-        let separator = if parent_path.is_empty() { "" } else { "/" };
-        if self
-            .warned_links
-            .insert([parent_path.as_str(), separator, name].concat())
+        if !self.warned_links.contains(path.as_str())
+            && self.warned_links.insert(path.as_str().to_owned())
         {
             lore_warn!(
-                "The link at '{parent_path}{separator}{name}' is served as an empty, read-only \
-                 directory: a FUSE virtual instance does not serve a link's content"
+                "The link at '{path}' is served as an empty, read-only directory: its content \
+                 cannot be read: {why}"
             );
         }
     }
@@ -2885,12 +3308,15 @@ impl FuseFilesystem {
     /// The recorder and `ino`'s path, if access recording is on, the revision serves the inode
     /// and this is its first access. A path under `write/`, a file or directory the mount's
     /// writer added, is not recorded: the revision holds nothing a prefetch could fetch for it.
-    /// The path is resolved from the inode table alone, the same in-memory parent/name walk
-    /// [`Self::path_of`] does.
+    /// Nor is one a link serves: a prefetch warms the mount's own State, where the blocks of the
+    /// linked repository's are others. The path is resolved from the inode table alone, the same
+    /// in-memory parent/name walk [`Self::path_of`] does.
     fn claim_access(&self, ino: u64) -> Option<(&AccessRecorder, RelativePath)> {
         let recorder = self.access_recorder.get()?;
         let claimed = self.inodes.get(ino).is_some_and(|entry| {
-            host_kind(&entry.kind).is_none() && claim_once(&entry.access_recorded)
+            host_kind(&entry.kind).is_none()
+                && entry.kind.source() == 0
+                && claim_once(&entry.access_recorded)
         });
         if !claimed {
             return None;
@@ -2964,10 +3390,10 @@ impl FuseFilesystem {
     }
 
     /// Attributes of `entry` from what it holds, under its entry lock and with no host call,
-    /// with the owner write bit on a writable provider but for a link.
+    /// with the owner write bit on a writable provider but for a link and what it serves.
     fn entry_attr(&self, entry: &InodeEntry) -> Attr {
         let mut attr = attr_for(entry, &self.attr);
-        if self.local.is_some() && !entry.kind.is_link() {
+        if self.local.is_some() && !entry.kind.is_read_only() {
             attr.mode |= libc::S_IWUSR;
         }
         attr
@@ -2989,7 +3415,8 @@ impl FuseFilesystem {
     }
 
     /// The view stream `fh` on `ino` reads at `offset`: its pin past offset 0, else the current
-    /// listing, which becomes the pin.
+    /// listing, which becomes the pin. The view needing no build or decision is found before any
+    /// await ([`Self::open_listing`]).
     async fn stream_listing(
         &self,
         served: &Served,
@@ -3000,9 +3427,97 @@ impl FuseFilesystem {
         if let Some(pinned) = self.stream_pin(ino, fh, offset) {
             return Ok(pinned);
         }
+        match self.open_listing(served, ino, fh)? {
+            Opened::View(view) => Ok(view),
+            Opened::Cold(cold) => self.stream_cold(served, (ino, fh), cold).await,
+        }
+    }
+
+    /// What READDIR of stream `fh` on `ino` at offset 0 finds with no block load: the cached
+    /// listing pinned as the stream's view where every answer it needs is recorded, else what
+    /// [`Cold`] holds, read before the listing.
+    fn open_listing(&self, served: &Served, ino: u64, fh: u64) -> Result<Opened, Errno> {
         let pinned = self.pin();
-        let listing = self.listing_for(served, ino).await?;
-        Ok(self.pin_stream(ino, fh, listing, pinned))
+        let listed = self.served.decides().then(|| self.inodes.listed(ino));
+        let cached = match self.cached_listing(served, ino)? {
+            Some(listing) => match listing.left_out() {
+                Ok(rows) => {
+                    let rows = (rows, true);
+                    let view = self.pin_stream((ino, fh, listed), listing, rows, pinned);
+                    return Ok(Opened::View(view));
+                }
+                Err(Undecided::Unanswered) => Some(listing),
+                Err(Undecided::Outdated) => None,
+            },
+            None => None,
+        };
+        Ok(Opened::Cold(Cold {
+            cached,
+            pinned,
+            listed,
+        }))
+    }
+
+    /// The view of stream `fh` on `ino` from `cold`: its cached listing, else a fresh build, with
+    /// each row left to decide decided, pinned as the stream's view.
+    ///
+    /// Not an `async fn`, which would hold a second copy of its arguments.
+    #[allow(clippy::manual_async_fn)]
+    fn stream_cold<'a>(
+        &'a self,
+        served: &'a Served,
+        (ino, fh): (u64, u64),
+        cold: Cold,
+    ) -> impl Future<Output = Result<StreamView, Errno>> + Send + 'a {
+        async move {
+            let listing = match cold.cached {
+                Some(listing) => listing,
+                None => self.build_listed(served, ino).await?,
+            };
+            let (unlisted, recorded) = if let Ok(unlisted) = listing.left_out() {
+                (unlisted, true)
+            } else {
+                // Boxed and type-erased: a decision walks a subtree, and inline it would grow the
+                // future of every READDIR, which mostly finds each answer recorded.
+                let decided: crate::BoxFuture<'_, _> = Box::pin(self.decide_unanswered(
+                    served,
+                    (ino, cold.listed.unwrap_or(0)),
+                    &listing,
+                    cold.pinned.swaps,
+                ));
+                decided.await?
+            };
+            let rows = (unlisted, recorded);
+            Ok(self.pin_stream((ino, fh, cold.listed), listing, rows, cold.pinned))
+        }
+    }
+
+    /// The rows of `listing`, the listing of directory `ino`, READDIR leaves out, deciding each
+    /// directory it leaves to what lies below it and holds no answer for
+    /// ([`Listing::left_out_deciding`]), with whether it recorded every answer it decided: the cold
+    /// path of a READDIR. An answer is recorded only where no swap was applying at `swaps` and
+    /// none began since, and no write below the directory was counted since its inode recorded
+    /// `listed` ([`InodeTable::writes_unchanged`]).
+    ///
+    /// Not an `async fn`, which would hold a second copy of its arguments.
+    #[allow(clippy::manual_async_fn)]
+    fn decide_unanswered<'a>(
+        &'a self,
+        served: &'a Served,
+        (ino, listed): (u64, u8),
+        listing: &'a Listing,
+        swaps: u64,
+    ) -> impl Future<Output = Result<(LeftOut, bool), Errno>> + Send + 'a {
+        async move {
+            let path = self.dir_path(ino)?;
+            let unchanged = || self.is_settled(swaps) && self.inodes.writes_unchanged(ino, listed);
+            self.scoped(listing.left_out_deciding(served, &path, &unchanged))
+                .await
+                .map_err(|error| {
+                    lore_warn!("FUSE deciding which directories '{path}' lists failed: {error}");
+                    Errno::EIO
+                })
+        }
     }
 
     /// [`Self::stream_listing`] when it needs no listing build or block load; `None` when it
@@ -3017,18 +3532,25 @@ impl FuseFilesystem {
         if let Some(pinned) = self.stream_pin(ino, fh, offset) {
             return Ok(Some(pinned));
         }
-        let pinned = self.pin();
-        Ok(self
-            .cached_listing(served, ino)?
-            .map(|listing| self.pin_stream(ino, fh, listing, pinned)))
+        Ok(match self.open_listing(served, ino, fh)? {
+            Opened::View(view) => Some(view),
+            Opened::Cold(_) => None,
+        })
     }
 
-    /// Stream `fh`'s pinned view of `ino`, which answers every READDIR past offset 0.
+    /// Stream `fh`'s pinned view of `ino`, which answers every READDIR past offset 0. A page served
+    /// from it once a swap began since it was read, under a view that can leave a row to what lies
+    /// below it, records [`listed::UNRECORDED`] on the inode, as the swap may have changed what
+    /// the page lists ([`InodeTable::mark_unrecorded`]).
     fn stream_pin(&self, ino: u64, fh: u64, offset: u64) -> Option<StreamView> {
         if offset == 0 {
             return None;
         }
-        self.pinned_view(ino, fh)
+        let view = self.pinned_view(ino, fh)?;
+        if self.served.decides() && !self.is_settled(view.swaps) {
+            self.inodes.mark_unrecorded(ino);
+        }
+        Some(view)
     }
 
     /// Stream `fh`'s pinned view of `ino`, whatever the offset.
@@ -3039,13 +3561,29 @@ impl FuseFilesystem {
             .and_then(|handle| handle.view.clone())
     }
 
-    /// `listing` pinned as stream `fh`'s view of `ino`, `pinned` read before `listing` was.
-    fn pin_stream(&self, ino: u64, fh: u64, listing: Arc<Listing>, pinned: Pinned) -> StreamView {
+    /// `listing` pinned as stream `fh`'s view of `ino`, leaving out the rows of `unlisted`,
+    /// `pinned` and `listed`, what the inode recorded of the kernel's listing, read before
+    /// `listing` was. Where `listed` was read, under a view that can leave a row to what lies
+    /// below it, records on the inode what the kernel is served ([`listed_bits`]), `recorded`
+    /// saying whether every answer decided for it was recorded, and no answer recorded where a
+    /// write below the directory was counted since `listed` ([`InodeTable::store_listed`]).
+    fn pin_stream(
+        &self,
+        (ino, fh, listed): (u64, u64, Option<u8>),
+        listing: Arc<Listing>,
+        (unlisted, recorded): (LeftOut, bool),
+        pinned: Pinned,
+    ) -> StreamView {
         self.record_dir_access(ino, Some(&listing));
+        if let Some(listed) = listed {
+            self.inodes
+                .store_listed(ino, listed, listed_bits(&listing, recorded));
+        }
         let view = StreamView {
             listing,
             swaps: pinned.swaps,
             settles: pinned.settles,
+            unlisted,
         };
         if let Some(mut handle) = self.dir_handles.get_mut(&fh)
             && handle.ino == ino
@@ -3066,7 +3604,7 @@ impl FuseFilesystem {
             && (view.listing.dir == NO_DIR
                 || served
                     .listings
-                    .get(view.listing.dir)
+                    .get(view.listing.key())
                     .is_some_and(|cached| Arc::ptr_eq(&cached, &view.listing)))
             && view.listing.rows_current()
     }
@@ -3221,7 +3759,7 @@ impl FuseFilesystem {
                             (
                                 &child,
                                 name_str,
-                                (listing.dir, listing.node_ids[index]),
+                                (listing.key(), listing.node_ids[index]),
                                 || listing.holds_entry(index),
                             ),
                             name_str,
@@ -3319,16 +3857,28 @@ impl Filesystem for FuseFilesystem {
     }
 
     fn opendir(&self, _req: &RequestInfo, ino: u64) -> Result<OpenReply, Errno> {
-        match self.inodes.get(ino).ok_or(Errno::ENOENT)?.kind {
-            InodeKind::Dir { .. } => {}
-            InodeKind::File { .. } | InodeKind::Symlink => return Err(Errno::ENOTDIR),
-        }
+        let flags = {
+            let entry = self.inodes.get(ino).ok_or(Errno::ENOENT)?;
+            match entry.kind {
+                // A link not yet entered, as one whose pin could not be read stays: the kernel
+                // caches none of its listing, so the next listing enters it again (`enter_link`).
+                InodeKind::Dir {
+                    link: true,
+                    entered: false,
+                    ..
+                } => 0,
+                InodeKind::Dir { .. }
+                    if entry.listed.load(Ordering::Acquire) & listed::UNRECORDED != 0 =>
+                {
+                    open_flags::CACHE_DIR
+                }
+                InodeKind::Dir { .. } => open_flags::CACHE_DIR | open_flags::KEEP_CACHE,
+                InodeKind::File { .. } | InodeKind::Symlink => return Err(Errno::ENOTDIR),
+            }
+        };
         let fh = self.next_dir_handle.fetch_add(1, Ordering::Relaxed);
         self.dir_handles.insert(fh, DirHandle { ino, view: None });
-        Ok(OpenReply {
-            fh,
-            flags: open_flags::CACHE_DIR | open_flags::KEEP_CACHE,
-        })
+        Ok(OpenReply { fh, flags })
     }
 
     async fn readdir(
@@ -3422,11 +3972,16 @@ impl Filesystem for FuseFilesystem {
         fetch: bool,
     ) -> Result<usize, ReadFault> {
         let mut attempts = 0;
-        let (address, size) = loop {
+        let (address, size, source) = loop {
             let epoch = self.settle_epoch();
             let tracked = match self.inodes.get(ino).ok_or(Errno::ENOENT)?.kind {
                 InodeKind::File { local: true, .. } => None,
-                InodeKind::File { address, size, .. } => Some((address, size)),
+                InodeKind::File {
+                    address,
+                    size,
+                    source,
+                    ..
+                } => Some((address, size, source)),
                 InodeKind::Dir { .. } => return Err(ReadFault::Errno(Errno::EISDIR)),
                 InodeKind::Symlink => return Err(ReadFault::Errno(Errno::EINVAL)),
             };
@@ -3442,7 +3997,7 @@ impl Filesystem for FuseFilesystem {
                                 address,
                                 size,
                                 ..
-                            } => Some((address, size)),
+                            } => Some((address, size, 0)),
                             _ => None,
                         };
                         if let Some(flipped) = flipped {
@@ -3458,10 +4013,12 @@ impl Filesystem for FuseFilesystem {
             }
         };
         let served = self.served.load();
+        // What a link serves is read through its repository's context.
+        let repository = self.repository_of(&served, source).ok_or(Errno::EIO)?;
         let deadline = self.read_deadline();
         self.scoped(async {
             let read = read_file(
-                &served,
+                repository,
                 &self.fragment_cache,
                 &self.recent_misses,
                 ino,
@@ -3482,7 +4039,7 @@ impl Filesystem for FuseFilesystem {
                         .is_some_and(|entry| note_read(&entry, offset, read))
                 {
                     self.readaheads.fetch_add(1, Ordering::Relaxed);
-                    start_readahead(served.repository.clone(), address);
+                    start_readahead(repository.clone(), address);
                 }
             }
             Ok(read)
@@ -3895,14 +4452,18 @@ fn identity_refresh(
     holds: impl Fn() -> bool,
 ) -> bool {
     if child.flags & entry_flags::IS_DIR != 0 {
+        let stands_for = entry.node;
         return match &mut entry.kind {
             InodeKind::Dir {
                 filter_state,
                 view_line,
                 node: held,
+                link,
                 ..
             } => {
-                if *held != node {
+                // An entered link's node names the directory it mounts; the entry's, the link.
+                let held = if *link { stands_for } else { *held };
+                if held != node {
                     return !holds();
                 }
                 if current {
@@ -3932,6 +4493,7 @@ fn identity_refresh(
             size,
             executable,
             local,
+            ..
         } => {
             if current && !*local && child.flags & entry_flags::LOCAL == 0 {
                 *address = child.address;
@@ -3963,6 +4525,18 @@ pub(crate) fn scoped_in<F: Future>(
 
 /// A directory a walk reached: its node and view state, and its path as the State spells it.
 type Directory = ((NodeID, FilterStates), RelativePath);
+
+/// A directory inode as its listing is read ([`FuseFilesystem::dir_key`]).
+#[derive(Clone, Copy)]
+struct ListedDir {
+    /// The State and node the directory is listed from.
+    key: ListingKey,
+    filter: FilterStates,
+    /// A link not yet entered ([`FuseFilesystem::enter_link`]).
+    unentered: bool,
+    /// A link, or a directory a link serves, which no write changes.
+    read_only: bool,
+}
 
 /// A child found by its path ([`FuseFilesystem::spelled_entry_at_path`]).
 pub(crate) struct SpelledEntry {

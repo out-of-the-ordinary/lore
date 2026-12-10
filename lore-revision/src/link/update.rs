@@ -97,11 +97,15 @@ pub(crate) async fn update(
             .await
             .forward_with::<LinkError, _>(unreachable)?
     } else {
-        let link_latest = branch::load_remote_latest(link_remote.clone(), link.id, resolved_branch)
+        let read_branch =
+            branch::link_read_branch(&inner_repository, &link, &link_reference, owner_branch)
+                .await
+                .forward_with::<LinkError, _>(unreachable)?;
+        let link_latest = branch::load_remote_latest(link_remote.clone(), link.id, read_branch)
             .await
             .forward_with::<LinkError, _>(unreachable)?;
 
-        lore_debug!("Using latest {link_latest} of current branch {resolved_branch} as link pin");
+        lore_debug!("Using latest {link_latest} of branch {read_branch} as link pin");
 
         // A zero remote latest, or a walk that cannot decide, updates as before.
         let position = if link_latest.is_zero()
@@ -122,14 +126,14 @@ pub(crate) async fn update(
         let link_revision = match position {
             None | Some(HistoryPosition::OnHistory) => link_latest,
             Some(HistoryPosition::Ahead) => {
-                let branch = branch::display_name(link.clone(), resolved_branch).await;
+                let branch = branch::display_name(link.clone(), read_branch).await;
                 lore_info!(
                     "Link '{link_path}' is ahead of remote branch '{branch}': its pin {current_link_revision} holds revisions not pushed yet. Push to publish them."
                 );
                 current_link_revision
             }
             Some(HistoryPosition::Diverged) => {
-                let branch = branch::display_name(link.clone(), resolved_branch).await;
+                let branch = branch::display_name(link.clone(), read_branch).await;
                 lore_warn!(
                     "Link '{link_path}' and remote branch '{branch}' have diverged: the pin {current_link_revision} holds revisions not pushed, and the remote branch has new ones. Updating would drop the unpushed revisions from the working tree; they stay reachable as {current_link_revision}. To drop them, run `lore --force link update {link_path}`, or pick a revision with `lore link update {link_path} --pin <revision>`."
                 );
@@ -163,6 +167,19 @@ pub(crate) async fn update(
         return Ok(());
     }
 
+    let holders = chain.holder_ids();
+    link::refuse_link_into_holder(&link, &holders, &link_path).await?;
+    let link_state = State::deserialize(link.clone(), link_revision)
+        .await
+        .forward_with::<LinkError, _>(unreachable)?;
+    Box::pin(link::refuse_link_cycle(
+        &link,
+        &link_state,
+        &holders,
+        &link_path,
+    ))
+    .await?;
+
     let moved = link::repin_repository(
         &inner_state,
         inner_repository.clone(),
@@ -172,13 +189,6 @@ pub(crate) async fn update(
     )
     .await
     .forward::<LinkError>("Failed to update link")?;
-    if moved.is_empty() {
-        // Only the branch changes, so nothing below reads the pin; reading it here still refuses
-        // a repository the user can't reach.
-        State::deserialize(link.clone(), link_revision)
-            .await
-            .forward_with::<LinkError, _>(unreachable)?;
-    }
 
     let mut pins = Vec::with_capacity(moved.len());
     let mut mount_paths = Vec::with_capacity(rows.len());
@@ -202,7 +212,7 @@ pub(crate) async fn update(
         else {
             continue;
         };
-        let mount_path = chain.innermost.path.join(below.as_str());
+        let mount_path = chain.innermost.path_below(&below);
         if let Some(mount) = moved
             .iter()
             .find(|mount| mount.link_node == row.local_node())
@@ -220,6 +230,7 @@ pub(crate) async fn update(
 
         // Fold nested link revisions up into the top-level state (no-op if flat).
         link::propagate_link_chain(&chain, token, link::LinkPinRealize::StateOnly).await?;
+        link::serve_outermost_link(&operation, &chain).await?;
 
         state_staged.reparent_onto(state_current.revision());
 

@@ -290,6 +290,11 @@ pub struct IocpStats {
 /// `FlushFileBuffers`, `CreateFile` or the metadata calls: they block whoever issues them, so a
 /// pool thread is the right place for them and this backend cannot improve on it. They are defined
 /// here rather than left out because a backend owns its whole surface.
+///
+/// A file opened unbuffered ([`crate::OpenOptions::unbuffered`]) takes its overlapped writes past
+/// the file cache. The unbuffered whole-file write
+/// ([`crate::IoDriver::write_file_bytes_unbuffered`]) and the padded write
+/// ([`crate::IoFile::write_padded_at`]) run on the syscall pool, as for every backend.
 #[lore_macro::test_pub]
 pub(crate) struct IocpDriver {
     inner: Arc<IocpInner>,
@@ -724,6 +729,18 @@ impl IocpDriver {
         Ok(file)
     }
 
+    /// Opens to read only, as [`PsyncDriver::open_to_read`] does, and registers the handle as
+    /// [`Self::open`] does.
+    pub(crate) async fn open_to_read(
+        &self,
+        options: std::fs::OpenOptions,
+        path: PathBuf,
+    ) -> std::io::Result<File> {
+        let file = PsyncDriver.open_to_read(options, path).await?;
+        self.register(&file)?;
+        Ok(file)
+    }
+
     /// Syncs through the syscall pool, because Windows has no overlapped `FlushFileBuffers`: it
     /// blocks its caller whatever the handle, so the only question is whose thread it blocks.
     pub(crate) async fn sync(&self, file: Arc<File>, data_only: bool) -> std::io::Result<()> {
@@ -770,7 +787,10 @@ impl IocpDriver {
         data: Bytes,
         durable: bool,
     ) -> std::io::Result<std::fs::Metadata> {
-        PsyncDriver.write_file_bytes(path, data, durable).await
+        PsyncDriver
+            .write_file_bytes(path, data, durable, false)
+            .await
+            .map(|(metadata, _)| metadata)
     }
 
     pub(crate) async fn metadata(&self, path: PathBuf) -> std::io::Result<std::fs::Metadata> {

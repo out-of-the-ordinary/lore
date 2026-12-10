@@ -11,7 +11,7 @@ use lore_revision::branch;
 use lore_revision::lore::BranchId;
 use lore_revision::metadata::Metadata;
 use lore_revision::metadata::MetadataType;
-use lore_revision::metadata::branch::ARCHIVE_KEYS;
+use lore_revision::metadata::branch::NEVER_ADDED_KEYS;
 use lore_revision::metadata::branch::READ_ONLY_KEYS;
 use lore_revision::repository;
 use lore_revision::repository::RepositoryContext;
@@ -27,13 +27,15 @@ use crate::grpc::extract_correlation_id;
 use crate::grpc::get_repository;
 use crate::grpc::get_user_id;
 use crate::grpc::get_write_token;
+use crate::grpc::read_proposed_metadata;
 use crate::grpc::require_action;
 use crate::grpc::require_branch_protection_administration;
 use crate::grpc::warn_error_to_status;
 use crate::util::setup_execution;
 
 /// Validate that read-only fields have not been changed between the current and proposed
-/// metadata blobs, and that none of the keys archives and restores write was added.
+/// metadata blobs, and that none of the keys no metadata write may add ([`NEVER_ADDED_KEYS`]) was
+/// added.
 pub(crate) fn validate_read_only_fields(
     current: &Metadata,
     proposed: &Metadata,
@@ -55,7 +57,7 @@ pub(crate) fn validate_read_only_fields(
                     "cannot remove read-only key '{key}'"
                 )));
             }
-            (Err(_), Ok(_)) if ARCHIVE_KEYS.contains(key) => {
+            (Err(_), Ok(_)) if NEVER_ADDED_KEYS.contains(key) => {
                 return Err(Status::invalid_argument(format!(
                     "cannot add read-only key '{key}'"
                 )));
@@ -154,16 +156,7 @@ pub async fn handler(
                 Metadata::new()
             };
 
-            let proposed_metadata = Metadata::deserialize(repository.clone(), new_hash)
-                .await
-                .filter_slow_down()?
-                .map_err(|err| {
-                    warn_error_to_status(&err, |err| {
-                        Status::invalid_argument(format!(
-                            "failed to deserialize proposed metadata: {err}"
-                        ))
-                    })
-                })?;
+            let proposed_metadata = read_proposed_metadata(repository.clone(), new_hash).await?;
 
             // Validate read-only fields are unchanged
             validate_read_only_fields(&current_metadata, &proposed_metadata)?;

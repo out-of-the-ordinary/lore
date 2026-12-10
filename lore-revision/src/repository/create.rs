@@ -17,9 +17,7 @@ use super::get_dot_lore_path;
 use crate::branch;
 use crate::errors::*;
 use crate::event;
-use crate::event::EventError;
 use crate::hash;
-use crate::interface::LoreError;
 use crate::interface::LoreString;
 use crate::lore::Context;
 use crate::lore::RepositoryId;
@@ -90,24 +88,6 @@ pub enum CreateError {
     TokenNotFound,
     WriteRequired,
     MissingIdentity,
-}
-
-impl EventError for CreateError {
-    fn translated(&self) -> LoreError {
-        match self {
-            CreateError::Disconnected(_) => LoreError::Connection,
-            CreateError::SlowDown(_) => LoreError::SlowDown,
-            CreateError::Oversized(_) => LoreError::Oversized,
-            CreateError::NotFound(_) => LoreError::NotFound,
-            CreateError::RepositoryAlreadyExists(_) => LoreError::AlreadyExists,
-            CreateError::InvalidPath(_) => LoreError::InvalidArguments,
-            _ => LoreError::Internal,
-        }
-    }
-
-    fn inner(&self) -> String {
-        self.to_string()
-    }
 }
 
 #[derive(Clone, Debug)]
@@ -205,7 +185,7 @@ pub(crate) async fn create_with_metadata(
         // Blame whatever the name actually came from. Without an argument it came from the
         // directory; under `--offline` the argument is the name itself, so calling it a
         // broken URL would point the reader at a scheme they deliberately did not pass.
-        return Err(CreateError::internal(if repository_url.is_empty() {
+        let reason = if repository_url.is_empty() {
             format!("Directory name '{name}' is not a valid repository name, pass a name or URL")
         } else if local_only {
             format!(
@@ -214,7 +194,8 @@ pub(crate) async fn create_with_metadata(
             )
         } else {
             "Invalid repository URL".to_string()
-        }));
+        };
+        return Err(InvalidArguments { reason }.into());
     }
 
     if options.vfs_options.vfs_type == VfsType::Swfs {

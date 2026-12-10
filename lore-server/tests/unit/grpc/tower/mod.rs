@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 mod client_policy;
+mod grpc_response_trace;
 mod malformed_request;
 mod partition_access;
 mod tracing;

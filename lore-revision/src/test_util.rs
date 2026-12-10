@@ -271,20 +271,22 @@ impl Drop for Live<'_> {
     }
 }
 
-/// A point between two writes or reads of a branch create, restore, archive or protect, where a
-/// task run under [`step_branch_writes`] stops.
+/// A point between two writes or reads of a create, restore, archive or protect of a branch, or of
+/// a create, restore, rename or archive of a scope, where a task run under [`step_branch_writes`]
+/// stops. A scope's rename stops where its restore does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BranchStep {
     /// A create has found no metadata to restore and read the mapping of its name, and not yet
-    /// checked its parent.
+    /// checked a branch's parent or swapped in a scope's metadata.
     CreateNameRead,
     /// A create has found no metadata to restore and not yet swapped in the branch's metadata.
     CreateUnrestored,
     /// A create has swapped in the branch's metadata and not yet claimed its name.
     CreateMetadataStored,
-    /// A create has claimed its name and not yet stored the latest revision.
+    /// A create has claimed its name and not yet stored a branch's latest revision, or answered a
+    /// scope.
     CreateNameClaimed,
-    /// A restore has read the branch's metadata and not yet made its checks.
+    /// A restore has read the record's metadata and not yet made its checks.
     RestoreMetadataRead,
     /// A restore has made its checks and not yet recorded itself in the metadata.
     RestoreChecked,
@@ -297,12 +299,19 @@ pub enum BranchStep {
     PendingRestoreSettled,
     /// An archive has read the branch's metadata and not yet looked up its name.
     ArchiveMetadataRead,
-    /// An archive has looked up the branch's name and not yet swapped the metadata.
+    /// An archive has looked up the branch's name, or found a scope live, and not yet swapped the
+    /// metadata.
     ArchiveLookedUp,
     /// An archive has swapped the metadata and not yet released the name.
     ArchiveReleasing,
     /// A protect without a remote has read the branch's metadata and not yet swapped it.
     ProtectMetadataRead,
+    /// A rename of a scope has swapped in the metadata that names it under its new name, and not
+    /// yet released its old name.
+    RenameReleasing,
+    /// A release of a scope's name has read the scope's metadata and not yet swapped the name's
+    /// mapping.
+    ReleaseChecked,
 }
 
 /// Where a held task reports each point it reaches, and what it waits for to go on.
@@ -341,6 +350,33 @@ pub fn step_branch_writes<F: Future>(
 /// Stops this task at `step`, where it runs under [`step_branch_writes`].
 pub(crate) async fn branch_step(step: BranchStep) {
     stop_where_held(&STEPPED, step).await;
+}
+
+/// A point of a clone's discovery where a task run under [`step_discovery`] stops.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DiscoveryStep {
+    /// The walk has ended and discovery is not yet marked complete.
+    Walked,
+}
+
+tokio::task_local! {
+    static DISCOVERY_STEPPED: Hold<DiscoveryStep>;
+}
+
+/// Runs `future`, stopping at each [`DiscoveryStep`] it reaches: the step is sent on `reached`,
+/// and the task waits for a notification of `resume` before it goes on. Tasks `future` spawns don't
+/// stop.
+pub fn step_discovery<F: Future>(
+    reached: tokio::sync::mpsc::UnboundedSender<DiscoveryStep>,
+    resume: Arc<Notify>,
+    future: F,
+) -> impl Future<Output = F::Output> {
+    DISCOVERY_STEPPED.scope(Hold { reached, resume }, future)
+}
+
+/// Stops this task at `step`, where it runs under [`step_discovery`].
+pub(crate) async fn discovery_step(step: DiscoveryStep) {
+    stop_where_held(&DISCOVERY_STEPPED, step).await;
 }
 
 /// A point of a move of the external root where a task run under [`step_moves`] stops.
@@ -503,6 +539,7 @@ tokio::task_local! {
     #[cfg(target_os = "linux")]
     static DRAIN_HOLD: Hold<()>;
     static IN_MEMORY_STORES_HOLD: Hold<()>;
+    static IDENTITY_LOOKUP_HOLD: Hold<()>;
 }
 
 /// Runs `future`, stopping each FUSE unmount's drain it runs wherever the drain finds the inode
@@ -541,4 +578,99 @@ pub fn hold_in_memory_store_misses<F: Future>(
 /// cached, where it runs under [`hold_in_memory_store_misses`].
 pub(crate) async fn in_memory_stores_missed() {
     stop_where_held(&IN_MEMORY_STORES_HOLD, ()).await;
+}
+
+/// Runs `future`, stopping each open of an instance it makes where the open looks up the identity
+/// it runs as, before it does: a `()` is sent on `reached`, and the open waits for a notification
+/// of `resume` before it goes on. Tasks `future` spawns don't stop.
+pub fn hold_identity_lookups<F: Future>(
+    reached: tokio::sync::mpsc::UnboundedSender<()>,
+    resume: Arc<Notify>,
+    future: F,
+) -> impl Future<Output = F::Output> {
+    IDENTITY_LOOKUP_HOLD.scope(Hold { reached, resume }, future)
+}
+
+/// Stops this task where an open of an instance looks up its identity, where it runs under
+/// [`hold_identity_lookups`].
+pub(crate) async fn looking_up_identity() {
+    stop_where_held(&IDENTITY_LOOKUP_HOLD, ()).await;
+}
+
+/// A point of a read of a repository's files where a read held by [`hold_reads`] stops.
+#[derive(Clone, Debug)]
+pub enum ReadStep {
+    /// A commit has found the file at this path in the working tree and not yet read it.
+    CommitFileFound(crate::util::path::RelativePath),
+    /// A patch has not yet read the side of its file that stands at this path.
+    PatchSide(crate::util::path::RelativePath),
+}
+
+/// Where a read held by [`hold_reads`] reports each step it reaches, with the sender a test answers
+/// on to let it go on. A dropped sender lets it go on.
+pub type ReadStepped =
+    tokio::sync::mpsc::UnboundedSender<(ReadStep, tokio::sync::oneshot::Sender<()>)>;
+
+/// The holds of reads tests make, each with its key, the repository it holds and where it reports.
+static READ_HOLDS: std::sync::Mutex<Vec<(usize, RepositoryId, ReadStepped)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// How many holds [`READ_HOLDS`] holds, read before the lock is taken.
+static READ_HOLDS_LIVE: AtomicUsize = AtomicUsize::new(0);
+
+/// The key of the next hold [`hold_reads`] makes.
+static READ_HOLD_KEYS: AtomicUsize = AtomicUsize::new(0);
+
+/// Stops each read of the files of `repository` at every [`ReadStep`] it reaches, in any of its
+/// tasks, while the guard it answers lives: the step is sent on `reached` with a sender, on which
+/// the test answers to let the read go on. Keyed by the repository, so tests with repositories of
+/// their own don't see each other's. Where several holds name one repository, the first one made
+/// gets the steps.
+#[must_use]
+pub fn hold_reads(repository: RepositoryId, reached: ReadStepped) -> ReadsHeld {
+    let key = READ_HOLD_KEYS.fetch_add(1, Ordering::Relaxed);
+    READ_HOLDS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push((key, repository, reached));
+    READ_HOLDS_LIVE.fetch_add(1, Ordering::AcqRel);
+    ReadsHeld(key)
+}
+
+/// Ends a [`hold_reads`] when dropped.
+pub struct ReadsHeld(usize);
+
+impl Drop for ReadsHeld {
+    fn drop(&mut self) {
+        let mut holds = READ_HOLDS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let held = holds.len();
+        holds.retain(|(key, _, _)| *key != self.0);
+        if holds.len() != held {
+            READ_HOLDS_LIVE.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+}
+
+/// Stops this task at the step `step` builds, of a read of the files of `repository`, where a test
+/// holds its reads with [`hold_reads`], until the test answers. The step is built only for a held
+/// repository.
+pub(crate) async fn read_step(repository: RepositoryId, step: impl FnOnce() -> ReadStep) {
+    if READ_HOLDS_LIVE.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let reached = READ_HOLDS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .find(|(_, held, _)| *held == repository)
+        .map(|(_, _, reached)| reached.clone());
+    let Some(reached) = reached else {
+        return;
+    };
+    let (answer, answered) = tokio::sync::oneshot::channel();
+    if reached.send((step(), answer)).is_ok() {
+        let _ = answered.await;
+    }
 }

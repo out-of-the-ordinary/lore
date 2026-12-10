@@ -27,6 +27,7 @@ use lore_revision::lore::BranchId;
 use lore_revision::lore::RepositoryId;
 use lore_revision::metadata::MetadataInherit;
 use lore_revision::node::Node;
+use lore_revision::node::NodeFileMode;
 use lore_revision::node::NodeID;
 use lore_revision::node::ROOT_NODE;
 use lore_revision::relay::EventDispatcher;
@@ -40,6 +41,7 @@ use lore_revision::revision::sync::SyncOptions;
 use lore_revision::stage::StageCaseChange;
 use lore_revision::stage::StageOptions;
 use lore_revision::state::State;
+use lore_revision::state::StateError;
 
 use crate::helper::create_branch_on_instance;
 use crate::helper::test_file_write;
@@ -242,6 +244,9 @@ pub(crate) enum Edit {
     /// Gives the file at the path the executable bit, or takes it away.
     #[cfg(unix)]
     Chmod(&'static str, bool),
+    /// Gives the file at the path, once staged, the unmergeability decision the flags of
+    /// [`NodeFileMode::UNMERGEABLE`] hold, in the staged revision: the working tree holds none.
+    Unmergeable(&'static str, u16),
 }
 
 /// Makes `edits` in the working tree, stages each move as one, and commits them, answering the
@@ -285,9 +290,25 @@ pub(super) async fn commit_edits(instance: &Instance, edits: &[Edit], message: &
                 )
                 .expect("Failed to change the mode");
             }
+            Edit::Unmergeable(..) => {}
         }
     }
-    stage_and_commit(instance, &instance.path, message).await
+    stage(instance, &instance.path).await;
+    for edit in edits {
+        if let Edit::Unmergeable(path, flags) = *edit {
+            crate::helper::stage_mode_bits(
+                &instance.repository,
+                &instance.write_token,
+                path,
+                NodeFileMode::UNMERGEABLE,
+                flags,
+            )
+            .await;
+        }
+    }
+    commit(instance, message)
+        .await
+        .expect("The commit succeeds without --force")
 }
 
 pub(super) async fn switch_to(instance: &Instance, branch: &str) {
@@ -338,6 +359,19 @@ pub(super) async fn node_at(instance: &Instance, revision: Hash, path: &str) -> 
         .node(instance.repository.clone(), node)
         .await
         .expect("Failed to read the node")
+}
+
+/// The ID of the node `revision` holds at `path`.
+pub(super) async fn node_id_at(
+    instance: &Instance,
+    revision: Hash,
+    path: &str,
+) -> Result<NodeID, StateError> {
+    revision_state(instance, revision)
+        .await
+        .find_node_link(instance.repository.clone(), path)
+        .await
+        .map(|link| link.node)
 }
 
 /// Merges branch `name` into the current one, answering whether the merge committed.
@@ -422,17 +456,33 @@ pub(super) async fn names_along(instance: &Instance, revision: Hash, path: &str)
 /// Keeps `directory` out of the working tree: names it in the view and removes it from disk, as a
 /// sync to the view does.
 pub(super) fn exclude(instance: &mut Instance, directory: &str) {
+    set_view(instance, &format!("/{directory}\n"));
+    std::fs::remove_dir_all(instance.path.join(directory)).expect("Failed to remove the directory");
+}
+
+/// Gives the instance the view filter `view`, its lines, leaving the working tree as it is.
+pub(super) fn set_view(instance: &mut Instance, view: &str) {
     let dot = instance.path.join(repository::DOT_LORE);
-    std::fs::write(dot.join(repository::VIEW_FILTER), format!("/{directory}\n"))
-        .expect("Failed to write the view");
+    std::fs::write(dot.join(repository::VIEW_FILTER), view).expect("Failed to write the view");
     let filter = repository::load_filter(&instance.path).expect("Failed to load the filter");
     instance.repository = Arc::new(instance.repository.to_filter_context(filter));
-    std::fs::remove_dir_all(instance.path.join(directory)).expect("Failed to remove the directory");
 }
 
 /// Cherry-picks `revision` onto the current branch and commits it with `message`, answering the
 /// revision committed.
 pub(super) async fn cherry_pick(instance: &Instance, revision: Hash, message: &str) -> Hash {
+    try_cherry_pick(instance, revision, message)
+        .await
+        .expect("Failed to cherry-pick")
+}
+
+/// Cherry-picks `revision` onto the current branch and commits it with `message`, answering what
+/// the cherry-pick answers.
+pub(super) async fn try_cherry_pick(
+    instance: &Instance,
+    revision: Hash,
+    message: &str,
+) -> Result<Hash, MergeError> {
     lore_revision::revision::cherry_pick::cherry_pick_boxed(
         instance.repository.clone(),
         &instance.write_token,
@@ -444,5 +494,4 @@ pub(super) async fn cherry_pick(instance: &Instance, revision: Hash, message: &s
         },
     )
     .await
-    .expect("Failed to cherry-pick")
 }

@@ -30,6 +30,7 @@ renders as a trailing separator, which the whitespace hook rejects — write the
 * [`lore repository create`↴](#lore-repository-create)
 * [`lore repository clone`↴](#lore-repository-clone)
 * [`lore repository delete`↴](#lore-repository-delete)
+* [`lore repository rename`↴](#lore-repository-rename)
 * [`lore repository verify`↴](#lore-repository-verify)
 * [`lore repository verify state`↴](#lore-repository-verify-state)
 * [`lore repository verify fragment`↴](#lore-repository-verify-fragment)
@@ -119,6 +120,11 @@ renders as a trailing separator, which the whitespace hook rejects — write the
 * [`lore file dependency add`↴](#lore-file-dependency-add)
 * [`lore file dependency remove`↴](#lore-file-dependency-remove)
 * [`lore file dependency list`↴](#lore-file-dependency-list)
+* [`lore file unmergeable`↴](#lore-file-unmergeable)
+* [`lore file unmergeable set`↴](#lore-file-unmergeable-set)
+* [`lore file unmergeable clear`↴](#lore-file-unmergeable-clear)
+* [`lore file unmergeable auto`↴](#lore-file-unmergeable-auto)
+* [`lore file unmergeable show`↴](#lore-file-unmergeable-show)
 * [`lore file stage`↴](#lore-file-stage)
 * [`lore file stage move`↴](#lore-file-stage-move)
 * [`lore file stage merge`↴](#lore-file-stage-merge)
@@ -172,6 +178,11 @@ renders as a trailing separator, which the whitespace hook rejects — write the
 * [`lore lock status`↴](#lore-lock-status)
 * [`lore lock query`↴](#lore-lock-query)
 * [`lore lock release`↴](#lore-lock-release)
+* [`lore scope`↴](#lore-scope)
+* [`lore scope create`↴](#lore-scope-create)
+* [`lore scope info`↴](#lore-scope-info)
+* [`lore scope rename`↴](#lore-scope-rename)
+* [`lore scope archive`↴](#lore-scope-archive)
 * [`lore service`↴](#lore-service)
 * [`lore service run`↴](#lore-service-run)
 * [`lore service start`↴](#lore-service-start)
@@ -217,6 +228,7 @@ renders as a trailing separator, which the whitespace hook rejects — write the
 * `sync` — Synchronize to a repository state
 * `push` — Push commits to remote
 * `lock` — Lock file
+* `scope` — Manage the scopes of the repository
 * `service` — Manage the repository in a service process
 * `notification` — Notifications
 * `completions` — Generate terminal autocompletions
@@ -228,9 +240,14 @@ renders as a trailing separator, which the whitespace hook rejects — write the
 * `--log-level <level>` — Set the logging level
 * `-d`, `--debug` — Enable debug output
 * `-f`, `--force` — Force the operation if possible
-* `--dry-run` — Dry run mode, only report what would have been changed and perform no changes to local file system
+* `--dry-run` — Dry run mode, only report what would have been changed and perform no changes, locally or on the remote
+* `-j`, `--json` — Write the command's events as JSON instead of formatted text: one object per line, with the event's
+  name in `tagName` and its fields in `data`. Turns off pagination. `lore completions` and `lore logfile info` always
+  write text
 * `-P`, `--no-pager` — Disable pagination
 * `--offline` — Force offline mode
+* `--no-block` — Fail at once with exit code 55 where opening the instance would wait for another command or process
+  using it; retry later. Once the instance is open, the command runs as without it
 * `--remote` — Use remote data
 * `--local` — Use local data
 * `--identity <IDENTITY>` — Use given identity
@@ -249,6 +266,8 @@ renders as a trailing separator, which the whitespace hook rejects — write the
 * `--search-nearest` — Set to search for nearest match when matching revisions
 * `--no-gc` — Prevent automatic incremental garbage collection for this command; it otherwise runs in the background on
   writes. `lore repository gc` always runs a full pass regardless
+* `--no-background-flush` — Leave the local stores' background index writes, eviction's included, until the command
+  ends. In the Lore service, the background writes of every other command on the same store wait as well
 * `--sync-data` — Force sync data to storage media during flush
 * `--fast-flush` — Have the command's flushes write the local stores' index in place rather than replacing each of its
   files through a temporary file. Faster where creating files is slow, but if the process stops or a write fails while a
@@ -278,6 +297,7 @@ Repository commands
 * `create` — Create a repository in the given directory
 * `clone` — Clone a remote repository into the given path
 * `delete` — Delete a repository
+* `rename` — Rename a repository
 * `verify` — Verify repository state consistency
 * `dump` — Dump repository state information
 * `gc` — Run a full garbage collection pass on the local repository store
@@ -369,8 +389,7 @@ Create a repository in the given directory
       Use whichever VFS system is preferred based on the user's system
     - `swfs`:
       Use Epic's Split Write File System as the Virtual File System. An SWFS instance keeps its content in the shared
-      store made for its remote, so it needs a reachable remote: it cannot be created offline, or for a repository with
-      no remote
+      store of its remote. Creating the instance makes that store if it doesn't exist
     - `fuse`:
       A writable virtual instance: a Linux FUSE mount served by the Lore service
 
@@ -401,8 +420,9 @@ cannot. A bare or virtual instance writes no files and reads them from the remot
 * `--bare` — Clone without files, only fetch latest revision tree. Don't commit after merging, reverting or
   cherry-picking in such an instance: the commit can delete a directory the instance never had on disk, with everything
   in it
-* `--direct-file-write` — Write directly to the destination file instead of write to a temporary file and move into
-  place
+* `--direct-file-write` — On Windows, write files past the file cache. A clone writes every file directly, with no
+  temporary file, with or without this option. Applies to this clone only: the new instance's `[file] direct_write`
+  setting is left as it is, and later commands follow that setting
 * `--vfs <VFS>` — Virtual File System type. When not 'none', creates a VFS as the repository directory, over a shared store as if --use-shared-store were given
 
   Default value: `none`
@@ -414,14 +434,13 @@ cannot. A bare or virtual instance writes no files and reads them from the remot
       Use whichever VFS system is preferred based on the user's system
     - `swfs`:
       Use Epic's Split Write File System as the Virtual File System. An SWFS instance keeps its content in the shared
-      store made for its remote, so it needs a reachable remote: it cannot be created offline, or for a repository with
-      no remote
+      store of its remote. Creating the instance makes that store if it doesn't exist
     - `fuse`:
       A writable virtual instance: a Linux FUSE mount served by the Lore service
 
 * `--layer <repository>` — Layer to add
 * `--layer-metadata <key>` — Metadata key to link layer revisions with
-* `--prefetch <file>` — Access recording whose paths a FUSE instance warms in the background (one path per line, directories ending with `/`)
+* `--prefetch <file>` — Access recording whose paths a virtual instance warms in the background (one path per line, directories ending with `/`)
 * `--use-shared-store` — Use the shared store rather than create a local immutable store. A VFS always does
 * `--shared-store-path <SHARED_STORE_PATH>` — Use this path rather than the system default as the shared store location
 * `--no-tracking` — Clone without local repository tracking (memory-only stores)
@@ -434,6 +453,9 @@ cannot. A bare or virtual instance writes no files and reads them from the remot
 
   Default value: `0`
 
+* `--max-capacity <fragments>` — Fragments the new instance's store holds before eviction removes some, defaults to 2000000. The periodic eviction pass treats a value below 1048576 as 1048576. Ignored over a shared store and with --no-tracking
+* `--max-size <bytes>` — Bytes the new instance's store holds before compaction reclaims space, defaults to 10 GiB. Ignored over a shared store and with --no-tracking
+
 ## `lore repository delete`
 
 Delete a repository
@@ -443,6 +465,31 @@ Delete a repository
 ###### **Arguments:**
 
 * `<url>` — URL of repository, or a bare name or ID resolved against this repository's remote
+
+## `lore repository rename`
+
+Rename a repository
+
+The repository keeps its ID, so instances, links and layers that refer to it keep working without a new clone. The old
+name is free once the rename completes: a clone or lookup by the old name finds no repository, and another repository
+can take it unless the remote's registry keeps it. Renaming takes the permission that deleting the repository takes:
+`owner` or `admin`, or `write` for the repository's creator.
+
+A rename the remote may have stopped after its checks passed fails as incomplete, with exit code 54, naming the
+repository by a URL that carries its ID. Running the same rename again on that URL is safe and completes it; if another
+repository has taken the new name meanwhile, rename the repository back to its old name. A rename that fails as
+disconnected can also be incomplete. A rename to the name the repository already holds succeeds.
+
+**Usage:** `lore repository rename --name <new-name> [url]`
+
+###### **Arguments:**
+
+* `<url>` — URL of repository, or a bare name or ID resolved against the current instance's remote. Defaults to the
+  repository of the current instance
+
+###### **Options:**
+
+* `--name <new-name>` — The new name of the repository
 
 ## `lore repository verify`
 
@@ -593,7 +640,10 @@ Instance management
 
 ###### **Subcommands:**
 
-* `list` — List the registered instances of this repository that the local store can read
+* `list` — List the registered instances of this repository that the local store can read. A virtual instance is
+  listed with its VFS, `swfs` or `fuse`. If the Lore service runs the command, the listing also says whether the
+  instance is mounted. Otherwise the mount state is unknown. An instance whose VFS can't be read is listed with
+  `(vfs unreadable)`, and a warning gives the reason
 * `prune` — Remove stale instance registrations: paths that no longer exist, paths that hold no revision, paths that now
   hold a different instance, and registrations whose data is missing from the local store or malformed. An SWFS instance
   is kept while its `.lore` remains in the external root, even when it's not mounted, and so is an instance whose
@@ -613,7 +663,10 @@ Instance management
 
 ## `lore repository instance list`
 
-List the registered instances of this repository that the local store can read
+List the registered instances of this repository that the local store can read. A virtual instance is listed with its
+VFS, `swfs` or `fuse`. If the Lore service runs the command, the listing also says whether the instance is mounted.
+Otherwise the mount state is unknown. An instance whose VFS can't be read is listed with `(vfs unreadable)`, and a
+warning gives the reason
 
 **Usage:** `lore repository instance list`
 
@@ -751,6 +804,11 @@ Create a new branch
 ###### **Options:**
 
 * `--id <id>` — Optional explicit branch ID (hex-encoded 16-byte identifier)
+* `--scope <id|name>` — Scope to create the branch in, by ID or by the name of a live scope, which the remote is asked
+  for. Without it a new branch inherits the scope of its parent, and an archived branch that `--id` restores keeps its
+  scope. Push a branch created with `--scope` before the branches created off it: a branch the remote creates takes the
+  scope of the nearest branch of its stack the remote holds, and keeps it. A server that predates scopes fails the
+  create as unsupported, and puts a branch whose first push it receives in the default scope
 
 ## `lore branch switch`
 
@@ -975,6 +1033,14 @@ revision
 
 * `--source <source>` — Name of the source branch
 * `--auto-resolve` — Attempt to auto resolve conflicts if true
+* `--file-diff` — If given, also print the patch of each listed file that has one, as `lore file diff` prints it:
+  two-way for a revision diff, three-way for a branch diff. `-U`, `--ignore-space-at-eol` and `--ignore-space-change`
+  need it
+* `-U`, `--context <n>` — Number of unchanged context lines to show around each hunk
+
+  Default value: `3`
+* `--ignore-space-at-eol` — Treat lines that differ only in trailing whitespace as unchanged
+* `--ignore-space-change` — Collapse runs of internal whitespace to a single space before comparing
 
 ## `lore branch archive`
 
@@ -1160,6 +1226,7 @@ Get info about a revision
 
 * `--delta` — Show delta information
 * `--metadata` — Show file metadata information
+* `--repository-id <id>` — Read the revision in the repository with this ID, through this instance. In another repository, a revision that names no branch, or no revision, is taken on its default branch
 
 ## `lore revision commit`
 
@@ -1251,6 +1318,14 @@ Diff two revisions
 * `--target <revision_target>` — Target revision to compare, by default the current revision
 * `--path <PATH>` — Optional path in repository
 * `--targets <file>` — Path to a targets file
+* `--file-diff` — If given, also print the patch of each listed file that has one, as `lore file diff` prints it:
+  two-way for a revision diff, three-way for a branch diff. `-U`, `--ignore-space-at-eol` and `--ignore-space-change`
+  need it
+* `-U`, `--context <n>` — Number of unchanged context lines to show around each hunk
+
+  Default value: `3`
+* `--ignore-space-at-eol` — Treat lines that differ only in trailing whitespace as unchanged
+* `--ignore-space-change` — Collapse runs of internal whitespace to a single space before comparing
 
 ## `lore revision find`
 
@@ -1563,6 +1638,7 @@ File commands
 * `info` — Get info about the given file or directory
 * `metadata` — Manage metadata of a given file or directory
 * `dependency` — Manage file dependencies of files outside links
+* `unmergeable` — Decide whether files are unmergeable, or show what decides it
 * `stage` — Stage changes for commit
 * `dirty` — Mark files as dirty so they show up in `lore status` and get picked up by directory-scoped `lore stage` (no
   content is read or staged)
@@ -1707,6 +1783,108 @@ List dependencies or dependents for files
   Default value: `0`
 * `--revision <revision>` — Revision to query (defaults to staged/current)
 
+## `lore file unmergeable`
+
+Decide whether files are unmergeable, or show what decides it
+
+**Usage:** `lore file unmergeable <COMMAND>`
+
+###### **Subcommands:**
+
+* `set` — Make files unmergeable, whatever the repository's extension list says
+* `clear` — Make files mergeable, whatever the repository's extension list says
+* `auto` — Remove files' own decisions, so the repository's extension list decides
+* `show` — Show whether files are unmergeable, and what decided it: the file's own decision, the repository's extension
+  list, or neither
+
+
+
+## `lore file unmergeable set`
+
+Make files unmergeable, whatever the repository's extension list says.
+
+Stages each file with the decision, as any staged file is staged: the next commit records the decision with what the
+working tree holds then, a deletion included, so edits to the file that aren't staged yet go into that commit too. That
+commit reads every file staged, one whose content is unchanged included. Nothing on disk changes. A directory stands for
+every file below it, except the files below a link's mount, and a path naming a link, its mount or a path inside it is
+refused. A file that is unmergeable by its own decision already is left as it is.
+
+Files the view leaves out are reached only with `--force`, as a forced stage reaches them: without it, a directory
+passes them by and a path naming one is refused. A file the view leaves out, with no file in the working tree at its
+path, keeps its committed content where only decisions are staged for it, and `lore --force unstage` takes its decision
+back.
+
+**Usage:** `lore file unmergeable set <paths|--targets <file>>`
+
+###### **Arguments:**
+
+* `<paths>` — Any number of paths or files
+
+###### **Options:**
+
+* `--targets <file>` — Path to a targets file containing all the paths to all files
+
+
+
+## `lore file unmergeable clear`
+
+Make files mergeable, whatever the repository's extension list says.
+
+Stages each file with the decision, as `set` does: the next commit records it with what the working tree holds then, a
+deletion included.
+
+**Usage:** `lore file unmergeable clear <paths|--targets <file>>`
+
+###### **Arguments:**
+
+* `<paths>` — Any number of paths or files
+
+###### **Options:**
+
+* `--targets <file>` — Path to a targets file containing all the paths to all files
+
+
+
+## `lore file unmergeable auto`
+
+Remove files' own decisions, so the repository's extension list decides.
+
+Stages each file without a decision of its own, as `set` stages one: the next commit records it with what the working
+tree holds then, a deletion included.
+
+**Usage:** `lore file unmergeable auto <paths|--targets <file>>`
+
+###### **Arguments:**
+
+* `<paths>` — Any number of paths or files
+
+###### **Options:**
+
+* `--targets <file>` — Path to a targets file containing all the paths to all files
+
+
+
+## `lore file unmergeable show`
+
+Show whether files are unmergeable, and what decided it: the file's own decision, the repository's extension list, or
+neither.
+
+Reads the staged revision, so a decision staged and not committed yet shows. Every file the paths name is shown, those
+the view leaves out included. The extension list is read from the remote, or from the local store with `--local` or
+`--offline` and where the remote can't be reached. Changes nothing.
+
+**Usage:** `lore file unmergeable show <paths|--targets <file>>`
+
+###### **Arguments:**
+
+* `<paths>` — Any number of paths or files
+
+###### **Options:**
+
+* `--targets <file>` — Path to a targets file containing all the paths to all files
+
+
+
 ## `lore file stage`
 
 Stage changes for commit.
@@ -1803,6 +1981,13 @@ filesystem walk. For bulk reconciliation across a tree, prefer `lore status --sc
 ###### **Options:**
 
 * `--targets <file>` — Path to a targets file containing all the paths to all files
+* `--check-dirty` — Mark a file the current revision holds only where its name, size, mode or modified time changed.
+
+  Its name as the file system spells it is compared with the name Lore holds for it, a rename marked with `lore dirty
+  move` included, its size and its mode with the current revision, and its modified time with its modified-time record.
+  A file that matches is left unmarked, and its dirty mark is cleared unless it is staged or marked moved, or lies in a
+  folder of a linked repository that another link also mounts. No content is read, so a file with no record is marked,
+  as is each file of a FUSE instance.
 
 ## `lore file dirty move`
 
@@ -2163,12 +2348,12 @@ Link commands
 
 Link to the given point in the repository and subpath from the given repository
 
-**Usage:** `lore link add [OPTIONS] <link_path> <link_url> <source_path>`
+**Usage:** `lore link add [OPTIONS] <link_path> <repository> <source_path>`
 
 ###### **Arguments:**
 
 * `<link_path>` — Path in the current repository where the repository should be linked in
-* `<link_url>` — Repository URL
+* `<repository>` — Name, ID or URL of a repository on this repository's remote
 * `<source_path>` — Path in the link repository that should be linked in
 
 ###### **Options:**
@@ -2285,8 +2470,9 @@ cannot. A bare or virtual instance writes no files and reads them from the remot
 * `--bare` — Clone without files, only fetch latest revision tree. Don't commit after merging, reverting or
   cherry-picking in such an instance: the commit can delete a directory the instance never had on disk, with everything
   in it
-* `--direct-file-write` — Write directly to the destination file instead of write to a temporary file and move into
-  place
+* `--direct-file-write` — On Windows, write files past the file cache. A clone writes every file directly, with no
+  temporary file, with or without this option. Applies to this clone only: the new instance's `[file] direct_write`
+  setting is left as it is, and later commands follow that setting
 * `--vfs <VFS>` — Virtual File System type. When not 'none', creates a VFS as the repository directory, over a shared store as if --use-shared-store were given
 
   Default value: `none`
@@ -2298,14 +2484,13 @@ cannot. A bare or virtual instance writes no files and reads them from the remot
       Use whichever VFS system is preferred based on the user's system
     - `swfs`:
       Use Epic's Split Write File System as the Virtual File System. An SWFS instance keeps its content in the shared
-      store made for its remote, so it needs a reachable remote: it cannot be created offline, or for a repository with
-      no remote
+      store of its remote. Creating the instance makes that store if it doesn't exist
     - `fuse`:
       A writable virtual instance: a Linux FUSE mount served by the Lore service
 
 * `--layer <repository>` — Layer to add
 * `--layer-metadata <key>` — Metadata key to link layer revisions with
-* `--prefetch <file>` — Access recording whose paths a FUSE instance warms in the background (one path per line, directories ending with `/`)
+* `--prefetch <file>` — Access recording whose paths a virtual instance warms in the background (one path per line, directories ending with `/`)
 * `--use-shared-store` — Use the shared store rather than create a local immutable store. A VFS always does
 * `--shared-store-path <SHARED_STORE_PATH>` — Use this path rather than the system default as the shared store location
 * `--no-tracking` — Clone without local repository tracking (memory-only stores)
@@ -2317,6 +2502,9 @@ cannot. A bare or virtual instance writes no files and reads them from the remot
 * `--dependency-depth-limit <depth>` — Maximum dependency traversal depth (0 means unlimited)
 
   Default value: `0`
+
+* `--max-capacity <fragments>` — Fragments the new instance's store holds before eviction removes some, defaults to 2000000. The periodic eviction pass treats a value below 1048576 as 1048576. Ignored over a shared store and with --no-tracking
+* `--max-size <bytes>` — Bytes the new instance's store holds before compaction reclaims space, defaults to 10 GiB. Ignored over a shared store and with --no-tracking
 
 ## `lore stage`
 
@@ -2414,6 +2602,13 @@ a full `--scan`. For bulk reconciliation across a tree, prefer `lore status --sc
 ###### **Options:**
 
 * `--targets <file>` — Path to a targets file containing all the paths to all files
+* `--check-dirty` — Mark a file the current revision holds only where its name, size, mode or modified time changed.
+
+  Its name as the file system spells it is compared with the name Lore holds for it, a rename marked with `lore dirty
+  move` included, its size and its mode with the current revision, and its modified time with its modified-time record.
+  A file that matches is left unmarked, and its dirty mark is cleared unless it is staged or marked moved, or lies in a
+  folder of a linked repository that another link also mounts. No content is read, so a file with no record is marked,
+  as is each file of a FUSE instance.
 
 ## `lore dirty move`
 
@@ -2647,6 +2842,68 @@ Release lock on file(s)
 * `--branch <branch>` — Branch where lock was acquired
 * `--owner <owner>` — Owner of the lock
 
+## `lore scope`
+
+Manage the scopes of the repository
+
+**Usage:** `lore scope <COMMAND>`
+
+###### **Subcommands:**
+
+* `create` — Create a scope, and print its ID. The name `default` is reserved. With the ID of an archived scope,
+  restore that scope under the name
+* `info` — Show a scope, named by its ID or by the name of a live scope
+* `rename` — Rename a live scope. The default scope can't be renamed
+* `archive` — Archive a scope: its name stops naming it, and its branches keep working. The default scope can't be
+  archived
+
+## `lore scope create`
+
+Create a scope, and print its ID. The name `default` is reserved. With the ID of an archived scope, restore
+that scope under the name
+
+**Usage:** `lore scope create [OPTIONS] <name>`
+
+###### **Arguments:**
+
+* `<name>` — Name of the scope
+
+###### **Options:**
+
+* `--id <id>` — Optional explicit scope ID (hex-encoded 16-byte identifier). The ID of an archived scope restores
+  that scope under the name
+
+## `lore scope info`
+
+Show a scope, named by its ID or by the name of a live scope
+
+**Usage:** `lore scope info <id|name>`
+
+###### **Arguments:**
+
+* `<id|name>` — ID of the scope, or name of a live scope
+
+## `lore scope rename`
+
+Rename a live scope. The default scope can't be renamed
+
+**Usage:** `lore scope rename <id> <name>`
+
+###### **Arguments:**
+
+* `<id>` — ID of the scope
+* `<name>` — New name of the scope
+
+## `lore scope archive`
+
+Archive a scope: its name stops naming it, and its branches keep working. The default scope can't be archived
+
+**Usage:** `lore scope archive <id>`
+
+###### **Arguments:**
+
+* `<id>` — ID of the scope
+
 ## `lore service`
 
 Manage the repository in a service process
@@ -2818,7 +3075,8 @@ Show information about the registry of shared stores
 
 ###### **Options:**
 
-* `--include-instances <INCLUDE_INSTANCES>` — Look up all instances each shared store is used by
+* `--include-instances <INCLUDE_INSTANCES>` — Look up the instances using each shared store. A store another process
+  still holds after a 3-second wait is listed without them, with a warning
 
   Possible values: `true`, `false`
 

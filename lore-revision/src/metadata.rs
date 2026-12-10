@@ -23,11 +23,9 @@ use lore_storage::ReadOptions;
 use zerocopy::IntoBytes;
 
 use crate::errors::*;
-use crate::event::EventError;
 use crate::fs::filesystem_provider::InstanceOperation;
 use crate::fs::filesystem_provider::with_operation;
 use crate::immutable;
-use crate::interface::LoreError;
 use crate::lore::Address;
 use crate::lore::BranchId;
 use crate::lore::Context;
@@ -99,21 +97,6 @@ pub enum MetadataErrors {
     MissingIdentity,
 }
 
-impl EventError for MetadataErrors {
-    fn translated(&self) -> LoreError {
-        match self {
-            MetadataErrors::FileNotFound(_) => LoreError::NotFound,
-            MetadataErrors::Oversized(_) => LoreError::Oversized,
-            MetadataErrors::Disconnected(_) => LoreError::Connection,
-            _ => LoreError::Internal,
-        }
-    }
-
-    fn inner(&self) -> String {
-        self.to_string()
-    }
-}
-
 /// Commit message ([`MetadataType::String`])
 pub const MESSAGE: &str = "message";
 /// Timestamp when revision was committed (`u64`)
@@ -132,11 +115,11 @@ pub const MERGED_BY: &str = "merged-by";
 pub const BRANCH: &str = "branch";
 /// Associated P4 changelist ([`MetadataType::String`])
 pub const P4_CHANGELIST: &str = "p4-changelist";
-/// Originating restored revision ([`MetadataType::String`])
+/// Originating restored revision ([`MetadataType::Hash`])
 pub const RESTORED_FROM: &str = "restored-from";
-/// Originating cherry-picked revision ([`MetadataType::String`])
+/// Originating cherry-picked revision ([`MetadataType::Hash`])
 pub const CHERRY_PICKED_FROM: &str = "cherry-picked-from";
-/// Originating reverted revision ([`MetadataType::String`])
+/// Originating reverted revision ([`MetadataType::Hash`])
 pub const REVERTED_FROM: &str = "reverted-from";
 /// Change request ID of the revision ([`MetadataType::String`])
 pub const CHANGE_REQUEST: &str = "change-request";
@@ -230,8 +213,8 @@ pub(crate) async fn file_node_outside_links(
 ) -> Result<NodeID, MetadataErrors> {
     let relative_path = RelativePath::new_from_user_path(repository.require_path()?, path)
         .forward_any::<MetadataErrors>("resolving user path")?;
-    let node_link = state
-        .find_node_link(repository.clone(), relative_path.as_str())
+    let found = state
+        .locate_node(repository.clone(), relative_path.as_str())
         .await
         .map_matched_err("finding node", |m| match m {
             MatchedStateErrors::NodeNotFound(traced) => MetadataErrors::FileNotFound(
@@ -242,19 +225,18 @@ pub(crate) async fn file_node_outside_links(
             ),
             other => other.forward::<MetadataErrors>("finding node"),
         })?;
-    if !node_link.is_valid() {
+    if !found.is_valid() {
         return Err(FileNotFound {
             resource: path.to_string(),
         }
         .into());
     }
-    if node_link.crosses_link(repository, state) {
-        return Err(NotSupported {
+    found.own_node().ok_or_else(|| {
+        NotSupported {
             operation: format!("file metadata on `{relative_path}`, which is inside a link"),
         }
-        .into());
-    }
-    Ok(node_link.node)
+        .into()
+    })
 }
 
 /// Which of a source revision's keys a merge or cherry-pick carries onto the
@@ -441,6 +423,9 @@ impl Metadata {
     /// Size of the [`MetadataItem`] header preceding each entry's bytes.
     #[lore_macro::test_pub]
     const ITEM_SIZE: usize = std::mem::size_of::<u32>() * 3;
+    /// The bytes of a key held more than once that the refusal of [`Self::check_unique_keys`]
+    /// names.
+    const KEY_SHOWN: usize = 64;
 
     pub fn new() -> Self {
         Self {
@@ -710,7 +695,45 @@ impl Metadata {
 
     /// Returns the raw value bytes and the [`MetadataType`] for the given key.
     pub fn get_typed(&self, key: &str) -> Result<(&[u8], MetadataType), MetadataError> {
-        self.get_with_type(key.as_bytes())
+        self.find_typed(key)?.ok_or_else(|| {
+            FileNotFound {
+                resource: "metadata key".into(),
+            }
+            .into()
+        })
+    }
+
+    /// The raw value bytes and the [`MetadataType`] for the given key, `None` where the metadata
+    /// doesn't hold the key.
+    pub fn find_typed(&self, key: &str) -> Result<Option<(&[u8], MetadataType)>, MetadataError> {
+        let key = key.as_bytes();
+        let header_size = std::mem::size_of::<u32>() * 2;
+        let item_size = std::mem::size_of::<u32>() * 3;
+
+        let mut offset = header_size;
+        let buffer = self.buffer.as_ref();
+        while offset < self.buffer.len() {
+            let raw_pointer = unsafe { buffer.as_ptr().add(offset).cast::<MetadataItem>() };
+            let item: MetadataItem = unsafe { raw_pointer.read_unaligned() };
+
+            let key_length = item.key_length as usize;
+            let value_length = item.value_length as usize;
+            let value_type = item.value_type;
+            offset += item_size;
+
+            let key_data = unsafe { buffer.as_ptr().add(offset) };
+            let key_slice = unsafe { std::slice::from_raw_parts(key_data, key_length) };
+            offset += key_length;
+
+            if key_slice == key {
+                let value_data = unsafe { buffer.as_ptr().add(offset) };
+                let value_slice = unsafe { std::slice::from_raw_parts(value_data, value_length) };
+                return Ok(Some((value_slice, MetadataType::try_from(value_type)?)));
+            }
+
+            offset += value_length;
+        }
+        Ok(None)
     }
 
     pub fn to_string(value: &[u8]) -> Result<&str, MetadataError> {
@@ -842,46 +865,6 @@ impl Metadata {
             if key_slice == key {
                 let value_data = unsafe { buffer.as_ptr().add(offset) };
                 return Ok(unsafe { std::slice::from_raw_parts(value_data, value_length) });
-            }
-
-            offset += value_length;
-        }
-        Err(FileNotFound {
-            resource: "metadata key".into(),
-        }
-        .into())
-    }
-
-    fn get_with_type<'a>(&'a self, key: &[u8]) -> Result<(&'a [u8], MetadataType), MetadataError> {
-        if self.is_empty() {
-            return Err(FileNotFound {
-                resource: "metadata key".into(),
-            }
-            .into());
-        }
-
-        let header_size = std::mem::size_of::<u32>() * 2;
-        let item_size = std::mem::size_of::<u32>() * 3;
-
-        let mut offset = header_size;
-        let buffer = self.buffer.as_ref();
-        while offset < self.buffer.len() {
-            let raw_pointer = unsafe { buffer.as_ptr().add(offset).cast::<MetadataItem>() };
-            let item: MetadataItem = unsafe { raw_pointer.read_unaligned() };
-
-            let key_length = item.key_length as usize;
-            let value_length = item.value_length as usize;
-            let value_type = item.value_type;
-            offset += item_size;
-
-            let key_data = unsafe { buffer.as_ptr().add(offset) };
-            let key_slice = unsafe { std::slice::from_raw_parts(key_data, key_length) };
-            offset += key_length;
-
-            if key_slice == key {
-                let value_data = unsafe { buffer.as_ptr().add(offset) };
-                let value_slice = unsafe { std::slice::from_raw_parts(value_data, value_length) };
-                return Ok((value_slice, MetadataType::try_from(value_type)?));
             }
 
             offset += value_length;
@@ -1286,6 +1269,63 @@ impl Metadata {
         Ok(())
     }
 
+    /// Refuse metadata that holds a key more than once with [`InvalidArguments`], whatever the
+    /// entries' type tags, and metadata over [`METADATA_MAX_SIZE`] with [`Oversized`].
+    ///
+    /// Takes each entry's key with its hash ([`lore_storage::hash_string_bytes`]) in one walk of
+    /// the entries, into one allocation sized to the most entries the buffer can hold, sorts them
+    /// by hash, comparing the keys' bytes only where two hashes are equal, and compares
+    /// neighbours. A key held twice has equal hashes, so its entries are neighbours.
+    /// [`METADATA_MAX_SIZE`] bounds the entry count: an entry takes [`Self::ITEM_SIZE`] bytes and
+    /// its key, so metadata holds at most 87,380 entries, and at most 74,307 of distinct keys,
+    /// since only 257 keys are shorter than two bytes and 65,536 are two bytes long.
+    pub fn check_unique_keys(&self) -> Result<(), MetadataError> {
+        self.check_size()?;
+        let buffer = self.buffer.as_ref();
+        let mut keys = Vec::with_capacity(buffer.len() / Self::ITEM_SIZE);
+        keys.extend(self.entries().map(|(key, _, _)| {
+            (
+                lore_storage::hash_string_bytes(key),
+                Self::key_span(buffer, key),
+            )
+        }));
+        let key_of = |&(start, end): &(u32, u32)| &buffer[start as usize..end as usize];
+        keys.sort_unstable_by(|left, right| {
+            left.0
+                .cmp(&right.0)
+                .then_with(|| key_of(&left.1).cmp(key_of(&right.1)))
+        });
+        match keys
+            .windows(2)
+            .find(|pair| pair[0].0 == pair[1].0 && key_of(&pair[0].1) == key_of(&pair[1].1))
+        {
+            Some(pair) => Err(Self::doubled_key(key_of(&pair[0].1))),
+            None => Ok(()),
+        }
+    }
+
+    /// Where `key`, a slice of `buffer`, starts and ends in it. Both fit in a `u32` for a buffer of
+    /// at most [`METADATA_MAX_SIZE`] bytes.
+    fn key_span(buffer: &[u8], key: &[u8]) -> (u32, u32) {
+        let start = key.as_ptr() as usize - buffer.as_ptr() as usize;
+        (start as u32, (start + key.len()) as u32)
+    }
+
+    /// The refusal of a buffer that holds `key` more than once, naming at most the first
+    /// [`Self::KEY_SHOWN`] bytes of the key, so that a key of up to [`METADATA_MAX_SIZE`] bytes
+    /// doesn't size the message.
+    fn doubled_key(key: &[u8]) -> MetadataError {
+        let shown = &key[..key.len().min(Self::KEY_SHOWN)];
+        let cut = if shown.len() < key.len() { "..." } else { "" };
+        InvalidArguments {
+            reason: format!(
+                "metadata holds the key `{}{cut}` more than once",
+                String::from_utf8_lossy(shown)
+            ),
+        }
+        .into()
+    }
+
     /// Visit every entry this build can read, in stored order.
     ///
     /// An entry stored under a kind this build does not know is passed over
@@ -1293,52 +1333,52 @@ impl Metadata {
     /// readable, and a kind that cannot be named here is not one a caller could
     /// have acted on. A caller that must know a specific key was unreadable
     /// asks for it by name through [`Self::get_typed`], which refuses it, and
-    /// one that must count such entries walks them with [`Self::walk_tags`].
+    /// one that must count such entries reads them with [`Self::entries`].
     pub fn walk<F>(&self, mut work: F)
     where
         F: FnMut(&[u8], &[u8], MetadataType),
     {
-        self.walk_tags(|key, value, tag| {
+        for (key, value, tag) in self.entries() {
             if let Ok(value_type) = MetadataType::try_from(tag) {
                 work(key, value, value_type);
             }
-        });
+        }
     }
 
-    /// Visit every entry in stored order, with the type tag it is stored under,
+    /// Every entry in stored order as its key, its value and the type tag it is stored under,
     /// whether or not [`MetadataType`] defines it.
     ///
     /// Cannot fail: a buffer read from the store was checked on the way in and
     /// one built here is written entry by entry, so there is nothing left for
-    /// the walk itself to reject.
-    pub fn walk_tags(&self, mut work: impl FnMut(&[u8], &[u8], u32)) {
-        let header_size = std::mem::size_of::<u32>() * 2;
-        let item_size = std::mem::size_of::<u32>() * 3;
-
-        let mut offset = header_size;
-        while offset + item_size <= self.buffer.len() {
-            let buffer = self.buffer.as_ref();
-            let raw_pointer = unsafe { buffer.as_ptr().add(offset).cast::<MetadataItem>() };
-            let item: MetadataItem = unsafe { raw_pointer.read_unaligned() };
-
-            let key_length = item.key_length as usize;
-            let value_length = item.value_length as usize;
-            offset += item_size;
-
-            if offset + key_length + value_length > buffer.len() {
-                break;
+    /// the walk itself to reject. An entry whose lengths reach past the buffer ends it.
+    pub fn entries(&self) -> impl Iterator<Item = (&[u8], &[u8], u32)> {
+        let buffer = self.buffer.as_ref();
+        let mut offset = Self::HEADER_SIZE;
+        std::iter::from_fn(move || {
+            if offset + Self::ITEM_SIZE > buffer.len() {
+                return None;
             }
-
-            let key_data = unsafe { buffer.as_ptr().add(offset) };
-            let key_slice = unsafe { std::slice::from_raw_parts(key_data, key_length) };
-            offset += key_length;
-
-            let value_data = unsafe { buffer.as_ptr().add(offset) };
-            let value_slice = unsafe { std::slice::from_raw_parts(value_data, value_length) };
-            offset += value_length;
-
-            work(key_slice, value_slice, item.value_type);
-        }
+            // SAFETY: the entry header fits, as just checked.
+            let item: MetadataItem = unsafe {
+                buffer
+                    .as_ptr()
+                    .add(offset)
+                    .cast::<MetadataItem>()
+                    .read_unaligned()
+            };
+            let key_at = offset + Self::ITEM_SIZE;
+            let value_at = key_at + item.key_length as usize;
+            let end = value_at + item.value_length as usize;
+            if end > buffer.len() {
+                return None;
+            }
+            offset = end;
+            Some((
+                &buffer[key_at..value_at],
+                &buffer[value_at..end],
+                item.value_type,
+            ))
+        })
     }
 
     /// The addresses the address values name, in stored order. An address with a zero hash names
@@ -1390,3 +1430,21 @@ impl Metadata {
 }
 
 unsafe impl Send for Metadata {}
+
+#[cfg(feature = "test-util")]
+pub mod test_util {
+    use super::Metadata;
+
+    impl Metadata {
+        /// Append an entry of `key` and `value` under the type tag `tag` after the entries of
+        /// this metadata, which must hold one so that its header is written. No setter writes a
+        /// tag [`super::MetadataType`] doesn't define, or a second entry of a key.
+        pub fn append_raw_entry(&mut self, key: &[u8], value: &[u8], tag: u32) {
+            for field in [key.len() as u32, value.len() as u32, tag] {
+                self.buffer.extend_from_slice(&field.to_ne_bytes());
+            }
+            self.buffer.extend_from_slice(key);
+            self.buffer.extend_from_slice(value);
+        }
+    }
+}

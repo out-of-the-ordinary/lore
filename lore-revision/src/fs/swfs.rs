@@ -1,4 +1,5 @@
 pub mod absent_paths;
+pub mod across_threads;
 pub mod api_interface;
 pub mod callback_counters;
 pub mod file;
@@ -12,6 +13,7 @@ pub mod mount_resources;
 pub mod operation_lock;
 pub mod panic_guard;
 pub mod paths;
+pub mod prefetch;
 pub mod record_diff;
 pub mod renamed_at_risk;
 pub mod served_tree;

@@ -16,8 +16,18 @@ use lore_proto::lore::repository::v1::RepositoryMetadataGetRequest;
 use lore_proto::lore::repository::v1::RepositoryMetadataGetResponse;
 use lore_proto::lore::repository::v1::RepositoryMetadataSetRequest;
 use lore_proto::lore::repository::v1::RepositoryMetadataSetResponse;
+use lore_proto::lore::repository::v1::RepositoryRenameRequest;
+use lore_proto::lore::repository::v1::RepositoryRenameResponse;
+use lore_proto::lore::repository::v1::ScopeArchiveRequest;
+use lore_proto::lore::repository::v1::ScopeArchiveResponse;
+use lore_proto::lore::repository::v1::ScopeCreateRequest;
+use lore_proto::lore::repository::v1::ScopeCreateResponse;
+use lore_proto::lore::repository::v1::ScopeGetRequest;
+use lore_proto::lore::repository::v1::ScopeGetResponse;
+use lore_proto::lore::repository::v1::ScopeRenameRequest;
+use lore_proto::lore::repository::v1::ScopeRenameResponse;
 use lore_proto::lore::repository::v1::repository_service_server::RepositoryService;
-use lore_revision::environment::EnvironmentConfig;
+use lore_revision::notification::NotificationSender;
 use lore_telemetry::InstrumentProvider;
 use tonic::Request;
 use tonic::Response;
@@ -30,6 +40,11 @@ use super::repository_get;
 use super::repository_list;
 use super::repository_metadata_get;
 use super::repository_metadata_set;
+use super::repository_rename;
+use super::scope_archive;
+use super::scope_create;
+use super::scope_get;
+use super::scope_rename;
 use crate::authnz::repository_authorizer::RepositoryAuthorizer;
 use crate::authnz::repository_catalog::RepositoryCatalog;
 use crate::authnz::repository_registry::RepositoryRegistry;
@@ -60,6 +75,7 @@ pub struct LoreRepositoryV1Service {
     registry: RepositoryRegistry,
     authorizer: Arc<dyn RepositoryAuthorizer>,
     repository_catalog: Arc<dyn RepositoryCatalog>,
+    notification_sender: Arc<dyn NotificationSender>,
     immutable_store: Arc<dyn lore_storage::ImmutableStore>,
     mutable_store: Arc<dyn lore_storage::MutableStore>,
     hook_dispatcher: Arc<HookDispatcher>,
@@ -71,9 +87,10 @@ pub struct LoreRepositoryV1Service {
 impl LoreRepositoryV1Service {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
-        environment: EnvironmentConfig,
+        registry: RepositoryRegistry,
         authorizer: Arc<dyn RepositoryAuthorizer>,
         repository_catalog: Arc<dyn RepositoryCatalog>,
+        notification_sender: Arc<dyn NotificationSender>,
         immutable_store: Arc<dyn lore_storage::ImmutableStore>,
         mutable_store: Arc<dyn lore_storage::MutableStore>,
         hook_dispatcher: Arc<HookDispatcher>,
@@ -81,9 +98,10 @@ impl LoreRepositoryV1Service {
         rpc_timeout: Duration,
     ) -> Self {
         Self {
-            registry: RepositoryRegistry::of(&environment),
+            registry,
             authorizer,
             repository_catalog,
+            notification_sender,
             immutable_store,
             mutable_store,
             hook_dispatcher,
@@ -125,6 +143,25 @@ impl RepositoryService for LoreRepositoryV1Service {
                 request,
                 &self.registry,
                 &self.authorizer,
+                self.immutable_store.clone(),
+                self.mutable_store.clone(),
+                &self.instrument_provider,
+            ),
+        )
+        .await
+    }
+
+    async fn repository_rename(
+        &self,
+        request: Request<RepositoryRenameRequest>,
+    ) -> Result<Response<RepositoryRenameResponse>, Status> {
+        timeout_grpc(
+            self.rpc_timeout,
+            repository_rename::handler(
+                request,
+                &self.registry,
+                &self.authorizer,
+                &self.notification_sender,
                 self.immutable_store.clone(),
                 self.mutable_store.clone(),
                 &self.instrument_provider,
@@ -193,6 +230,73 @@ impl RepositoryService for LoreRepositoryV1Service {
                 self.authorizer.clone(),
                 self.immutable_store.clone(),
                 self.mutable_store.clone(),
+            ),
+        )
+        .await
+    }
+
+    async fn scope_create(
+        &self,
+        request: Request<ScopeCreateRequest>,
+    ) -> Result<Response<ScopeCreateResponse>, Status> {
+        timeout_grpc(
+            self.rpc_timeout,
+            scope_create::handler(
+                request,
+                &self.authorizer,
+                self.immutable_store.clone(),
+                self.mutable_store.clone(),
+                &self.instrument_provider,
+            ),
+        )
+        .await
+    }
+
+    async fn scope_get(
+        &self,
+        request: Request<ScopeGetRequest>,
+    ) -> Result<Response<ScopeGetResponse>, Status> {
+        timeout_grpc(
+            self.rpc_timeout,
+            scope_get::handler(
+                request,
+                &self.authorizer,
+                self.immutable_store.clone(),
+                self.mutable_store.clone(),
+            ),
+        )
+        .await
+    }
+
+    async fn scope_rename(
+        &self,
+        request: Request<ScopeRenameRequest>,
+    ) -> Result<Response<ScopeRenameResponse>, Status> {
+        timeout_grpc(
+            self.rpc_timeout,
+            scope_rename::handler(
+                request,
+                &self.authorizer,
+                self.immutable_store.clone(),
+                self.mutable_store.clone(),
+                &self.instrument_provider,
+            ),
+        )
+        .await
+    }
+
+    async fn scope_archive(
+        &self,
+        request: Request<ScopeArchiveRequest>,
+    ) -> Result<Response<ScopeArchiveResponse>, Status> {
+        timeout_grpc(
+            self.rpc_timeout,
+            scope_archive::handler(
+                request,
+                &self.authorizer,
+                self.immutable_store.clone(),
+                self.mutable_store.clone(),
+                &self.instrument_provider,
             ),
         )
         .await

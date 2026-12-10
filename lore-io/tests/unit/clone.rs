@@ -7,17 +7,19 @@
 //! entries, and on Windows the attributes and links its backup stream can't keep.
 
 use std::io;
+use std::path::Path;
 
 use lore_base::test_util::TempDir;
 use lore_io::clone::Backend;
+use lore_io::clone::Detection;
 use lore_io::clone::choose;
 use lore_io::clone::detect;
 use lore_io::clone::duplicate_ranges;
 use lore_io::clone::volume_of;
 
-#[test]
-fn detection_leaves_no_probe_behind() {
-    let root = TempDir::new("lore-io-clone-probe-");
+/// What [`detect`] finds for cloning from a new directory under `root` into another beside it,
+/// after asserting that the probe left neither directory holding an entry.
+fn detect_leaving_no_probe(root: &TempDir) -> Detection {
     let source = root.join("source");
     let destination = root.join("parent");
     std::fs::create_dir(&source).expect("create the source");
@@ -25,15 +27,41 @@ fn detection_leaves_no_probe_behind() {
 
     let detection = detect(&source, &destination).expect("detect the backend");
 
-    assert_eq!(detection.source, detection.destination);
     for directory in [&source, &destination] {
         assert_eq!(
             std::fs::read_dir(directory)
                 .expect("read the directory")
                 .count(),
-            0
+            0,
+            "{} holds entries",
+            directory.display()
         );
     }
+    detection
+}
+
+#[test]
+fn detection_leaves_no_probe_behind() {
+    let detection = detect_leaving_no_probe(&TempDir::new("lore-io-clone-probe-"));
+
+    assert_eq!(detection.source, detection.destination);
+}
+
+/// With `LORE_TEST_CLONE_DIR` naming a directory on a volume that clones files, such as Btrfs,
+/// XFS or a Dev Drive, the probe there clones a file, detection finds a backend that shares
+/// blocks, and the probe's files are gone. Ignored, and run with `--ignored` where the variable
+/// names such a directory.
+#[test]
+#[ignore = "needs LORE_TEST_CLONE_DIR naming a directory on a volume that clones files"]
+fn a_block_cloning_volume_named_for_the_test_detects_a_backend_that_shares_blocks() {
+    let volume =
+        std::env::var_os("LORE_TEST_CLONE_DIR").expect("LORE_TEST_CLONE_DIR names a directory");
+    let detection = detect_leaving_no_probe(&TempDir::new_in(
+        Path::new(&volume),
+        "lore-io-clone-detect-",
+    ));
+
+    assert!(detection.backend.shares_blocks(), "{:?}", detection.backend);
 }
 
 #[test]
@@ -107,8 +135,9 @@ fn duplicate_ranges_cover_whole_clusters_in_calls_under_four_gibibytes() {
     );
 }
 
-/// On Linux, the file systems Lore has verified as local and durable across a power loss are
-/// local by their `statfs` magic number, and every other is not, tmpfs included.
+/// On Linux, the file systems Lore accepts as local and durable across a power loss, overlayfs
+/// as durable as the file system of its upper layer, are local by their `statfs` magic number,
+/// and every other is not, tmpfs included.
 #[cfg(target_os = "linux")]
 #[test]
 fn a_linux_file_system_is_local_by_its_magic_number() {
@@ -120,12 +149,12 @@ fn a_linux_file_system_is_local_by_its_magic_number() {
         ("bcachefs", 0xCA45_1A4E),
         ("ext2/ext3/ext4", 0xEF53),
         ("zfs", 0x2FC1_2FC1),
+        ("overlayfs", 0x794C_7630),
     ] {
         assert!(magic_is_local(magic), "{name} is local");
     }
     for (name, magic) in [
         ("tmpfs", 0x0102_1994),
-        ("overlayfs", 0x794C_7630),
         ("nfs", 0x6969),
         ("smb2", 0xFE53_4D42),
         ("cifs", 0xFF53_4D42),
@@ -134,6 +163,39 @@ fn a_linux_file_system_is_local_by_its_magic_number() {
     ] {
         assert!(!magic_is_local(magic), "{name} is not local");
     }
+}
+
+/// A path at or below a directory the process trusts as scratch reads as local whatever its file
+/// system, and a path beside it keeps the locality its file system has. Runs where `/dev/shm` is
+/// a file system Lore hasn't verified, as tmpfs is, and returns early, passing without testing
+/// anything, elsewhere.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_trusted_scratch_reads_as_local_and_nothing_beside_it() {
+    use lore_io::clone::locality_of;
+
+    let shm = std::path::Path::new("/dev/shm");
+    if !shm.is_dir() {
+        eprintln!("skipped: no /dev/shm");
+        return;
+    }
+    let dir = TempDir::new_in(shm, "lore-io-trusted-scratch-");
+    let trusted = dir.path().join("trusted");
+    let below = trusted.join("below");
+    let beside = dir.path().join("trusted-beside");
+    for made in [&below, &beside] {
+        std::fs::create_dir_all(made).expect("make the directory");
+    }
+    if locality_of(&beside).expect("the locality").local {
+        eprintln!("skipped: /dev/shm is on a file system Lore verifies");
+        return;
+    }
+
+    lore_io::test_util::trust_scratch(&trusted);
+
+    assert!(locality_of(&trusted).expect("the locality").local);
+    assert!(locality_of(&below).expect("the locality").local);
+    assert!(!locality_of(&beside).expect("the locality").local);
 }
 
 /// On macOS, apfs is the local file system by its `f_fstypename`, and every other is not, hfs

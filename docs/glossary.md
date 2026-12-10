@@ -56,7 +56,7 @@ Also see: bare, repository instance.
 
 ### Archive
 
-To retire a branch so it no longer appears in branch listings and its name can be reused, keeping its history (`lore branch archive`). Archived branches can still be listed with `lore branch list --archived`. Archiving a scope (`lore scope archive`) likewise drops its name and keeps its state, and restoring it brings the name back.
+To retire a branch so it no longer appears in branch listings and its name can be reused, keeping its history (`lore branch archive`). Archived branches can still be listed with `lore branch list --archived`. Archiving a scope (`lore scope archive`) likewise drops its name and keeps its state, and restoring it brings the scope back under a name.
 
 Also see: branch, scope, purge.
 
@@ -128,6 +128,10 @@ The revision a branch was created at, and the last one it shares with the branch
 Also see: branch, revision identifier.
 
 ## C
+
+### Cancel token
+
+A handle a program that calls the Lore library creates to ask one or more calls to stop (`lore_cancel_token_create`, `lore_cancel`). A cancelled call stops where stopping is safe and completes with the cancelled status.
 
 ### Case handling
 
@@ -291,7 +295,7 @@ Also see: base revision, three-way merge.
 
 ### Direct write
 
-A setting that writes files in place instead of through a temporary file, which is faster but not atomic. An error while writing can leave a file incomplete.
+A setting that writes files in place instead of through a temporary file, which is faster but not atomic. An error while writing can leave a file incomplete. On Windows it also writes files past the file cache, so the first read of such a file comes from the device. `lore clone` writes every file in place whatever it says.
 
 ### Dirty
 
@@ -533,6 +537,12 @@ To combine two separate lines of history into one new merged revision (`lore bra
 
 Also see: conflict, three-way merge.
 
+### Merge copy
+
+A file a conflicted merge writes beside a conflicted file in the working tree, named after it with the suffix `~base`, `~mine` or `~theirs`, holding the common ancestor's, this branch's or the merged branch's side. While the conflict is staged, no stage adds a file named so, and the merge commit removes the copies.
+
+Also see: conflict, mine, theirs.
+
 ### Merkle tree
 
 A tree in which each node's hash derives from its children's hashes, so a single root hash identifies and verifies the whole structure. A Lore revision's files and directories are a Merkle tree, which makes structural deduplication and tamper-evidence automatic.
@@ -605,6 +615,14 @@ Also see: latest entry, chain latest.
 A mode in which commands work only with what's on the machine, without contacting the remote (`--offline`). Commands that can't work without the remote fail instead of trying to connect.
 
 Also see: remote URL.
+
+### Ordinary instance
+
+A repository instance whose working tree is a plain directory on disk, with the Lore directory inside it. It's what `lore clone` makes by default (`--vfs none`).
+
+Compare to: virtual instance.
+
+Also see: repository instance, working tree.
 
 ## P
 
@@ -690,7 +708,7 @@ Also see: conflict, mine, theirs.
 
 ### Restore
 
-To make an earlier revision's content the branch's newest state by committing it as a new revision (`lore revision restore`). History is kept: the new revision's parent is the branch's latest. Restoring an archived scope (`lore scope restore`) brings back its name instead.
+To make an earlier revision's content the branch's newest state by committing it as a new revision (`lore revision restore`). History is kept: the new revision's parent is the branch's latest. Restoring an archived scope, by creating it again with its ID (`lore scope create --id`), brings the scope back under a name instead.
 
 Compare to: revert, reset.
 
@@ -890,6 +908,14 @@ A per-instance list of path patterns (`.lore/view`) that decides which of the re
 Compare to: ignore file.
 
 Also see: sparse working tree.
+
+### Virtual instance
+
+A repository instance whose working tree is a mount that a VFS presents, SWFS on Windows or FUSE on Linux, in place of files written to disk (`--vfs`). The service process holds the mount. The instance's Lore directory is in its external directory, outside the working tree. While the instance isn't mounted, its path is empty or missing.
+
+Compare to: ordinary instance.
+
+Also see: VFS, SWFS, service process, repository instance, Lore directory.
 
 ## W
 

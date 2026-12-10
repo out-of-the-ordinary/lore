@@ -4,8 +4,7 @@
 mod auth;
 mod common;
 mod global_grants_authorizer;
-mod rebac;
 pub(crate) mod repository_authorizer;
 mod repository_catalog;
-mod repository_registry;
+pub(crate) mod repository_registry;
 mod resource_grants_authorizer;

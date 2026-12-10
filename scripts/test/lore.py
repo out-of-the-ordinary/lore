@@ -625,6 +625,17 @@ class Lore:
             **kwargs,
         )
 
+    def repository_rename(
+        self, name: str, url: str | None = None, **kwargs: Unpack[GlobalOptions]
+    ):
+        """Rename a repository to `name`. `url` is a full URL, or a bare name or
+        ID; without it, the rename addresses this instance's repository."""
+        return self.run(
+            ["repository", "rename", "--name", name]
+            + ([url] if url is not None else []),
+            **kwargs,
+        )
+
     def repository_verify(
         self,
         path: str | None = None,
@@ -649,7 +660,7 @@ class Lore:
             ["repository", "dump"]
             + (["--path", self._fix_path(path)] if path else [])
             + (["--revision", revision] if revision else [])
-            + (["--max-depth", max_depth] if max_depth else []),
+            + (["--max-depth", str(max_depth)] if max_depth else []),
             **kwargs,
         )
 
@@ -788,14 +799,28 @@ class Lore:
         self,
         name: str | None = None,
         id: str | None = None,
+        scope: str | None = None,
         **kwargs: Unpack[GlobalOptions],
     ):
         return self.run(
             ["branch", "create"]
             + ([name] if name else [])
-            + (["--id", id] if id else []),
+            + (["--id", id] if id else [])
+            + (["--scope", scope] if scope else []),
             **kwargs,
         )
+
+    def scope_create(self, name: str, id: str | None = None, **kwargs: Unpack[GlobalOptions]):
+        return self.run(["scope", "create", name] + (["--id", id] if id else []), **kwargs)
+
+    def scope_info(self, scope: str, **kwargs: Unpack[GlobalOptions]):
+        return self.run(["scope", "info", scope], **kwargs)
+
+    def scope_rename(self, id: str, name: str, **kwargs: Unpack[GlobalOptions]):
+        return self.run(["scope", "rename", id, name], **kwargs)
+
+    def scope_archive(self, id: str, **kwargs: Unpack[GlobalOptions]):
+        return self.run(["scope", "archive", id], **kwargs)
 
     def branch_switch(
         self,
@@ -977,13 +1002,19 @@ class Lore:
         target: str | None = None,
         source: str | None = None,
         auto_resolve: bool = False,
+        file_diff: bool = False,
+        context: int | None = None,
+        ignore_space_at_eol: bool = False,
+        ignore_space_change: bool = False,
         **kwargs: Unpack[GlobalOptions],
     ):
         return self.run(
             ["branch", "diff"]
             + ([target] if target else [])
             + (["--source", source] if source else [])
-            + (["--auto-resolve"] if auto_resolve else []),
+            + (["--auto-resolve"] if auto_resolve else [])
+            + (["--file-diff"] if file_diff else [])
+            + self._display_flags(context, ignore_space_at_eol, ignore_space_change),
             **kwargs,
         )
 
@@ -1256,6 +1287,10 @@ class Lore:
         target: str | None = None,
         paths: str | list[str] | Path | list[Path] | None = None,
         targets: str | None = None,
+        file_diff: bool = False,
+        context: int | None = None,
+        ignore_space_at_eol: bool = False,
+        ignore_space_change: bool = False,
         **kwargs: Unpack[GlobalOptions],
     ):
         if paths is not None:
@@ -1265,7 +1300,9 @@ class Lore:
             + ([source] if source else [])
             + (["--target", target] if target else [])
             + ([item for path in paths for item in ("--path", path)] if paths else [])
-            + (["--targets", targets] if targets else []),
+            + (["--targets", targets] if targets else [])
+            + (["--file-diff"] if file_diff else [])
+            + self._display_flags(context, ignore_space_at_eol, ignore_space_change),
             **kwargs,
         )
 
@@ -1627,6 +1664,21 @@ class Lore:
             **kwargs,
         )
 
+    def file_unmergeable(
+        self,
+        verb: str,
+        paths: str | list[str] | Path | list[Path] | None = None,
+        targets: str | None = None,
+        **kwargs: Unpack[GlobalOptions],
+    ):
+        """Runs `lore file unmergeable <verb>`, `verb` one of `set`, `clear`, `auto` and
+        `show`, on `paths`, or on the paths the targets file `targets` lists."""
+        return self.run(
+            ["file", "unmergeable", verb]
+            + (["--targets", targets] if targets else self._fix_paths(paths)),
+            **kwargs,
+        )
+
     def file_stage(
         self,
         paths: str | list[str] | Path | list[Path] | None = None,
@@ -1813,9 +1865,7 @@ class Lore:
             + (["--target", target] if target else [])
             + (["--targets", targets] if targets else [])
             + (["--diff3"] if diff3 else [])
-            + (["--context", str(context)] if context is not None else [])
-            + (["--ignore-space-at-eol"] if ignore_space_at_eol else [])
-            + (["--ignore-space-change"] if ignore_space_change else []),
+            + self._display_flags(context, ignore_space_at_eol, ignore_space_change),
             **kwargs,
         )
 
@@ -2067,6 +2117,15 @@ class Lore:
             library_path, "repository-delete", self.path, self.remote_path
         )
 
+    def repository_rename_capi(
+        self, library_path: str, name: str, repository_url: str = ""
+    ) -> int:
+        """Rename a repository through the public C API, returning the FFI code.
+        `repository_url` empty renames the repository of this instance."""
+        return self._capi_driver(
+            library_path, "repository-rename", self.path, repository_url, name
+        )
+
     def revision_sync_capi(self, library_path: str, view: str = "") -> int:
         """Sync through the public C API, returning the FFI code.
 
@@ -2281,6 +2340,8 @@ class Lore:
         dependency_recursive: bool = False,
         dependency_depth_limit: int = 0,
         no_tracking: bool = False,
+        max_capacity: int | None = None,
+        max_size: int | None = None,
         **kwargs: Unpack[GlobalOptions],
     ):
         asked_vfs = vfs
@@ -2331,7 +2392,9 @@ class Lore:
                 if dependency_depth_limit > 0
                 else []
             )
-            + (["--no-tracking"] if no_tracking else []),
+            + (["--no-tracking"] if no_tracking else [])
+            + (["--max-capacity", str(max_capacity)] if max_capacity else [])
+            + (["--max-size", str(max_size)] if max_size else []),
             **kwargs,
         )
         new_repo = Lore(
@@ -2402,6 +2465,21 @@ class Lore:
         paths = self._paths_arg(paths, relative_paths)
         return self.run(
             ["dirty"] + paths + (["--targets", targets] if targets else []), **kwargs
+        )
+
+    def check_dirty(
+        self,
+        paths: str | list[str] | Path | list[Path] | None = None,
+        targets: str | None = None,
+        relative_paths: bool = False,
+        **kwargs: Unpack[GlobalOptions],
+    ):
+        paths = self._paths_arg(paths, relative_paths)
+        return self.run(
+            ["dirty", "--check-dirty"]
+            + paths
+            + (["--targets", targets] if targets else []),
+            **kwargs,
         )
 
     def dirty_move(self, from_path: str, to_path: str, **kwargs: Unpack[GlobalOptions]):
@@ -3057,6 +3135,16 @@ class Lore:
     def generate_id():
         repo_id = uuid.uuid4().hex
         return repo_id
+
+    @staticmethod
+    def _display_flags(
+        context: int | None, ignore_space_at_eol: bool, ignore_space_change: bool
+    ) -> list[str]:
+        return (
+            (["--context", str(context)] if context is not None else [])
+            + (["--ignore-space-at-eol"] if ignore_space_at_eol else [])
+            + (["--ignore-space-change"] if ignore_space_change else [])
+        )
 
     def _fix_path(self, file: str | Path) -> str:
         if os.path.isabs(file):

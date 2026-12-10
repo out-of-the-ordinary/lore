@@ -53,8 +53,10 @@ use lore_transport::ProtocolError;
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 
+mod advance;
 mod push;
 mod races;
+mod repin;
 
 use lore_revision::branch::*;
 pub(crate) use lore_revision::test_util::write_not_a_state;
@@ -71,6 +73,7 @@ use crate::helper::committed_repository;
 use crate::helper::create_branch_on_instance;
 use crate::helper::forced_execution;
 use crate::helper::in_memory;
+use crate::helper::recorded;
 use crate::helper::setup_test_execution;
 use crate::helper::stage_paths;
 use crate::helper::test_execution_with;
@@ -84,21 +87,13 @@ use crate::paged_remote::hooked_client_stores;
 use crate::paged_remote::paging_remote;
 use crate::paged_remote::remote_line;
 use crate::paged_remote::writing_client_on;
-
-fn branch_id(byte: u8) -> BranchId {
-    BranchId::from([byte; 16])
-}
-
-fn revision(byte: u8) -> Hash {
-    Hash::from([byte; 32])
-}
-
-fn branch_point(branch: u8, revision_byte: u8) -> BranchPoint {
-    BranchPoint {
-        branch: branch_id(branch),
-        revision: revision(revision_byte),
-    }
-}
+use crate::race_fixture::branch_id;
+use crate::race_fixture::branch_point;
+use crate::race_fixture::create_on;
+use crate::race_fixture::mapped;
+pub(crate) use crate::race_fixture::null_repository;
+use crate::race_fixture::revision;
+use crate::race_fixture::with_execution;
 
 /// Names bytes that are not metadata, stored in `repository`'s local store, as the metadata of
 /// `branch`, so a read of the local copy fails.
@@ -361,44 +356,6 @@ fn metadata_creator_matches_reads_the_creator_only_for_a_filter() {
     assert!(!metadata_creator_matches(Some("ana"), &creatorless));
     assert!(metadata_creator_matches(Some("ana"), &by_ana));
     assert!(!metadata_creator_matches(Some("Ana"), &by_ana));
-}
-
-/// Run a body with an execution context installed, which the revision store
-/// reads through `execution_context()`.
-async fn with_execution<F: Future>(body: F) -> F::Output {
-    let execution = Arc::new(lore_revision::interface::ExecutionContext::new_client(
-        lore_revision::interface::LoreGlobalArgs::default(),
-        lore_revision::relay::EventDispatcher::no_dispatch(),
-    ));
-    lore_base::runtime::LORE_CONTEXT
-        .scope(execution, body)
-        .await
-}
-
-/// A repository backed by in-memory stores and no remote, so every read has to
-/// come from the revisions the test wrote.
-pub(crate) async fn null_repository() -> Arc<RepositoryContext> {
-    let immutable_store = lore_storage::local::immutable_store::create(
-        None::<&str>,
-        lore_storage::local::immutable_store::ImmutableStoreCreateOptions::none(),
-        false,
-        lore_storage::ImmutableStoreSettings::default(),
-    )
-    .await
-    .expect("in-memory immutable store");
-    let mutable_store = lore_storage::local::mutable_store::create(
-        None::<&str>,
-        lore_storage::MutableStoreSettings::default(),
-        immutable_store.clone(),
-    )
-    .await
-    .expect("in-memory mutable store");
-
-    Arc::new(RepositoryContext::new_null_context(
-        immutable_store,
-        mutable_store,
-        allow_all_repositories(),
-    ))
 }
 
 /// Write a revision carrying nothing but its parent and number, which is all
@@ -1979,15 +1936,6 @@ async fn each_relayed_diff_item_is_held_once() {
 /// The name the name-claim tests claim, release and look up.
 const CLAIMED_NAME: &str = "claimed";
 
-/// The id the mapping of `name` holds in `repository`'s local store, `None` where it holds none.
-async fn mapped(repository: &Arc<RepositoryContext>, name: &str) -> Option<BranchId> {
-    match load_name_to_id_local(repository.clone(), name).await {
-        Ok(id) => Some(id),
-        Err(err) if err.is_branch_not_found() => None,
-        Err(err) => panic!("reading the mapping of {name}: {err:?}"),
-    }
-}
-
 /// Stores `latest` as the latest revision of the id derived from `name`, the shape of a branch
 /// that takes its id from its name.
 async fn store_derived_latest(repository: &Arc<RepositoryContext>, name: &str, latest: Hash) {
@@ -3089,29 +3037,6 @@ async fn create_root(
     create_on(repository, id, name, Vec::new()).await
 }
 
-/// Creates the branch `id` named `name`, with `stack` as its branch points, with [`create`], as a
-/// file-system create does.
-async fn create_on(
-    repository: &Arc<RepositoryContext>,
-    id: BranchId,
-    name: &str,
-    stack: Vec<BranchPoint>,
-) -> Result<BranchId, BranchError> {
-    create(
-        repository.clone(),
-        &in_memory::token(),
-        id,
-        name,
-        default_category(),
-        "creator",
-        1,
-        stack,
-        false,
-        false,
-    )
-    .await
-}
-
 /// Writes the record of the root branch `id` named [`CLAIMED_NAME`] at a latest revision, claiming
 /// the name from `name_expected`.
 async fn write_record(
@@ -3128,6 +3053,7 @@ async fn write_record(
         "creator",
         1,
         Vec::new(),
+        None,
         revision(1),
         status,
         name_expected,
@@ -3706,14 +3632,13 @@ async fn restored_at(repository: &Arc<RepositoryContext>, id: BranchId) -> u64 {
         .expect("the metadata holds a restore time")
 }
 
-/// A metadata set of any key an archive or a restore writes, or a clear of one by name, fails with
-/// `InvalidArguments` before it reads anything: the keys decide what a later archive or restore of
-/// the branch does.
+/// A metadata set of any key no metadata write may add, or a clear of one by name, fails with
+/// `InvalidArguments` before it reads anything.
 #[tokio::test]
-async fn a_metadata_write_refuses_the_archive_keys() {
+async fn a_metadata_write_refuses_the_never_added_keys() {
     Box::pin(with_execution(async {
         let repository = null_repository().await;
-        for &key in lore_revision::metadata::branch::ARCHIVE_KEYS {
+        for &key in lore_revision::metadata::branch::NEVER_ADDED_KEYS {
             let set = lore_revision::metadata::branch::set_boxed(
                 repository.clone(),
                 branch_id(1),
@@ -3864,6 +3789,58 @@ async fn a_rename_of_an_archived_branch_without_a_latest_revision_fails() {
         create_root(&repository, branch_id(2), "archived")
             .await
             .expect("a create under the old name restores the branch");
+        assert_eq!(mapped(&repository, "archived").await, Some(branch_id(2)));
+    }))
+    .await;
+}
+
+/// A create that restores an archived branch without a latest revision, which its claim alone
+/// restores, fails with `BranchAlreadyExists` naming the branch where it names another scope than
+/// the branch's, and writes nothing. One that names the branch's scope restores it.
+#[tokio::test]
+async fn a_restore_of_a_branch_without_a_latest_revision_into_another_scope_fails() {
+    Box::pin(with_execution(async {
+        let repository = null_repository().await;
+        create_root(&repository, branch_id(2), "archived")
+            .await
+            .expect("an unclaimed name is created");
+        release_name(repository.clone(), "archived", branch_id(2))
+            .await
+            .expect("the branch releases its name");
+        let archived = metadata_hash(repository.clone(), branch_id(2))
+            .await
+            .expect("an archived branch keeps its metadata");
+        let token = in_memory::token();
+        let restore = |scope| {
+            create_at(
+                repository.clone(),
+                &token,
+                branch_id(2),
+                "archived",
+                default_category(),
+                "creator",
+                1,
+                Vec::new(),
+                CreateScope::Named(Some(scope)),
+                false,
+                false,
+            )
+        };
+
+        let moved = restore(lore_revision::scope::ScopeId::from([4; 16])).await;
+
+        let Err(BranchError::BranchAlreadyExists(exists)) = &moved else {
+            panic!("got {:?}", moved.as_ref().err());
+        };
+        assert_eq!(exists.branch, branch_id(2).to_string());
+        assert_eq!(
+            metadata_hash(repository.clone(), branch_id(2)).await.ok(),
+            Some(archived)
+        );
+        assert_eq!(mapped(&repository, "archived").await, None);
+        restore(lore_revision::scope::default_scope_id(repository.id))
+            .await
+            .expect("a restore that names the branch's scope restores it");
         assert_eq!(mapped(&repository, "archived").await, Some(branch_id(2)));
     }))
     .await;
@@ -4075,7 +4052,9 @@ async fn a_restore_whose_record_lands_before_it_fails_is_settled_later() {
             );
             assert_eq!(mapped(&repository, CLAIMED_NAME).await, None);
             let settled = if settle_by_archive {
-                lore_revision::branch::delete(repository.clone(), branch_id(2)).await
+                lore_revision::branch::delete(repository.clone(), branch_id(2))
+                    .await
+                    .map(|_archived| ())
             } else {
                 create_root(&repository, branch_id(2), CLAIMED_NAME)
                     .await
@@ -4722,6 +4701,8 @@ fn recording_execution(globals: LoreGlobalArgs) -> (SentEvents, Arc<ExecutionCon
 fn archive_events(events: &SentEvents) -> usize {
     let archive = std::mem::discriminant(&LoreEvent::BranchArchive(LoreBranchArchiveEventData {
         name: String::new().into(),
+        local: 0,
+        remote: 0,
     }));
     events
         .lock()
@@ -4811,7 +4792,8 @@ async fn a_delete_fails_when_the_mapping_changed_after_its_read() {
     .await;
 }
 
-/// A delete of a branch archived already fails `BranchNotFound` and sends no `BranchArchive` event.
+/// A delete answers the name it archived and that the local store named the branch, and a delete
+/// of a branch archived already fails `BranchNotFound`. Neither sends a `BranchArchive` event.
 #[tokio::test]
 async fn deleting_an_archived_branch_again_fails_branch_not_found() {
     let (events, execution) = recording_execution(LoreGlobalArgs::default());
@@ -4826,9 +4808,16 @@ async fn deleting_an_archived_branch_again_fails_branch_not_found() {
         )
         .await
         .expect("an unclaimed name is created");
-        delete(repository.clone(), branch_id(2))
+        let archived = delete(repository.clone(), branch_id(2))
             .await
             .expect("a live branch is archived");
+        assert_eq!(
+            archived,
+            ArchivedName {
+                name: CLAIMED_NAME.to_owned(),
+                local: true,
+            }
+        );
         delete(repository, branch_id(2)).await
     }))
     .await;
@@ -4840,8 +4829,8 @@ async fn deleting_an_archived_branch_again_fails_branch_not_found() {
     );
     assert_eq!(
         archive_events(&events),
-        1,
-        "only the archive sends the event"
+        0,
+        "a delete sent the archive event"
     );
 }
 
@@ -4962,8 +4951,10 @@ async fn branch_named_elsewhere(
 }
 
 /// A delete of a branch whose name the local store doesn't map, and only the remote's mapping or
-/// the id derived from the name names, succeeds and sends the event. A delete releases the mapping
-/// its lookup caches, which leaves no entry for the name, and a dry run writes none.
+/// the id derived from the name names, succeeds and answers the name, and that the archive changes
+/// the local store's names only for the derived id. A delete releases the mapping its lookup
+/// caches, which leaves no entry for the name, and a dry run writes none. No delete sends a
+/// `BranchArchive` event.
 #[tokio::test]
 async fn a_delete_of_a_name_the_local_store_does_not_map_succeeds() {
     Box::pin(with_execution(async {
@@ -4983,14 +4974,56 @@ async fn a_delete_of_a_name_the_local_store_does_not_map_succeeds() {
                 .await;
                 execution.dispatcher.drain().await;
 
-                assert!(deleted.is_ok(), "{case}: got {deleted:?}");
-                assert_eq!(archive_events(&events), 1, "{case}");
+                assert!(
+                    deleted.as_ref().is_ok_and(
+                        |archived| archived.name == CLAIMED_NAME && archived.local == derived
+                    ),
+                    "{case}: got {deleted:?}"
+                );
+                assert_eq!(
+                    archive_events(&events),
+                    0,
+                    "{case}: a delete sent the archive event"
+                );
                 assert_eq!(
                     name_entries(&stores.writer).await,
                     Vec::<BranchId>::new(),
                     "{case}: no mapping of the name is left, cached or released"
                 );
             }
+        }
+    }))
+    .await;
+}
+
+/// A delete of a branch whose id is the one derived from its name, and whose name the remote's
+/// mapping names too, answers that the archive changes the local store's names, on a dry run and
+/// on a real one: the archive swaps the metadata the local store holds for the derived id.
+#[tokio::test]
+async fn a_delete_of_a_derived_branch_the_remote_maps_reaches_the_local_store() {
+    Box::pin(with_execution(async {
+        for dry_run in [1, 0] {
+            let stores = client_stores().await;
+            let (id, _) = branch_named_elsewhere(&stores.writer, true).await;
+            let metadata = mutable_load(stores.writer.clone(), METADATA, id)
+                .await
+                .expect("loads the metadata key");
+            let remote = Arc::new(PagedRemote::new(id, revision(1)).metadata(metadata));
+
+            let (_events, execution) = recording_execution(LoreGlobalArgs {
+                dry_run,
+                ..Default::default()
+            });
+            let deleted = Box::pin(LORE_CONTEXT.scope(execution.clone(), async {
+                delete(writing_client_on(&stores, Some(remote)), id).await
+            }))
+            .await;
+            execution.dispatcher.drain().await;
+
+            assert!(
+                deleted.as_ref().is_ok_and(|archived| archived.local),
+                "dry run {dry_run}: got {deleted:?}"
+            );
         }
     }))
     .await;
@@ -6160,7 +6193,13 @@ fn reached_at(
                     repository: repository.id,
                     pin,
                     branch: in_memory::branch_id(),
-                    mount_path: format!("mount{position}"),
+                    source: lore_revision::link::LinkSource {
+                        revision: pin,
+                        node: lore_revision::node::ROOT_NODE,
+                    },
+                    place: lore_revision::link::LinkPlace::Mounted(
+                        format!("mount{position}").parse().expect("a path"),
+                    ),
                     depth: 1,
                     leads,
                 },
@@ -6512,6 +6551,7 @@ async fn bring_in_record_sets_its_metadata_back_after_a_lost_claim() {
             "creator",
             1,
             Vec::new(),
+            None,
             revision(1),
             BranchLatestStatus::Divergent,
             BranchId::default(),
@@ -6593,6 +6633,452 @@ async fn bring_in_record_keeps_metadata_another_writer_stored_after_its_read() {
             Some(other)
         );
         assert_eq!(mapped(&stores.writer, CLAIMED_NAME).await, None);
+    }))
+    .await;
+}
+
+/// A branch's metadata names its scope by an id under `scope`, and the default scope of its
+/// repository by holding none. `recorded_scope`, `scope` and the branch's descriptive fields read
+/// the value as a branch name mapping's value is read: its first 16 bytes, whatever its type, are
+/// the id, and a shorter value, or 16 zero bytes, records none.
+#[tokio::test]
+async fn the_scope_reads_from_the_metadata_or_is_the_default() {
+    use lore_revision::branch::recorded_scope;
+    use lore_revision::metadata::Metadata;
+    use lore_revision::metadata::MetadataType;
+    use lore_revision::scope::ScopeId;
+
+    with_execution(async {
+        let stores = client_stores().await;
+        let writer = &stores.writer;
+        let id = branch_id(1);
+        store_scoped_metadata(writer, id, None).await;
+        let default = lore_revision::scope::default_scope_id(writer.id);
+        let binary = MetadataType::Binary;
+        let cases = [
+            ("no value", None, None),
+            (
+                "an id",
+                Some((&[5u8; 16][..], binary)),
+                Some(ScopeId::from([5u8; 16])),
+            ),
+            (
+                "a longer value",
+                Some((&[6u8; 20][..], binary)),
+                Some(ScopeId::from([6u8; 16])),
+            ),
+            ("a shorter value", Some((&[5u8; 15][..], binary)), None),
+            ("zero", Some((&[0u8; 16][..], binary)), None),
+            (
+                "a string",
+                Some((&b"sixteen-byte-str"[..], MetadataType::String)),
+                Some(ScopeId::from(*b"sixteen-byte-str")),
+            ),
+        ];
+        for (name, value, expected) in cases {
+            let mut metadata = Metadata::new();
+            if let Some((value, value_type)) = value {
+                metadata
+                    .set_typed(SCOPE, value, value_type)
+                    .expect("set scope");
+            }
+            let fields = lore_revision::branch::branch_metadata(writer.clone(), id, &metadata)
+                .await
+                .expect("reading the descriptive fields");
+
+            assert_eq!(
+                (
+                    recorded_scope(&metadata).ok(),
+                    scope(&metadata, writer.id).ok(),
+                    fields.scope
+                ),
+                (Some(expected), Some(expected.unwrap_or(default)), expected),
+                "{name}"
+            );
+        }
+    })
+    .await;
+}
+
+/// Stores local metadata of branch `id` of `writer`, recording `scope` where it is set.
+async fn store_scoped_metadata(
+    writer: &Arc<RepositoryContext>,
+    id: BranchId,
+    scope: Option<lore_revision::scope::ScopeId>,
+) {
+    let mut metadata = lore_revision::metadata::Metadata::new();
+    metadata_populate(
+        &mut metadata,
+        id,
+        &id.to_string(),
+        default_category(),
+        "creator",
+        1,
+        Vec::new(),
+    )
+    .expect("populating the branch's metadata");
+    if let Some(scope) = scope {
+        metadata
+            .set_binary(SCOPE, scope.data())
+            .expect("recording the scope");
+    }
+    let hash = metadata
+        .serialize(writer.clone())
+        .await
+        .expect("storing the branch's metadata");
+    mutable_store_metadata(writer.clone(), id, hash)
+        .await
+        .expect("storing the branch's local metadata hash");
+}
+
+/// The stack of `branches`, parent first.
+fn stack_of(branches: &[BranchId]) -> Vec<BranchPoint> {
+    branches
+        .iter()
+        .map(|&branch| BranchPoint {
+            branch,
+            revision: revision(1),
+        })
+        .collect()
+}
+
+/// The scope a branch inherits as the local store knows it is that of the nearest branch of its
+/// stack whose local metadata records one, a branch the instance has synchronized with the remote
+/// included. A synchronized branch whose metadata records none answers the default scope and ends
+/// the walk, and a branch the remote doesn't hold yet is passed over. Where no branch answers, the
+/// scope is the default.
+#[tokio::test]
+async fn the_local_inherited_scope_is_the_nearest_the_local_store_knows() {
+    with_execution(async {
+        let stores = client_stores().await;
+        let writer = &stores.writer;
+        let scoped = lore_revision::scope::ScopeId::from([9u8; 16]);
+        let default = lore_revision::scope::default_scope_id(writer.id);
+        let (recorded, synced, unpushed, grandparent, recorded_synced) = (
+            branch_id(1),
+            branch_id(2),
+            branch_id(3),
+            branch_id(4),
+            branch_id(6),
+        );
+        store_scoped_metadata(writer, recorded, Some(scoped)).await;
+        store_scoped_metadata(writer, synced, None).await;
+        store_last_sync(writer.clone(), synced, revision(1)).await;
+        store_scoped_metadata(writer, unpushed, None).await;
+        store_scoped_metadata(writer, grandparent, Some(scoped)).await;
+        store_scoped_metadata(writer, recorded_synced, Some(scoped)).await;
+        store_last_sync(writer.clone(), recorded_synced, revision(1)).await;
+
+        let cases = [
+            (
+                "a parent that records a scope",
+                vec![recorded, synced],
+                scoped,
+            ),
+            (
+                "a parent on the remote that records a scope",
+                vec![recorded_synced, synced],
+                scoped,
+            ),
+            ("a parent on the remote", vec![synced, grandparent], default),
+            (
+                "a parent not on the remote",
+                vec![unpushed, grandparent],
+                scoped,
+            ),
+            (
+                "a parent without metadata",
+                vec![branch_id(5), grandparent],
+                scoped,
+            ),
+            ("no branch that answers", vec![unpushed], default),
+            ("an empty stack", vec![], default),
+        ];
+        for (name, stack, expected) in cases {
+            let inherited = local_inherited_scope(writer.clone(), &stack_of(&stack)).await;
+            assert_eq!(inherited.ok(), Some(expected), "{name}");
+        }
+    })
+    .await;
+}
+
+/// The walk reads no further than [`INHERITED_SCOPE_PROBES`] branches: a scope recorded past them
+/// leaves the default scope, and one recorded at the last of them answers.
+#[tokio::test]
+async fn the_local_inherited_scope_reads_no_more_than_the_probe_bound() {
+    with_execution(async {
+        let stores = client_stores().await;
+        let writer = &stores.writer;
+        let scoped = lore_revision::scope::ScopeId::from([9u8; 16]);
+        let last = branch_id(200);
+        store_scoped_metadata(writer, last, Some(scoped)).await;
+        let unknown: Vec<BranchId> = (0..INHERITED_SCOPE_PROBES)
+            .map(|index| BranchId::from([index as u8 + 1; 16]))
+            .collect();
+
+        let past = [unknown.as_slice(), &[last]].concat();
+        let within = [&unknown[1..], &[last]].concat();
+
+        assert_eq!(
+            local_inherited_scope(writer.clone(), &stack_of(&past))
+                .await
+                .ok(),
+            Some(lore_revision::scope::default_scope_id(writer.id))
+        );
+        assert_eq!(
+            local_inherited_scope(writer.clone(), &stack_of(&within))
+                .await
+                .ok(),
+            Some(scoped)
+        );
+    })
+    .await;
+}
+
+/// A branch's own scope, as the local store knows it, comes before the one it inherits: its
+/// recorded scope, whether or not the remote holds it, or the default scope once the remote holds
+/// it, and otherwise the scope of its stack, marked inherited.
+#[tokio::test]
+async fn the_local_scope_of_a_branch_is_its_own_before_the_inherited_one() {
+    with_execution(async {
+        let stores = client_stores().await;
+        let writer = &stores.writer;
+        let scoped = lore_revision::scope::ScopeId::from([9u8; 16]);
+        let default = lore_revision::scope::default_scope_id(writer.id);
+        let (named, pushed, unpushed, parent, named_pushed) = (
+            branch_id(1),
+            branch_id(2),
+            branch_id(3),
+            branch_id(4),
+            branch_id(5),
+        );
+        store_scoped_metadata(writer, named, Some(default)).await;
+        store_scoped_metadata(writer, pushed, None).await;
+        store_last_sync(writer.clone(), pushed, revision(1)).await;
+        store_scoped_metadata(writer, unpushed, None).await;
+        store_scoped_metadata(writer, parent, Some(scoped)).await;
+        store_scoped_metadata(writer, named_pushed, Some(scoped)).await;
+        store_last_sync(writer.clone(), named_pushed, revision(1)).await;
+        let stack = stack_of(&[parent]);
+
+        for (branch, expected) in [
+            (named, (default, false)),
+            (pushed, (default, false)),
+            (unpushed, (scoped, true)),
+            (named_pushed, (scoped, false)),
+        ] {
+            assert_eq!(
+                scope_report::local_scope(writer.clone(), branch, &stack)
+                    .await
+                    .ok(),
+                Some(expected),
+                "{branch}"
+            );
+        }
+    })
+    .await;
+}
+
+/// A create off a branch whose stack holds a branch with metadata the local store fails to read
+/// creates the branch, and a branch info answers it, and neither sends `BranchScope`: the scope the
+/// branch inherits is unknown.
+#[tokio::test]
+async fn a_scope_the_local_store_fails_to_read_fails_neither_create_nor_info() {
+    let ((created, info, child), events) = recorded(
+        LoreGlobalArgs::default(),
+        Box::pin(async {
+            let (repository, _tempdir) = committed_repository("", &[]).await;
+            let main = load_name_to_id(repository.clone(), "main")
+                .await
+                .expect("the default branch's name maps to it");
+            create_branch_on_instance(&repository, "parent", None, "", false)
+                .await
+                .expect("the parent is created");
+            store_unreadable_metadata(&repository, main).await;
+
+            let created = create_branch_on_instance(&repository, "child", None, "", false).await;
+            let info =
+                lore_revision::branch::info::info_boxed(repository.clone(), "child".to_string())
+                    .await;
+            let child = load_name_to_id(repository.clone(), "child").await.ok();
+            (created.is_ok(), info.is_ok(), child)
+        }),
+    )
+    .await;
+
+    let child = child.expect("the child's name maps to it");
+    let sent =
+        |of_child: &dyn Fn(&LoreEvent) -> bool| events.iter().filter(|e| of_child(e)).count();
+    assert_eq!(
+        (
+            created,
+            info,
+            sent(
+                &|event| matches!(event, LoreEvent::BranchCreate(data) if data.name.as_str() == "child")
+            ),
+            sent(&|event| matches!(event, LoreEvent::BranchInfo(data) if data.id == child)),
+            sent(&|event| matches!(event, LoreEvent::BranchScope(data) if data.branch == child)),
+        ),
+        (true, true, 1, 1, 0)
+    );
+}
+
+/// A new branch's record holds the scope it is created in, the default scope included, and no
+/// scope where the create names none.
+#[tokio::test]
+async fn a_created_record_holds_the_scope_it_names_the_default_included() {
+    with_execution(async {
+        let stores = client_stores().await;
+        let default = lore_revision::scope::default_scope_id(stores.writer.id);
+        for (byte, scope) in [(1u8, Some(default)), (2, None)] {
+            let id = branch_id(byte);
+            create_record(
+                stores.writer.clone(),
+                id,
+                &format!("scoped-{byte}"),
+                default_category(),
+                "creator",
+                1,
+                Vec::new(),
+                scope,
+                revision(1),
+                BranchLatestStatus::Divergent,
+                BranchId::default(),
+            )
+            .await
+            .expect("creating the branch");
+            let (_, metadata) = local_metadata(stores.writer.clone(), id)
+                .await
+                .expect("reading the branch's metadata")
+                .expect("the branch has metadata");
+            assert_eq!(recorded_scope(&metadata).ok(), Some(scope), "{scope:?}");
+        }
+    })
+    .await;
+}
+
+/// With `--offline`, `protect` and `unprotect` fail with `NoRemote` and leave the branch metadata
+/// unchanged.
+#[tokio::test]
+async fn offline_protect_and_unprotect_fail_with_no_remote() {
+    let repository = Box::pin(with_execution(async {
+        let repository = null_repository().await;
+        let branch = branch_id(1);
+        create_root(&repository, branch, CLAIMED_NAME)
+            .await
+            .expect("creating the branch");
+        repository
+    }))
+    .await;
+    let branch = branch_id(1);
+
+    let globals = LoreGlobalArgs::default().set_offline();
+    Box::pin(LORE_CONTEXT.scope(test_execution_with(globals), async {
+        let protect_err = protect(repository.clone(), branch)
+            .await
+            .expect_err("offline protect must fail");
+        assert!(
+            protect_err.is_no_remote(),
+            "offline protect must fail with NoRemote, got {protect_err:?}"
+        );
+        let metadata = lore_revision::branch::metadata(repository.clone(), branch)
+            .await
+            .expect("reading branch metadata");
+        assert!(
+            !protected(&metadata),
+            "offline protect must not mark the branch protected"
+        );
+    }))
+    .await;
+
+    Box::pin(with_execution(async {
+        protect(repository.clone(), branch)
+            .await
+            .expect("protecting the branch");
+    }))
+    .await;
+
+    Box::pin(LORE_CONTEXT.scope(
+        test_execution_with(LoreGlobalArgs::default().set_offline()),
+        async {
+            let unprotect_err = unprotect(repository.clone(), branch)
+                .await
+                .expect_err("offline unprotect must fail");
+            assert!(
+                unprotect_err.is_no_remote(),
+                "offline unprotect must fail with NoRemote, got {unprotect_err:?}"
+            );
+            let metadata = lore_revision::branch::metadata(repository.clone(), branch)
+                .await
+                .expect("reading branch metadata");
+            assert!(
+                protected(&metadata),
+                "offline unprotect must leave the branch protected"
+            );
+        },
+    ))
+    .await;
+}
+
+/// A remote connect failure fails `protect` and `unprotect` with that error instead of falling
+/// back to a local-only metadata write.
+#[tokio::test]
+async fn protect_and_unprotect_propagate_remote_connect_failure() {
+    Box::pin(with_execution(async {
+        let stores = client_stores().await;
+        let branch = branch_id(1);
+        create_root(&stores.writer, branch, CLAIMED_NAME)
+            .await
+            .expect("creating the branch");
+        let repository = Arc::new(
+            RepositoryContext::new(
+                crate::helper::RepositoryContextCreationArgsExt::with_remote(
+                    crate::helper::RepositoryContextCreationArgsExt::with_id(
+                        crate::helper::default_repository_creation_args(
+                            stores.immutable.clone(),
+                            stores.mutable.clone(),
+                        ),
+                        stores.writer.id,
+                    ),
+                    Err(ProtocolError::from(Disconnected)),
+                ),
+            )
+            .with_write_token(in_memory::token()),
+        );
+
+        let protect_err = protect(repository.clone(), branch)
+            .await
+            .expect_err("failed remote connect must fail protect");
+        assert!(
+            protect_err.is_disconnected(),
+            "expected Disconnected, got {protect_err:?}"
+        );
+        let metadata = lore_revision::branch::metadata(stores.writer.clone(), branch)
+            .await
+            .expect("reading branch metadata");
+        assert!(
+            !protected(&metadata),
+            "failed remote protect must not mark the branch protected"
+        );
+
+        protect(stores.writer.clone(), branch)
+            .await
+            .expect("protecting the branch directly in local store");
+
+        let unprotect_err = unprotect(repository, branch)
+            .await
+            .expect_err("failed remote connect must fail unprotect");
+        assert!(
+            unprotect_err.is_disconnected(),
+            "expected Disconnected, got {unprotect_err:?}"
+        );
+        let metadata = lore_revision::branch::metadata(stores.writer.clone(), branch)
+            .await
+            .expect("reading branch metadata");
+        assert!(
+            protected(&metadata),
+            "failed remote unprotect must leave the branch protected"
+        );
     }))
     .await;
 }

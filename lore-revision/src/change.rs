@@ -97,10 +97,20 @@ bitflags! {
         // their own. Set by a walk whose caller expands the hierarchy itself, see
         // `ChangeStream::spawn_subtrees`, and on the directories that expansion deletes.
         const Subtree = 0b100000000000;
-        // A delete, or a move's source, beside which its directory holds, in the target
-        // revision, something the view places. Set by a walk placing directories, see
-        // `DiffFlags::PlacesDirectories`.
+        // A delete, or a move's source, whose directory the target revision holds empty and the
+        // view creates for itself, so it stays on disk with nothing below it. Set by a walk
+        // placing directories, see `DiffFlags::PlacesDirectories`.
         const KeptBeside = 0b1000000000000;
+        // The change of a link node whose pin or source differs, noted by a walk under
+        // `DiffFlags::NotesLinkNodes` beside the changes it reports below the link, for a caller
+        // that replaces the link node whole. No change carrying it is reported.
+        const LinkNode = 0b10000000000000;
+        // The `from` side's node is in the target revision of the three-way diff that reported
+        // the change, rather than in its base.
+        const FromTarget = 0b100000000000000;
+        // The `to` side's node is in the target revision of the three-way diff that reported the
+        // change, rather than in its source.
+        const ToTarget = 0b1000000000000000;
     }
 }
 bitflagsops!(Flags, u16);
@@ -189,8 +199,8 @@ pub struct NodeChangeState {
     /// node, and where the file system holds content that has not been fragmented and so has no
     /// address yet.
     pub address: Address,
-    /// The mode the node holds, which is the executable bit and nothing else. Zero where the side
-    /// holds no node, the file system's own being what `observed` answers.
+    /// The mode the node holds, [`NodeFileMode`]. Zero where the side holds no node, the file
+    /// system's own executable bit being what `observed` answers.
     pub mode: u16,
 }
 
@@ -215,22 +225,30 @@ impl NodeChangeState {
 
     /// The child `path` names, in the tree this side walks.
     pub fn from_child(&self, child_id: NodeID, child_node: &Node, path: RelativePath) -> Self {
-        NodeChangeState {
-            mapping: NodeMapping {
+        Self::of(
+            NodeMapping {
                 repository: self.mapping.repository.clone(),
                 state: self.mapping.state.clone(),
                 path,
                 node: child_id,
             },
+            child_node,
+        )
+    }
+
+    /// The side holding `node`, which `mapping` names.
+    pub fn of(mapping: NodeMapping, node: &Node) -> Self {
+        NodeChangeState {
+            mapping,
             observed: None,
-            flags: NodeFlags::from_bits_retain(child_node.flags),
-            address: child_node.address,
-            mode: child_node.mode,
+            flags: NodeFlags::from_bits_retain(node.flags),
+            address: node.address,
+            mode: node.mode,
         }
     }
 
     /// Whether the two sides hold the file differently, which is a modification either way: its
-    /// content differs, or its content stands and the executable bit does not.
+    /// content differs, or its content stands and its mode does not.
     pub fn differs_from(&self, other: &Self) -> bool {
         self.address.hash != other.address.hash
             || crate::util::fs::mode_changed(self.mode, other.mode)
@@ -247,6 +265,11 @@ impl NodeChangeState {
     /// repository it mounts rather than a file identity.
     pub fn is_link(&self) -> bool {
         self.flags.contains(NodeFlags::Link)
+    }
+
+    /// Whether this side holds a directory, rather than another node or none.
+    pub fn is_directory(&self) -> bool {
+        self.mapping.node.is_valid_node_id() && self.flags.is_directory()
     }
 }
 
@@ -308,12 +331,11 @@ impl NodeChange {
             && self.from.flags.contains(NodeFlags::File)
     }
 
-    /// Whether the change gives a file another executable bit, where the file keeps its identity.
-    /// A file deleted and added again is another file, which takes its own mode: its bit is no
-    /// change of the bit the first one held.
+    /// Whether the change gives a file another mode, its executable bit or its unmergeability
+    /// decision, where the file keeps its identity. A file deleted and added again is another
+    /// file, which takes its own mode: its mode is no change of the mode the first one held.
     pub fn changes_mode(&self) -> bool {
-        is_one_file(&self.from, &self.to)
-            && crate::util::fs::mode_changed(self.from.mode, self.to.mode)
+        changes_mode_flags(self, NodeFileMode::SUPPORTED)
     }
 
     /// The side the change resolves to: `from` for a delete, `to` otherwise.
@@ -473,18 +495,57 @@ fn is_one_file(lhs: &NodeChangeState, rhs: &NodeChangeState) -> bool {
         && lhs.address.context == rhs.address.context
 }
 
-/// The executable bit a merge gives the file the source's change `source` and the target's change
-/// `target` both leave: the bit a side changes it to, and the target's where neither does. One bit
-/// from a common base can't be changed two ways, so the sides never conflict on it. `None` where
-/// the two leave no one file, such as where either deletes it or puts another file in its place.
+/// The mode a merge gives the file the source's change `source` and the target's change `target`
+/// both leave, as [`merge_modes`] takes it from the modes each changes, a side that puts another
+/// file in place changing none. `None` where the two leave no one file, such as where either
+/// deletes it or puts another file in its place.
 pub fn merged_mode(source: &NodeChange, target: &NodeChange) -> Option<u16> {
-    is_one_file(&source.to, &target.to).then(|| {
-        if source.changes_mode() {
-            source.to.mode
+    if !is_one_file(&source.to, &target.to) {
+        return None;
+    }
+    let ends = |change: &NodeChange| {
+        let from = if is_one_file(&change.from, &change.to) {
+            change.from.mode
         } else {
-            target.to.mode
+            change.to.mode
+        };
+        (from, change.to.mode)
+    };
+    Some(merge_modes(ends(source), ends(target)))
+}
+
+/// The mode a merge gives a file whose mode the source changes from `source.0` to `source.1` and
+/// the target from `target.0` to `target.1`, taken in two parts: the rest of the mode with the
+/// executable bit, from the side that changes the bit, and the unmergeability decision, both its
+/// flags together, from the side that changes it, the target where neither does, and where both
+/// change it, the one whose decision resolves stronger, as [`NodeFileMode::unmergeable`] orders
+/// them: unmergeable over mergeable over auto, the target on a tie. One bit from a common base
+/// can't be changed two ways, and two decisions merge to the stronger, so the sides never conflict
+/// on the mode.
+pub fn merge_modes(source: (u16, u16), target: (u16, u16)) -> u16 {
+    let changes = |(from, to): (u16, u16), mask: u16| (from ^ to) & mask != 0;
+    let executable = if changes(source, NodeFileMode::Executable.bits()) {
+        source.1
+    } else {
+        target.1
+    };
+    let decision = NodeFileMode::UNMERGEABLE;
+    let decided = match (changes(source, decision), changes(target, decision)) {
+        (true, false) => source.1,
+        (true, true)
+            if NodeFileMode::unmergeable(source.1) > NodeFileMode::unmergeable(target.1) =>
+        {
+            source.1
         }
-    })
+        _ => target.1,
+    };
+    (executable & !decision) | (decided & decision)
+}
+
+/// Whether `change` changes a flag of `mask` in the mode of a file that keeps its identity, as
+/// [`NodeChange::changes_mode`] counts a change.
+fn changes_mode_flags(change: &NodeChange, mask: u16) -> bool {
+    is_one_file(&change.from, &change.to) && (change.from.mode ^ change.to.mode) & mask != 0
 }
 
 /// The subtree moves between repositories along with a mount replaced between a directory and a

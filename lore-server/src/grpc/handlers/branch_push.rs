@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 use std::future::Future;
 use std::net::IpAddr;
+use std::num::NonZeroUsize;
 use std::pin::Pin;
 use std::pin::pin;
 use std::sync::Arc;
@@ -34,6 +35,10 @@ use lore_revision::repository::prefetch::prefetch_changed_node_blocks;
 use lore_revision::state;
 use lore_revision::state::State;
 use lore_revision::state::allow_all_repositories;
+use lore_revision::state::introduced_names;
+use lore_revision::util::request_tracker::CollectStep;
+use lore_revision::util::request_tracker::CollectSteps;
+use lore_revision::util::request_tracker::StepState;
 use lore_revision::util::request_tracker::StoreRequestTracker;
 use lore_storage::StoreError;
 use lore_storage::StoreMatch;
@@ -139,6 +144,14 @@ static VERIFY_COLLECT_DURATION: LazyLock<Histogram<f64>> =
 static VERIFY_EXIST_DURATION: LazyLock<Histogram<f64>> =
     LazyLock::new(|| push_duration_histogram("verify_exist_duration"));
 
+// The time from the start of the verification's tree walk to the end of each of its steps, which
+// run beside one another.
+static VERIFY_COLLECT_STEP_FINISHED: LazyLock<Histogram<f64>> =
+    LazyLock::new(|| push_duration_histogram("verify_collect_step_finished_after"));
+
+static VERIFY_COLLECT_RUNNING_STEP: LazyLock<Counter<u64>> =
+    LazyLock::new(|| BranchPushInstrumentProvider.counter("verify_collect_running_step"));
+
 static FAST_FORWARD_MERGE_CHANGES: LazyLock<Histogram<u64>> = LazyLock::new(|| {
     BranchPushInstrumentProvider.length_histogram(
         "fast_forward_merge_changes",
@@ -155,6 +168,12 @@ static PREFETCH_DURATION: LazyLock<Histogram<f64>> =
 /// whatever its client stored, so a prefetch comparing a state of more is skipped, and the walk it
 /// runs beside reads each block as it reaches it.
 const MAX_PREFETCH_BLOCKS: usize = 262_144;
+
+/// The most fragment lookups one push's verification runs at once when the configuration sets no
+/// limit. The tree walk looks up every new fragment address it reaches, so without a limit the
+/// number in flight follows the size of the push. A lookup that misses locally can hold a
+/// connection to each durable store, so the limit bounds the connections one push opens.
+pub const DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT: NonZeroUsize = NonZeroUsize::new(4096).unwrap();
 
 /// A push that takes at least this long is logged at info with its breakdown, as is every
 /// cancelled or failed push.
@@ -387,6 +406,8 @@ pub struct PushSummary {
     /// The time the verification's existence checks took, counted up to the snapshot while they
     /// run. `None` if they never started.
     pub verify_exist: Option<Duration>,
+    /// When each step of the verification's tree walk finished. `None` if it never started.
+    pub verify_collect_steps: Option<CollectSteps>,
     /// What the prefetch beside the verification's walk did. A fetch still running at the snapshot
     /// is counted only once it ends.
     pub verify_prefetch: PrefetchCounts,
@@ -403,8 +424,15 @@ impl PushSummary {
 }
 
 impl PushReport {
-    /// Starts timing a push to `repository` in [`PushPhase::Prepare`].
-    pub fn new(handler: PushHandler, repository: RepositoryId) -> Self {
+    /// Starts timing a push to `repository` in [`PushPhase::Prepare`]. Its verification keeps at
+    /// most `max_fragment_lookups_in_flight` lookups in flight, which also caps the recorded peak.
+    /// A push that reaches the limit starts each further lookup as an earlier one finishes, so it
+    /// verifies the same fragments, only more slowly.
+    pub fn new(
+        handler: PushHandler,
+        repository: RepositoryId,
+        max_fragment_lookups_in_flight: NonZeroUsize,
+    ) -> Self {
         let now = Instant::now();
         Self {
             handler,
@@ -417,7 +445,9 @@ impl PushReport {
             phase_durations: [None; PushPhase::ALL.len()],
             store_latest_attempts: 0,
             fast_forward_merge_changes: None,
-            store_requests: Arc::default(),
+            store_requests: Arc::new(StoreRequestTracker::with_lookup_limit(
+                max_fragment_lookups_in_flight,
+            )),
             collected_addresses: None,
             concurrent_query_batches: None,
             collect_started: None,
@@ -498,6 +528,7 @@ impl PushReport {
             peak_metadata_reads_in_flight: self.store_requests.peak_metadata_reads_in_flight(),
             verify_collect,
             verify_exist,
+            verify_collect_steps: self.store_requests.collect_steps(),
             verify_prefetch: self.verify_prefetch.counts(),
             merge_prefetch: self.merge_prefetch.counts(),
         }
@@ -571,6 +602,7 @@ impl Drop for PushReport {
                 verify_ms = millis(PushPhase::Verify),
                 verify_collect_ms = summary.verify_collect.map(|d| d.as_millis()),
                 verify_exist_ms = summary.verify_exist.map(|d| d.as_millis()),
+                verify_collect_steps = summary.verify_collect_steps.map(tracing::field::display),
                 fast_forward_merge_ms = millis(PushPhase::FastForwardMerge),
                 commit_ms = millis(PushPhase::Commit),
                 respond_ms = millis(PushPhase::Respond),
@@ -648,6 +680,9 @@ impl PushReport {
             if let Some(collect) = summary.verify_collect {
                 VERIFY_COLLECT_DURATION.record(collect.as_secs_f64() * 1000., &attributes);
             }
+            if let Some(steps) = &summary.verify_collect_steps {
+                record_collect_steps(steps, &attributes);
+            }
             // A verification that completed without collecting an address asked the store nothing.
             if let Some(exist) = summary.verify_exist
                 && !completed_with_nothing_collected
@@ -674,6 +709,27 @@ impl PushReport {
         }
         if let Some(concurrent_query_batches) = self.concurrent_query_batches {
             CONCURRENT_QUERY_BATCHES.record(concurrent_query_batches, &[]);
+        }
+    }
+}
+
+/// Records when each step of the verification's tree walk finished, and counts those still running
+/// when it ended, which name where a walk that was cut off spent its time.
+fn record_collect_steps(steps: &CollectSteps, handler_and_outcome: &[KeyValue; 2]) {
+    let [handler, outcome] = handler_and_outcome.clone();
+    for step in CollectStep::ALL {
+        let attributes = [
+            KeyValue::new("step", step.label()),
+            handler.clone(),
+            outcome.clone(),
+        ];
+        match steps.state(step) {
+            StepState::Finished(finished) => {
+                VERIFY_COLLECT_STEP_FINISHED.record(finished.as_secs_f64() * 1000., &attributes);
+            }
+            StepState::Running => VERIFY_COLLECT_RUNNING_STEP.add(1, &attributes),
+            // A step the walk never reached took none of its time.
+            StepState::Waiting => (),
         }
     }
 }
@@ -708,6 +764,7 @@ pub async fn handler(
     hook_dispatcher: &HookDispatcher,
     history_step_size: u64,
     acceleration: crate::grpc::server::RevisionListAcceleration,
+    max_fragment_lookups_in_flight: NonZeroUsize,
     instrument_provider: &impl InstrumentProvider,
 ) -> Result<Response<BranchPushResponse>, Status> {
     let user_id = get_user_id(request.extensions());
@@ -715,141 +772,139 @@ pub async fn handler(
     let repository = get_repository(request.metadata())?;
     let execution = setup_execution(module_path!(), correlation_id.clone(), user_id.clone());
 
-    PushReport::new(PushHandler::Legacy, repository)
-        .run(execution, async move |report| {
-            let access = PushAccess::of(&authorizer, request.extensions(), repository).await?;
+    PushReport::new(
+        PushHandler::Legacy,
+        repository,
+        max_fragment_lookups_in_flight,
+    )
+    .run(execution, async move |report| {
+        let access = PushAccess::of(&authorizer, request.extensions(), repository).await?;
 
-            let client_ip: Option<String> =
-                extract_client_ip(&request).map(|ip_addr| ip_addr.to_string());
-            let req = request.into_inner();
-            let branch = BranchId::from(req.branch);
-            let revision = Hash::from(req.revision);
-            let force = req.force;
-            let fast_forward_merge = req.fast_forward_merge;
-            report.set_target(branch, revision);
+        let client_ip: Option<String> =
+            extract_client_ip(&request).map(|ip_addr| ip_addr.to_string());
+        let req = request.into_inner();
+        let branch = BranchId::from(req.branch);
+        let revision = Hash::from(req.revision);
+        let force = req.force;
+        let fast_forward_merge = req.fast_forward_merge;
+        report.set_target(branch, revision);
 
-            if revision.is_zero() {
-                warn!("Invalid branch push request, revision is zero");
-                return Err(Status::invalid_argument("Invalid revision"));
-            }
+        if revision.is_zero() {
+            warn!("Invalid branch push request, revision is zero");
+            return Err(Status::invalid_argument("Invalid revision"));
+        }
 
-            debug!(
-                {REVISION} = %revision,
-                ?access,
-                {BRANCH_ID} = %branch,
-                force,
-                fast_forward_merge,
-                "Handling branch push request",
-            );
+        debug!(
+            {REVISION} = %revision,
+            ?access,
+            {BRANCH_ID} = %branch,
+            force,
+            fast_forward_merge,
+            "Handling branch push request",
+        );
 
-            // The fast-forward merge must build the same revision whoever pushes; narrowing its
-            // diff to the pusher's reads would change it.
-            let repository = Arc::new(RepositoryContext::new_server_context(
-                immutable_store,
-                mutable_store,
-                repository,
-                allow_all_repositories(),
-            ));
+        // The fast-forward merge must build the same revision whoever pushes; narrowing its
+        // diff to the pusher's reads would change it.
+        let repository = Arc::new(RepositoryContext::new_server_context(
+            immutable_store,
+            mutable_store,
+            repository,
+            allow_all_repositories(),
+        ));
 
-            let repository_id: RepositoryId = repository.id;
+        let repository_id: RepositoryId = repository.id;
 
-            let mut ctx_builder = HookContext::builder()
-                .correlation_id(correlation_id.clone())
-                .hook_point(HookPoint::BranchPush)
-                .repository(repository_id)
-                .user(user_id.clone())
-                .branch(branch)
-                .revision(revision);
+        let mut ctx_builder = HookContext::builder()
+            .correlation_id(correlation_id.clone())
+            .hook_point(HookPoint::BranchPush)
+            .repository(repository_id)
+            .user(user_id.clone())
+            .branch(branch)
+            .revision(revision);
 
-            if let Some(ip) = client_ip {
-                ctx_builder = ctx_builder.metadata("client_ip", ip);
-            }
+        if let Some(ip) = client_ip {
+            ctx_builder = ctx_builder.metadata("client_ip", ip);
+        }
 
-            let mut hook_ctx = ctx_builder.build();
+        let mut hook_ctx = ctx_builder.build();
 
-            hook_dispatcher
-                .dispatch_pre(HookPoint::BranchPush, &hook_ctx)
-                .await
-                .map_err(hook_error_to_status)?;
+        hook_dispatcher
+            .dispatch_pre(HookPoint::BranchPush, &hook_ctx)
+            .await
+            .map_err(hook_error_to_status)?;
 
-            let (pushed, repository_metadata) = tokio::join!(
-                async {
-                    let pushed = push(
-                        repository.clone(),
-                        local_tier.as_ref(),
-                        branch,
-                        revision,
-                        access,
-                        force,
-                        fast_forward_merge,
-                        history_step_size,
-                        acceleration,
-                        &mut *report,
-                    )
-                    .await;
-                    report.enter(PushPhase::Respond);
-                    pushed
-                },
-                load_response_repository_metadata(hook_dispatcher, repository.clone()),
-            );
-            let PushResult {
-                success,
-                fast_forward_merged,
-                revision,
-                revision_number,
-                branch_name,
-            } = pushed?;
-
-            if success {
-                lore_spawn!({
-                    let user_id = user_id.clone();
-                    async move {
-                        notification
-                            .branch_pushed(
-                                repository_id,
-                                branch,
-                                &user_id,
-                                revision,
-                                revision_number,
-                            )
-                            .instrument(span!(Level::DEBUG, "publish_notification"))
-                            .await;
-                    }
-                    .in_current_span()
-                });
-
-                // Post-hook dispatch (async, non-blocking)
-                hook_ctx.set_revision_number(revision_number);
-                hook_dispatcher.spawn_post(HookPoint::BranchPush, hook_ctx);
-            }
-
-            let num_branches_pushed = instrument_provider.counter("num_branches_pushed");
-            num_branches_pushed.add(1, &[]);
-
-            let message = if success {
-                dispatch_response_message(
-                    hook_dispatcher,
-                    &correlation_id,
-                    &user_id,
-                    repository_id,
+        let (pushed, repository_metadata) = tokio::join!(
+            async {
+                let pushed = push(
+                    repository.clone(),
+                    local_tier.as_ref(),
                     branch,
-                    &branch_name,
                     revision,
-                    repository_metadata.as_ref(),
+                    access,
+                    force,
+                    fast_forward_merge,
+                    history_step_size,
+                    acceleration,
+                    &mut *report,
                 )
-            } else {
-                None
-            };
+                .await;
+                report.enter(PushPhase::Respond);
+                pushed
+            },
+            load_response_repository_metadata(hook_dispatcher, repository.clone()),
+        );
+        let PushResult {
+            success,
+            fast_forward_merged,
+            revision,
+            revision_number,
+            branch_name,
+        } = pushed?;
 
-            Ok(Response::new(BranchPushResponse {
-                success,
-                fast_forward_merged,
-                revision: revision.into(),
-                revision_number,
-                message,
-            }))
-        })
-        .await
+        if success {
+            lore_spawn!({
+                let user_id = user_id.clone();
+                async move {
+                    notification
+                        .branch_pushed(repository_id, branch, &user_id, revision, revision_number)
+                        .instrument(span!(Level::DEBUG, "publish_notification"))
+                        .await;
+                }
+                .in_current_span()
+            });
+
+            // Post-hook dispatch (async, non-blocking)
+            hook_ctx.set_revision_number(revision_number);
+            hook_dispatcher.spawn_post(HookPoint::BranchPush, hook_ctx);
+        }
+
+        let num_branches_pushed = instrument_provider.counter("num_branches_pushed");
+        num_branches_pushed.add(1, &[]);
+
+        let message = if success {
+            dispatch_response_message(
+                hook_dispatcher,
+                &correlation_id,
+                &user_id,
+                repository_id,
+                branch,
+                &branch_name,
+                revision,
+                repository_metadata.as_ref(),
+            )
+        } else {
+            None
+        };
+
+        Ok(Response::new(BranchPushResponse {
+            success,
+            fast_forward_merged,
+            revision: revision.into(),
+            revision_number,
+            message,
+        }))
+    })
+    .await
 }
 
 /// The repository metadata the response hooks of a push read, or `None` when no hook is
@@ -1306,8 +1361,9 @@ fn decide_head_move(
     Ok(Some(HeadMove::Merge))
 }
 
-/// Decides how the head moves to `latest`, verifying the fragments of the incoming revision
-/// when it moves at all.
+/// Decides whether and how the branch's latest revision moves to the incoming revision `latest`.
+/// When it moves, verifies its fragments, which refuses an incoming revision whose metadata holds
+/// a key more than once.
 async fn prepare_push(
     repository: Arc<RepositoryContext>,
     local_tier: Option<&Arc<dyn lore_storage::ImmutableStore>>,
@@ -1348,7 +1404,8 @@ async fn prepare_push(
 }
 
 /// Loads the parent states of `state` and verifies that every fragment it introduces against
-/// them exists.
+/// them exists, then that every node name it introduces against its first parent passes the store
+/// rules ([`refuse_introduced_names`]).
 async fn verify_incoming_fragments(
     repository: Arc<RepositoryContext>,
     local_tier: Option<&Arc<dyn lore_storage::ImmutableStore>>,
@@ -1363,19 +1420,50 @@ async fn verify_incoming_fragments(
     let other = load_other_parent_state(repository.clone(), &state).await?;
 
     let verified = verify_fragments(
-        repository,
+        repository.clone(),
         local_tier,
         parent.clone(),
         other.clone(),
-        state,
+        state.clone(),
         report,
     )
     .await;
+    let verified = match verified {
+        Ok(()) => refuse_introduced_names(&repository, &state, &parent).await,
+        failed => failed,
+    };
     report.verified_at = Some(Instant::now());
     report.verification_failure = PushFailure::of(&verified);
     verified?;
 
     Ok(VerifiedParents { parent, other })
+}
+
+/// Fails as `INVALID_ARGUMENT`, naming the entry, where `state` introduces against `parent`, its
+/// first parent, a node name the store rules refuse
+/// ([`introduced_names::first_refused_introduced_name`]). Runs once every fragment of `state` is
+/// known to be stored, so a missing fragment is reported as missing.
+async fn refuse_introduced_names(
+    repository: &Arc<RepositoryContext>,
+    state: &Arc<State>,
+    parent: &Arc<State>,
+) -> Result<(), Status> {
+    let refused = introduced_names::first_refused_introduced_name(repository, state, parent)
+        .await
+        .filter_cancelled()?
+        .filter_slow_down()?
+        .warn_map_err(|err| {
+            Status::internal(format!(
+                "Failed to check the node names of the incoming revision: {err}"
+            ))
+        })?;
+    match refused {
+        None => Ok(()),
+        Some(refused) => Err(Status::invalid_argument(format!(
+            "Invalid node name at '{}'",
+            refused.path
+        ))),
+    }
 }
 
 /// Stores the verified incoming revision as the latest revision of `branch`, retrying while
@@ -1792,6 +1880,11 @@ async fn collect_new_addresses(
                         ),
                     );
                 }
+                if err.is_invalid_arguments() {
+                    return Status::invalid_argument(format!(
+                        "Failed to collect new fragments for verification: {err}"
+                    ));
+                }
 
                 Status::internal(format!(
                     "Failed to collect new fragments for verification: {err}"
@@ -1803,6 +1896,7 @@ async fn collect_new_addresses(
         Ok(())
     };
 
+    store_requests.expect_collections(1 + u64::from(other_parent_state.is_some()));
     let mut collect_tasks = JoinSet::default();
     lore_spawn!(
         collect_tasks,

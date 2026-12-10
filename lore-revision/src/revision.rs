@@ -51,6 +51,7 @@ use crate::lore_debug;
 use crate::lore_warn;
 use crate::metadata;
 use crate::metadata::Metadata;
+use crate::node::INVALID_NODE;
 use crate::node::Node;
 use crate::node::NodeDelta;
 use crate::node::NodeFileMetadata;
@@ -58,6 +59,8 @@ use crate::node::NodeFileMetadataBlock;
 use crate::node::NodeFlags;
 use crate::node::NodeID;
 use crate::node::NodeIDExt;
+use crate::node::ROOT_NODE;
+use crate::repository;
 use crate::repository::RepositoryContext;
 use crate::runtime::CancellationCheck;
 use crate::runtime::check_cancelled;
@@ -92,65 +95,91 @@ pub struct RevisionMetadata {
     pub merged_by: Option<String>,
     /// Perforce changelist association
     pub p4_changelist: Option<String>,
-    /// Revision this was cherry-picked from
-    pub cherry_picked_from: Hash,
-    /// Revision this was reverted from
-    pub reverted_from: Hash,
+    /// Revision this was cherry-picked from, `None` when the key is absent or is not a hash
+    pub cherry_picked_from: Option<Hash>,
+    /// Revision this was reverted from, `None` when the key is absent or is not a hash
+    pub reverted_from: Option<Hash>,
     /// Change Request ID
     pub change_request: Option<String>,
 }
 
 impl RevisionMetadata {
+    /// Read the reserved keys a revision's metadata holds.
+    ///
+    /// Each key is read for the type its writer stored it under, taken from the
+    /// entry's own tag. Picking a field by the width of the value instead would
+    /// make two keys of one width indistinguishable, so eight bytes of text
+    /// would report as a timestamp and thirty-two as an origin revision. A key
+    /// carrying another type is left at its default, the same as one the
+    /// revision does not hold: the value is not the thing the field names.
     pub fn from_metadata(metadata: Metadata) -> Self {
         let mut revision_metadata = RevisionMetadata::default();
-        metadata.walk(|key, value, _value_type| {
-            let key = std::str::from_utf8(key).unwrap_or("<binary>");
+        metadata.walk(|key, value, value_type| {
+            let Ok(key) = std::str::from_utf8(key) else {
+                return;
+            };
+            let text = || match value_type {
+                metadata::MetadataType::String => Metadata::to_string(value).ok(),
+                _ => None,
+            };
+            // The zero hash names no revision, so an origin holding it is absent.
+            let hash = || match value_type {
+                metadata::MetadataType::Hash => {
+                    Metadata::to_hash(value).ok().filter(|hash| !hash.is_zero())
+                }
+                _ => None,
+            };
+            let number = || match value_type {
+                metadata::MetadataType::Numeric => Metadata::to_u64(value).ok(),
+                _ => None,
+            };
+
             match key {
                 metadata::MESSAGE => {
-                    revision_metadata.message =
-                        std::str::from_utf8(value).unwrap_or("<binary>").to_string();
+                    // A message is text by contract, so one whose bytes are not
+                    // valid UTF-8 is reported as unreadable rather than dropped:
+                    // a revision with no message and one whose message cannot be
+                    // decoded are different things.
+                    if value_type == metadata::MetadataType::String {
+                        revision_metadata.message =
+                            std::str::from_utf8(value).unwrap_or("<binary>").to_string();
+                    }
                 }
-                metadata::TIMESTAMP if value.len() == std::mem::size_of::<u64>() => {
-                    revision_metadata.timestamp = u64::from_le_bytes(value.try_into().unwrap());
+                metadata::TIMESTAMP => {
+                    if let Some(value) = number() {
+                        revision_metadata.timestamp = value;
+                    }
                 }
-                metadata::BRANCH if value.len() == std::mem::size_of::<Context>() => {
-                    revision_metadata.branch = value.into();
+                metadata::BRANCH => {
+                    if value_type == metadata::MetadataType::Context
+                        && let Ok(value) = Metadata::to_context(value)
+                    {
+                        revision_metadata.branch = value;
+                    }
                 }
                 metadata::CREATED_BY => {
-                    if let Ok(value) = std::str::from_utf8(value) {
-                        revision_metadata.created_by = Some(value.to_string());
-                    }
+                    revision_metadata.created_by = text().map(str::to_string);
                 }
                 metadata::COMMITTED_BY => {
-                    if let Ok(value) = std::str::from_utf8(value) {
-                        revision_metadata.committed_by = Some(value.to_string());
-                    }
+                    revision_metadata.committed_by = text().map(str::to_string);
                 }
                 metadata::REVIEWED_BY => {
-                    if let Ok(value) = std::str::from_utf8(value) {
-                        revision_metadata.reviewed_by = Some(value.to_string());
-                    }
+                    revision_metadata.reviewed_by = text().map(str::to_string);
                 }
                 metadata::MERGED_BY => {
-                    if let Ok(value) = std::str::from_utf8(value) {
-                        revision_metadata.merged_by = Some(value.to_string());
-                    }
+                    revision_metadata.merged_by = text().map(str::to_string);
                 }
                 metadata::P4_CHANGELIST => {
-                    if let Ok(value) = std::str::from_utf8(value) {
-                        revision_metadata.p4_changelist = Some(value.to_string());
-                    }
+                    revision_metadata.p4_changelist = text().map(str::to_string);
                 }
-                metadata::CHERRY_PICKED_FROM if value.len() == std::mem::size_of::<Hash>() => {
-                    revision_metadata.cherry_picked_from = value.into();
+                metadata::CHERRY_PICKED_FROM => {
+                    revision_metadata.cherry_picked_from = hash();
                 }
-                metadata::REVERTED_FROM if value.len() == std::mem::size_of::<Hash>() => {
-                    revision_metadata.reverted_from = value.into();
+                metadata::REVERTED_FROM => {
+                    revision_metadata.reverted_from = hash();
                 }
                 metadata::CHANGE_REQUEST => {
-                    if let Ok(value) = std::str::from_utf8(value) {
-                        revision_metadata.change_request = Some(value.to_string());
-                    }
+                    revision_metadata.change_request = text().map(str::to_string);
                 }
                 _ => {}
             }
@@ -171,11 +200,32 @@ pub struct DiffResult {
     pub changes: Vec<NodeChange>,
     /// Set of conflicts, first element is source change, second element is target change
     pub conflicts: Vec<(NodeChange, NodeChange)>,
+    /// The folders whose changes a merge carries into the link that replaced them.
+    pub carried_folders: Vec<CarriedFolder>,
+}
+
+/// A folder one side of a 3-way diff replaced with a link and the other changed only files below,
+/// which [`LinkSettlement::CarryingFolders`] leaves to the merge to carry into the linked
+/// repository, in place of a conflict at the mount. The diff holds no change at or below the
+/// mount.
+#[derive(Debug, Clone)]
+pub struct CarriedFolder {
+    pub mount: RelativePath,
+    /// Whether the source holds the link and the target the folder, rather than the other way.
+    pub link_on_source: bool,
+    /// The folder side's changes below the mount, each from the base.
+    pub changes: Vec<NodeChange>,
+    /// The conflict at the mount, which stands where the merge cannot carry the changes.
+    pub conflict: (NodeChange, NodeChange),
 }
 
 /// One item emitted on the sender by a streaming 3-way diff: a single per-path
-/// `Change`, or a `Conflict` pair (source-side change, target-side change).
-/// Mirrors the `oneof payload` shape of `lore.thin_client.v1.RevisionDiffResponse`.
+/// `Change`, a `Conflict` pair (source-side change, target-side change), or
+/// `Resolved`: a conflict the branch diff's auto-resolve resolved, as the
+/// source-side change and the change it resolves to, in the conflict's box.
+/// `Change` and `Conflict` mirror the `oneof payload` shape of
+/// `lore.thin_client.v1.RevisionDiffResponse`, which sends `Resolved` as the
+/// `change` it resolves to.
 ///
 /// `Conflict` boxes its pair so that `Change` (the hot path) does not pay
 /// the inline-pair padding cost on every send. `Change` itself stays
@@ -186,6 +236,8 @@ pub struct DiffResult {
 pub enum DiffItem {
     Change(NodeChange),
     Conflict(Box<(NodeChange, NodeChange)>),
+    CarriedFolder(Box<CarriedFolder>),
+    Resolved(Box<(NodeChange, NodeChange)>),
 }
 
 /// Per-conflict history-walk result, returned by tasks spawned in the
@@ -350,6 +402,16 @@ pub enum LinkSettlement {
     /// difference in pin, branch or flags to the row, and a mount both sides replaced so conflicts
     /// only where a conflict stands at or below it.
     Rows,
+    /// [`Self::Rows`], and a folder one side replaced with a link, below which the other side
+    /// only changed files, is a [`CarriedFolder`] rather than a conflict at the mount, as a branch
+    /// merge of the repository the working tree holds carries such changes into the link.
+    CarryingFolders,
+}
+
+impl LinkSettlement {
+    fn settles_rows(self) -> bool {
+        self != Self::Tree
+    }
 }
 
 /// Default in-flight count for the history-walk parallel pass when
@@ -517,7 +579,7 @@ pub async fn diff3_with_source_cap(
     });
 
     // The parts of the join end with this block, so the awaits after it hold none of them.
-    let (mut joined_changes, joined_conflicts) = {
+    let (mut joined_changes, joined_conflicts, below_source_mounts) = {
         let Joined {
             changes: mut joined_changes,
             conflicts: mut joined_conflicts,
@@ -529,6 +591,7 @@ pub async fn diff3_with_source_cap(
             source_consumed,
             churn_met: _,
             link_settlement: _,
+            below_source_mounts,
         } = Box::pin(join_target_walk(
             target_walk,
             &source_changes,
@@ -560,6 +623,7 @@ pub async fn diff3_with_source_cap(
             target_moves,
             renamed_alike,
             &mut joined_conflicts,
+            (&repository, &state_target),
             include_same,
         )
         .await?;
@@ -591,7 +655,7 @@ pub async fn diff3_with_source_cap(
             conflicting_mounts.retain(|mount| relinked.binary_search(&mount.as_str()).is_err());
             joined_changes.retain(|change| !covered_by_any(&relinked, change.path().as_str()));
         }
-        (joined_changes, joined_conflicts)
+        (joined_changes, joined_conflicts, below_source_mounts)
     };
 
     if !joined_conflicts.is_empty() {
@@ -642,6 +706,7 @@ pub async fn diff3_with_source_cap(
             // actually from the target state to the source current
             // latest state.
             change.from = target_conflict.to.clone();
+            change.flags |= change::Flags::FromTarget;
             joined_changes.push(change);
         } else {
             lore_debug!(
@@ -669,25 +734,34 @@ pub async fn diff3_with_source_cap(
             push_unique_path(&mut conflicting_mounts, &mount);
         }
     }
+    let mut carried_folders = Vec::new();
     for mount in conflicting_mounts.iter() {
-        lore_debug!("{mount} was replaced on one side and changed on the other, conflict there");
-        joined_changes.retain(|change| {
-            !mount.covers(change.path())
-                && !(is_directory_delete(change) && change.path().covers(mount))
-        });
-        final_conflicts.retain(|(source_conflict, target_conflict)| {
-            !mount.covers(source_conflict.path()) && !mount.covers(target_conflict.path())
-        });
-        final_conflicts.push(
-            replacement_conflict(
-                &repository,
-                &state_base,
-                &state_source,
-                &state_target,
-                mount,
-            )
-            .await,
-        );
+        let conflict = replacement_conflict(
+            &repository,
+            &state_base,
+            &state_source,
+            &state_target,
+            mount,
+        )
+        .await;
+        let carried = (link_settlement == LinkSettlement::CarryingFolders)
+            .then(|| carried_changes(mount, &conflict, &source_changes, &below_source_mounts))
+            .flatten();
+        clear_mount(&mut joined_changes, &mut final_conflicts, mount);
+        if let Some((link_on_source, changes)) = carried {
+            lore_debug!("{mount} was replaced with a link, the merge carries the folder's changes");
+            carried_folders.push(CarriedFolder {
+                mount: mount.clone(),
+                link_on_source,
+                changes,
+                conflict,
+            });
+        } else {
+            lore_debug!(
+                "{mount} was replaced on one side and changed on the other, conflict there"
+            );
+            final_conflicts.push(conflict);
+        }
     }
 
     if !final_conflicts.is_empty() {
@@ -716,6 +790,13 @@ pub async fn diff3_with_source_cap(
             source_change,
             target_change,
         )))));
+    }
+    for carried in carried_folders {
+        let permit = tx
+            .reserve()
+            .await
+            .map_err(|_closed| StateError::internal("3-way diff receiver dropped"))?;
+        permit.send(Ok(DiffItem::CarriedFolder(Box::new(carried))));
     }
     Ok(summary)
 }
@@ -895,6 +976,73 @@ fn push_unique_path(paths: &mut Vec<RelativePath>, path: &RelativePath) {
     }
 }
 
+/// Drops what `changes` and `conflicts` hold at or below `mount`, and a directory delete covering
+/// it, which a conflict at the mount or a [`CarriedFolder`] stands for.
+fn clear_mount(
+    changes: &mut Vec<NodeChange>,
+    conflicts: &mut Vec<(NodeChange, NodeChange)>,
+    mount: &RelativePath,
+) {
+    changes.retain(|change| {
+        !mount.covers(change.path())
+            && !(is_directory_delete(change) && change.path().covers(mount))
+    });
+    conflicts.retain(|(source_conflict, target_conflict)| {
+        !mount.covers(source_conflict.path()) && !mount.covers(target_conflict.path())
+    });
+}
+
+/// The folder at `mount` a merge can carry into a link: whether the source holds the link, and the
+/// folder's changes below the mount.
+///
+/// `conflict`, the conflict at the mount, must find a directory in the base. One side replaced it
+/// with a link and the other kept it, changing only files below it: nothing at the mount, no move
+/// into or out of it, and no node of another type. The folder's changes are among
+/// `source_changes`, or `target_changes` where the source holds the link.
+fn carried_changes(
+    mount: &RelativePath,
+    (source, target): &(NodeChange, NodeChange),
+    source_changes: &[NodeChange],
+    target_changes: &[NodeChange],
+) -> Option<(bool, Vec<NodeChange>)> {
+    if !source.from.is_directory() {
+        return None;
+    }
+    let link_on_source = match (source.to.is_link(), target.to.is_link()) {
+        (true, false) if target.to.is_directory() => true,
+        (false, true) if source.to.is_directory() => false,
+        _ => return None,
+    };
+    let folder_changes = if link_on_source {
+        target_changes
+    } else {
+        source_changes
+    };
+    let changes: Vec<NodeChange> = folder_changes
+        .iter()
+        .filter(|change| reaches_into(mount, change))
+        .cloned()
+        .collect();
+    let carries = !changes.is_empty()
+        && changes.iter().all(|change| {
+            is_below(mount, change.path())
+                && change.relocated_from().is_none()
+                && !change.from.is_link()
+                && !change.to.is_link()
+                && change::file_directory_replacement(change).is_none()
+                && !is_directory_delete(change)
+        });
+    carries.then_some((link_on_source, changes))
+}
+
+/// Whether `change` stands at or below `mount`, or moves a node from there.
+fn reaches_into(mount: &RelativePath, change: &NodeChange) -> bool {
+    mount.covers(change.path())
+        || change
+            .relocated_from()
+            .is_some_and(|from| mount.covers(from))
+}
+
 /// A replacement is walked as a delete of the old node and an add of the new one, so both changes
 /// name the same path and it is collected once.
 fn replaced_mount_paths(changes: &[NodeChange]) -> Vec<RelativePath> {
@@ -992,10 +1140,9 @@ async fn replacement_conflict(
     let base = mount_node_change_state(repository, state_base, path).await;
     let source = mount_node_change_state(repository, state_source, path).await;
     let target = mount_node_change_state(repository, state_target, path).await;
-    (
-        mount_conflict_change(base.clone(), source),
-        mount_conflict_change(base, target),
-    )
+    let mut target = mount_conflict_change(base.clone(), target);
+    target.flags |= change::Flags::ToTarget;
+    (mount_conflict_change(base, source), target)
 }
 
 /// The node `state` holds at `path`, which is the link node itself where the path ends at a mount
@@ -1007,10 +1154,14 @@ pub(crate) async fn mount_node_change_state(
     path: &RelativePath,
 ) -> change::NodeChangeState {
     let mapping = state::NodeMapping::root(repository.clone(), state.clone());
-    let link = mapping.node_at(path).await;
-    let node = if link.node.is_valid_node_id() {
+    let node_id = mapping
+        .node_at(path)
+        .await
+        .own_node()
+        .unwrap_or(INVALID_NODE);
+    let node = if node_id.is_valid_node_id() {
         state
-            .node(repository.clone(), link.node)
+            .node(repository.clone(), node_id)
             .await
             .unwrap_or_default()
     } else {
@@ -1021,7 +1172,7 @@ pub(crate) async fn mount_node_change_state(
             repository: repository.clone(),
             state: state.clone(),
             path: path.clone(),
-            node: link.node,
+            node: node_id,
         },
         observed: None,
         flags: NodeFlags::from_bits_retain(node.flags),
@@ -1072,9 +1223,7 @@ async fn join_target_walk<Summary: Default + Send + 'static>(
                 continue;
             }
             if change::is_link_replacement(&target_change) {
-                if link_settlement == LinkSettlement::Rows
-                    && links_alike(source_changes, &target_change)
-                {
+                if link_settlement.settles_rows() && links_alike(source_changes, &target_change) {
                     joined.relinked_alike.push(target_change.path().clone());
                 }
                 push_unique_path(target_mounts, target_change.path());
@@ -1083,6 +1232,13 @@ async fn join_target_walk<Summary: Default + Send + 'static>(
                 joined
                     .target_replacements
                     .push((target_change.path().clone(), to_type));
+            }
+            if link_settlement == LinkSettlement::CarryingFolders
+                && source_mounts
+                    .iter()
+                    .any(|mount| reaches_into(mount, &target_change))
+            {
+                joined.below_source_mounts.push(target_change.clone());
             }
             if let Some(mount) = source_mounts
                 .iter()
@@ -1125,7 +1281,8 @@ async fn join_target_walk<Summary: Default + Send + 'static>(
                 }
                 // The walk lists the moved path too where the source changed it, and joins it
                 // there.
-                (FileAction::Delete, Some(moved)) => {
+                (FileAction::Delete, Some(mut moved)) => {
+                    moved.flags |= change::Flags::ToTarget;
                     joined.target_moves.push(moved);
                     continue;
                 }
@@ -1145,8 +1302,8 @@ async fn join_target_walk<Summary: Default + Send + 'static>(
     Ok(joined)
 }
 
-/// Whether `change` puts another file in place of its node, holding the content and the executable
-/// bit the node held: a walk reports one where only the file ID differs, at the path the node stood
+/// Whether `change` puts another file in place of its node, holding the content and the mode the
+/// node held: a walk reports one where only the file ID differs, at the path the node stood
 /// at or where a rename of a directory above it carried the node. In a 3-way diff it stands only
 /// where [`drop_kept_file_ids`] keeps it and the other side made no change at the path.
 fn is_file_id_only_churn(change: &NodeChange) -> bool {
@@ -1241,7 +1398,7 @@ fn take_piece(rest: &mut &[u8], piece: &str) -> Option<std::cmp::Ordering> {
 }
 
 /// Whether `change` changes what a node other than a directory holds: a file's content or a link's
-/// pin. A file's executable bit merges on its own, as [`change::merged_mode`] gives it.
+/// pin. A file's mode merges on its own, as [`change::merged_mode`] gives it.
 fn edits(change: &NodeChange) -> bool {
     !change.to.flags.is_directory() && change.from.address.hash != change.to.address.hash
 }
@@ -1258,7 +1415,7 @@ fn edits_both(source: &NodeChange, target: &NodeChange) -> bool {
 }
 
 /// The target's mounts, `target_mounts`, that win against the source's changes below them: those
-/// below which the source changes only the executable bits of files, which give way to the mount
+/// below which the source changes only the modes of files, which give way to the mount
 /// as to a delete. Adds to `conflicting_mounts` each mount below which the source changes anything
 /// else.
 fn won_mounts(
@@ -1304,7 +1461,7 @@ fn is_below_any(mounts: &[RelativePath], path: &RelativePath) -> bool {
     mounts.iter().any(|mount| is_below(mount, path))
 }
 
-/// Whether `change` changes a file's executable bit and nothing else: the file stays where it
+/// Whether `change` changes a file's mode and nothing else: the file stays where it
 /// stood, or where a rename of a directory above it carried it, with the content it held.
 fn changes_mode_alone(change: &NodeChange) -> bool {
     change.action == FileAction::Keep && !edits(change) && change.changes_mode()
@@ -1340,27 +1497,41 @@ fn holds_node(target: &NodeChange, source: &NodeChange) -> bool {
         && target.to.address.context == source.from.address.context
 }
 
-/// The target node `target` names, standing at `path` and read through `side`'s repository.
+/// One of the two sides of a change.
+#[derive(Clone, Copy)]
+enum ChangeSide {
+    From,
+    To,
+}
+
+/// Puts the `side` side of `change` onto the target node `target` names, standing at `path` and
+/// read through that side's repository, and marks the side as one in the target revision.
 fn on_target(
-    side: &change::NodeChangeState,
+    change: &mut NodeChange,
+    side: ChangeSide,
     target: &change::NodeChangeState,
     path: &RelativePath,
-) -> change::NodeChangeState {
-    change::NodeChangeState {
+) {
+    let (state, in_target) = match side {
+        ChangeSide::From => (&mut change.from, change::Flags::FromTarget),
+        ChangeSide::To => (&mut change.to, change::Flags::ToTarget),
+    };
+    *state = change::NodeChangeState {
         mapping: state::NodeMapping {
-            repository: side.mapping.repository.clone(),
+            repository: state.mapping.repository.clone(),
             state: target.mapping.state.clone(),
             path: path.clone(),
             node: target.mapping.node,
         },
         ..target.clone()
-    }
+    };
+    change.flags |= in_target;
 }
 
 /// Puts `change`, the source's change of a node the target changed too, onto the target's node:
 /// its `from` side where the target holds the node, its `to` side at `at`, holding what the
-/// target's node holds where `takes_content` says, and the executable bit `mode` where the merge
-/// gives one.
+/// target's node holds where `takes_content` says, and the mode `mode` where the merge gives
+/// one.
 fn onto_target_node(
     change: &mut NodeChange,
     target: &NodeChange,
@@ -1368,9 +1539,9 @@ fn onto_target_node(
     takes_content: bool,
     mode: Option<u16>,
 ) {
-    change.from = on_target(&change.from, &target.to, target.path());
+    on_target(change, ChangeSide::From, &target.to, target.path());
     if takes_content {
-        change.to = on_target(&change.to, &target.to, at);
+        on_target(change, ChangeSide::To, &target.to, at);
     } else {
         change.to.mapping.path = at.clone();
     }
@@ -1389,19 +1560,21 @@ enum Settled {
     Conflict,
 }
 
-/// Records `source` and `target` as a pair of changes that conflict.
+/// Records `source` and `target` as a pair of changes that conflict, each keeping which revision
+/// each of its sides is in.
 fn push_conflict(
     conflicts: &mut Vec<(NodeChange, NodeChange)>,
     mut source: NodeChange,
     mut target: NodeChange,
 ) {
-    source.flags = change::Flags::Conflict;
-    target.flags = change::Flags::Conflict;
+    let sides = change::Flags::FromTarget | change::Flags::ToTarget;
+    source.flags = (source.flags & sides) | change::Flags::Conflict;
+    target.flags = (target.flags & sides) | change::Flags::Conflict;
     conflicts.push((source, target));
 }
 
-/// The executable bit [`change::merged_mode`] gives the file `source` and `target` both leave, and
-/// whether it is another bit than `target` leaves it with.
+/// The mode [`change::merged_mode`] gives the file `source` and `target` both leave, and
+/// whether it is another mode than `target` leaves it with.
 fn mode_against_target(source: &NodeChange, target: &NodeChange) -> (Option<u16>, bool) {
     let mode = change::merged_mode(source, target);
     let differs = mode.is_some_and(|mode| crate::util::fs::mode_changed(mode, target.to.mode));
@@ -1410,7 +1583,7 @@ fn mode_against_target(source: &NodeChange, target: &NodeChange) -> (Option<u16>
 
 /// What is left to apply of the source's move where the target made the same move: the source's
 /// edit, as a change of the node where the target holds it, standing where the source's change
-/// stands, with the executable bit the merge gives it. `None` where the source left the node as it
+/// stands, with the mode the merge gives it. `None` where the source left the node as it
 /// was or as the target holds it, or moved a directory, unless `include_same` asks for the changes
 /// the two sides make alike.
 fn onto_target_move(
@@ -1444,10 +1617,10 @@ enum AtPath {
 
 /// Settles `source` with `target`, the target's change at the path `source` stands at. A change
 /// that only replaces a file's ID ([`is_file_id_only_churn`]) gives way. A change of a file's
-/// executable bit alone gives the bit to the file the other side's change leaves, and gives way to
+/// mode alone gives the mode to the file the other side's change leaves, and gives way to
 /// a delete or a replacement of the file. Two changes of a link that leave it at one pin give way
 /// to the target's, which leaves what each mounts to a link merge where one runs. Any other pair
-/// conflicts where [`is_conflict`] says so, and leaves the file the bit [`change::merged_mode`]
+/// conflicts where [`is_conflict`] says so, and leaves the file the mode [`change::merged_mode`]
 /// gives it, on the target's node where the two leave one content, so the realize finds the file
 /// holding it. A pair that leaves the path alike lets the source's change stand only for
 /// `include_same`.
@@ -1496,9 +1669,9 @@ fn is_carried(change: &NodeChange) -> bool {
 /// Settles `source`, a change that leaves its node at another path, with `target`, the target's
 /// change of the node at the path the target holds it at. A source change that only replaces the
 /// file's ID ([`is_file_id_only_churn`]) gives way. A delete or a replacement of the file wins
-/// against a source change of its executable bit alone and conflicts with any other. An edit of a
+/// against a source change of its mode alone and conflicts with any other. An edit of a
 /// file the source edits too conflicts, and a source change that leaves the content as it was takes
-/// the target's. The file takes the executable bit [`change::merged_mode`] gives it.
+/// the target's. The file takes the mode [`change::merged_mode`] gives it.
 fn settle_with_target_change(
     source: &mut NodeChange,
     target: &NodeChange,
@@ -1864,6 +2037,9 @@ struct Joined {
     churn_met: Vec<(NodeChange, usize)>,
     /// What settles two links both sides put at one path.
     link_settlement: LinkSettlement,
+    /// The target's changes at, below or out of the source's mounts, which
+    /// [`LinkSettlement::CarryingFolders`] reads to carry a folder into a link.
+    below_source_mounts: Vec<NodeChange>,
 }
 
 impl Joined {
@@ -1880,6 +2056,7 @@ impl Joined {
             source_consumed: vec![false; source_count],
             churn_met: Vec::new(),
             link_settlement,
+            below_source_mounts: Vec::new(),
         }
     }
 
@@ -1909,15 +2086,17 @@ impl Joined {
     /// by path. The same move on both sides conflicts only where both edit the file, and is kept
     /// in [`Self::renamed_alike`] where it renames a directory only in case. Where the links' rows
     /// settle them, two links to one repository put where no link stood give way to the
-    /// target's. Any other pair settles as [`settle_at_path`] settles it.
+    /// target's. Any other pair settles as [`settle_at_path`] settles it. Marks `target_change`
+    /// as a change on the target's revision.
     #[lore_macro::test_pub]
     async fn join(
         &mut self,
         source_changes: &[NodeChange],
-        target_change: NodeChange,
+        mut target_change: NodeChange,
         at: Result<usize, usize>,
         include_same: bool,
     ) -> Result<(), StateError> {
+        target_change.flags |= change::Flags::ToTarget;
         let Ok(index) = at else {
             if target_change.relocated_from().is_some() {
                 self.target_moves.push(target_change);
@@ -1939,7 +2118,7 @@ impl Joined {
             if renames_directory(&target_change) {
                 self.renamed_alike.push(target_change);
             }
-        } else if self.link_settlement == LinkSettlement::Rows
+        } else if self.link_settlement.settles_rows()
             && puts_links_alike(source_change, &target_change)
         {
             // The link's row settles what differs between the two.
@@ -2003,7 +2182,7 @@ async fn settle_moved(
 ///   file, and a move that leaves the content as it was carries the other side's content.
 /// - Where both sides change a file's content, where one side moves a node and the other deletes
 ///   or replaces it, and where the two move it to different paths, the pair conflicts. A change of
-///   a file's executable bit conflicts with none: the file takes the bit [`change::merged_mode`]
+///   a file's mode conflicts with none: the file takes the mode [`change::merged_mode`]
 ///   gives it. Two moves of a node to one place in the merged tree are one move, however each side
 ///   spells the directories above it.
 /// - The target's changes below a directory the source moves travel with the directory, and the
@@ -2017,12 +2196,17 @@ async fn settle_moved(
 ///   it names it ([`DirectoryRenames`]).
 /// - A change put at another path is checked against the other side's change at that path,
 ///   spelled as that side's tree spells it, as the join checks the two sides' changes at one path.
+///
+/// `target` is the target revision's tree and its repository, in which
+/// [`MovePairing::take_directory_deletes_from_target`] looks up the node of each directory delete
+/// it takes from the target.
 async fn pair_moved_nodes(
     sources: &mut Vec<NodeChange>,
     targets: &mut Vec<NodeChange>,
     target_moves: Vec<NodeChange>,
     renamed_alike: Vec<NodeChange>,
     conflicts: &mut Vec<(NodeChange, NodeChange)>,
+    target: (&Arc<RepositoryContext>, &Arc<State>),
     include_same: bool,
 ) -> Result<(), StateError> {
     if target_moves.is_empty()
@@ -2044,7 +2228,7 @@ async fn pair_moved_nodes(
     pairing.pair_source_moves();
     pairing.carry_target_changes().await?;
     let mut retargeted = pairing.pair_target_moves();
-    pairing.take_directory_deletes_from_target();
+    pairing.take_directory_deletes_from_target(target).await?;
     pairing.follow_target_directory_moves(&mut retargeted);
     pairing.check_retargeted(retargeted).await?;
     pairing.finish();
@@ -2292,14 +2476,14 @@ impl<'a> MovePairing<'a> {
     ///   move.
     /// - A delete, a replacement, and an edit of a file the target edits too conflict with the
     ///   move, a delete where the move put the node. The source's changes below a directory it
-    ///   deletes wait for that conflict. A delete or a replacement of a file whose executable bit
+    ///   deletes wait for that conflict. A delete or a replacement of a file whose mode
     ///   alone the target changes, where a rename of a directory above it carried it, wins
     ///   instead, and follows to where the target holds the file.
     /// - Where the move leaves the content as it was, where the source's change gives the file
-    ///   another executable bit, or where the diff lists the changes the two sides make alike, the
+    ///   another mode, or where the diff lists the changes the two sides make alike, the
     ///   source's change follows the move, as [`Self::follow_destination`] says where to, or
     ///   conflicts with it. A change of a file that follows takes the content the move left where
-    ///   it holds no edit of its own and is no other file, and the bit [`change::merged_mode`]
+    ///   it holds no edit of its own and is no other file, and the mode [`change::merged_mode`]
     ///   gives the file. The target's change where the move put the node, the move's other half,
     ///   goes with the change that follows.
     /// - Any other source change gives way to the move.
@@ -2337,7 +2521,7 @@ impl<'a> MovePairing<'a> {
                 followed.push((other, index, target.path().clone()));
             } else if source.action == FileAction::Delete {
                 let mut source = source.clone();
-                source.from = on_target(&source.from, &target.to, target.path());
+                on_target(&mut source, ChangeSide::From, &target.to, target.path());
                 source.to.mapping.path = target.path().clone();
                 push_conflict(self.conflicts, source, target.clone());
                 let below = indices_below(self.sources, self.sources[other].path().as_str());
@@ -2399,25 +2583,59 @@ impl<'a> MovePairing<'a> {
         )
     }
 
-    /// Takes the `from` side of each directory the source deletes from the target's tree, which
-    /// the working tree holds, where a pairing used up a target change below it, such as an edit
-    /// of a file the source moves out of it.
-    fn take_directory_deletes_from_target(&mut self) {
-        for index in 0..self.sources.len() {
-            let source = &self.sources[index];
-            if source.action != FileAction::Delete
-                || !source.from.flags.is_directory()
-                || self.source_gone[index]
-            {
-                continue;
+    /// Takes the `from` side of each directory the source deletes from `target`, the target's
+    /// tree, which the working tree holds, where a pairing used up a target change below it, such
+    /// as an edit of a file the source moves out of it. The side names the node `target` holds at
+    /// the directory's path, in the revision that numbers it, as a directory the target deletes and
+    /// adds again is another node. A directory `target` does not hold keeps its side. The pass of
+    /// lookups is boxed once it finds such a delete, a cold path: few diffs hold one, and the rest
+    /// allocate nothing.
+    async fn take_directory_deletes_from_target(
+        &mut self,
+        (repository, state): (&Arc<RepositoryContext>, &Arc<State>),
+    ) -> Result<(), StateError> {
+        let Some(first) =
+            (0..self.sources.len()).find(|&index| self.takes_delete_from_target(index))
+        else {
+            return Ok(());
+        };
+        Box::pin(async move {
+            for index in first..self.sources.len() {
+                if !self.takes_delete_from_target(index) {
+                    continue;
+                }
+                let Some(held) = state
+                    .locate_held_node_below_if_present(
+                        repository.clone(),
+                        ROOT_NODE,
+                        self.sources[index].path().as_str(),
+                    )
+                    .await?
+                else {
+                    continue;
+                };
+                let source = &mut self.sources[index];
+                let (node, (held_repository, held_state)) = held.into_parts();
+                source.from.mapping.repository = held_repository;
+                source.from.mapping.state = held_state;
+                source.from.mapping.node = node;
+                source.flags |= change::Flags::FromTarget;
             }
-            if let Some(other) = indices_below(self.targets, source.path().as_str())
-                .find(|&other| self.target_gone[other])
-            {
-                self.sources[index].from.mapping.state =
-                    self.targets[other].to.mapping.state.clone();
-            }
-        }
+            Ok::<(), StateError>(())
+        })
+        .await
+    }
+
+    /// Whether the source change at `index` is a directory delete whose `from` side
+    /// [`Self::take_directory_deletes_from_target`] takes from the target: one a pairing has not
+    /// used up, with a target change below it a pairing has.
+    fn takes_delete_from_target(&self, index: usize) -> bool {
+        let source = &self.sources[index];
+        source.action == FileAction::Delete
+            && source.from.flags.is_directory()
+            && !self.source_gone[index]
+            && indices_below(self.targets, source.path().as_str())
+                .any(|other| self.target_gone[other])
     }
 
     /// Spells both sides of each source change through both sides' renames of directories, where
@@ -2533,27 +2751,47 @@ pub async fn diff3_collect(
         diff3(repository, base, source, target, path, include_same, tx)
     })
     .await?;
-    Ok(diff_result_from_summary_and_items(summary, items))
+    Ok(diff_result_from_summary_and_items(
+        summary,
+        items,
+        &mut Dropped,
+    ))
 }
 
-/// Re-assemble a `DiffResult` from a drained streaming `diff3` output.
-/// Used by both `revision::diff3_collect` and `branch::diff3_collect`
-/// after `collect_stream_with_summary` returns.
+/// Keeps none of the changes it is extended with: what a collected 3-way diff keeps of the source
+/// side of each conflict its auto-resolve resolved, for a caller that reads none of them.
+pub(crate) struct Dropped;
+
+impl Extend<NodeChange> for Dropped {
+    fn extend<T: IntoIterator<Item = NodeChange>>(&mut self, _changes: T) {}
+}
+
+/// Re-assemble a `DiffResult` from a drained streaming `diff3` output, each
+/// auto-resolved conflict as the change it resolves to, its source-side change
+/// added to `resolved_sources` in the order of the changes. Used by both
+/// `revision::diff3_collect` and `branch::diff3_collect` after
+/// `collect_stream_with_summary` returns.
 pub(crate) fn diff_result_from_summary_and_items(
     summary: Diff3Summary,
     items: Vec<DiffItem>,
+    resolved_sources: &mut impl Extend<NodeChange>,
 ) -> DiffResult {
     let mut diff = DiffResult {
         base: summary.base,
         source: summary.source,
         target: summary.target,
-        changes: Vec::new(),
-        conflicts: Vec::new(),
+        ..DiffResult::default()
     };
     for item in items {
         match item {
             DiffItem::Change(c) => diff.changes.push(c),
             DiffItem::Conflict(pair) => diff.conflicts.push(*pair),
+            DiffItem::CarriedFolder(carried) => diff.carried_folders.push(*carried),
+            DiffItem::Resolved(pair) => {
+                let (source, resolved) = *pair;
+                resolved_sources.extend(Some(source));
+                diff.changes.push(resolved);
+            }
         }
     }
     diff
@@ -2925,11 +3163,11 @@ async fn held_before_replacement(
         let Ok(state) = changed.state(repository, below).await else {
             return false;
         };
-        let link = match state
-            .find_node_link(repository.clone(), base.path.as_str())
+        let found = match state
+            .locate_node(repository.clone(), base.path.as_str())
             .await
         {
-            Ok(link) if link.is_valid() => link,
+            Ok(found) if found.is_valid() => found,
             Ok(_) => {
                 below = state.parent_self();
                 continue;
@@ -2940,7 +3178,10 @@ async fn held_before_replacement(
             }
             Err(_) => return false,
         };
-        return held_names(changed, &state, base, link.node, change, revision).await;
+        let Some(node) = found.own_node() else {
+            return false;
+        };
+        return held_names(changed, &state, base, node, change, revision).await;
     }
     false
 }
@@ -3726,9 +3967,14 @@ pub(crate) async fn resolve(
     signature: impl AsRef<str>,
     search_location: ResolveSearchLocation,
 ) -> Result<Hash, StateError> {
-    resolve_revision(repository, signature, None, search_location)
-        .await
-        .map(|(revision, _named_branch)| revision)
+    resolve_revision(
+        repository,
+        signature,
+        ImpliedBranch::Current,
+        search_location,
+    )
+    .await
+    .map(|(revision, _named_branch)| revision)
 }
 
 /// Boxed version of [`resolve`] for cross-crate use.
@@ -3758,8 +4004,13 @@ pub async fn resolve_in_branch(
     signature: impl AsRef<str>,
     search_location: ResolveSearchLocation,
 ) -> Result<ResolvedRevision, StateError> {
-    let (revision, named_branch) =
-        resolve_revision(repository.clone(), signature, None, search_location).await?;
+    let (revision, named_branch) = resolve_revision(
+        repository.clone(),
+        signature,
+        ImpliedBranch::Current,
+        search_location,
+    )
+    .await?;
 
     // Taken for the revision reached rather than the one named, since a `~<count>`
     // walk can cross the branch point into the branch this one was created from.
@@ -3768,16 +4019,30 @@ pub async fn resolve_in_branch(
     Ok(ResolvedRevision { revision, branch })
 }
 
+/// The branch a revision specifier that names no branch is taken on.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum ImpliedBranch {
+    /// The branch the instance is on.
+    Current,
+    /// The given branch.
+    Given(BranchId),
+    /// The repository's default branch, which is read only for a specifier that names no
+    /// branch.
+    Default,
+}
+
 /// The revision a specifier names, and the branch it named to find it in.
 ///
 /// See [`resolve_in_branch`] for the specifier forms. A target given without a
-/// branch is taken on `implied_branch`, or on the branch the instance is on
-/// where that is `None`. The branch is reported as named rather than as the
-/// revision is taken on, which reads the revision.
+/// branch is taken on `implied_branch`. The branch is reported as named rather
+/// than as the revision is taken on, which reads the revision.
+///
+/// The read of [`ImpliedBranch::Default`] is boxed: a cold path, taken only by
+/// another repository's specifier that names no branch.
 pub(crate) async fn resolve_revision(
     repository: Arc<RepositoryContext>,
     signature: impl AsRef<str>,
-    implied_branch: Option<BranchId>,
+    implied_branch: ImpliedBranch,
     search_location: ResolveSearchLocation,
 ) -> Result<(Hash, Option<(BranchId, Hash)>), StateError> {
     let original_input = signature.as_ref();
@@ -3825,10 +4090,14 @@ pub(crate) async fn resolve_revision(
 
         lore_debug!("Resolving branch {prefix} signature {signature}");
         let (branch, branch_metadata) = if prefix.is_empty() {
-            let branch = match implied_branch {
-                Some(branch) => branch,
-                None => current_anchor_branch(&repository).await?,
-            };
+            let branch =
+                match implied_branch {
+                    ImpliedBranch::Current => current_anchor_branch(&repository).await?,
+                    ImpliedBranch::Given(branch) => branch,
+                    ImpliedBranch::Default => Box::pin(repository::default_branch(&repository))
+                        .await
+                        .forward::<StateError>("reading the repository's default branch")?,
+                };
             (branch, Hash::default())
         } else {
             let branch_status = branch::resolve(repository.clone(), prefix)

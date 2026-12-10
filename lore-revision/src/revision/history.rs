@@ -109,8 +109,6 @@ pub enum RevisionHistoryError {
     MissingIdentity,
 }
 
-impl crate::event::EventError for RevisionHistoryError {}
-
 #[derive(Clone, Debug)]
 pub struct HistoryOptions {
     // Show specific revision list only
@@ -128,6 +126,7 @@ pub struct HistoryOptions {
 /// Returns the start revision hash and, when identifiable, the branch context
 /// to use for `only_branch` filtering. The branch is `None` when the revision
 /// was given as a raw hash signature (no branch information available).
+/// With `--remote`, failing to reach the remote is an error for every start.
 async fn find_start_revision(
     repository: Arc<RepositoryContext>,
     options: HistoryOptions,
@@ -138,6 +137,13 @@ async fn find_start_revision(
         return Err(RevisionHistoryError::internal(
             "cannot specify both revision and branch in history options",
         ));
+    }
+
+    if execution_context().globals().remote() {
+        repository
+            .remote()
+            .await
+            .forward::<RevisionHistoryError>("connecting to the remote")?;
     }
 
     if let Some(revision) = options.revision {
@@ -161,7 +167,10 @@ async fn find_start_revision(
             .forward::<RevisionHistoryError>("loading branch name")?;
 
         if execution_context().globals().remote() {
-            return Ok((load_remote_latest(repository, branch).await, Some(branch)));
+            return Ok((
+                require_remote_latest(repository, branch).await?,
+                Some(branch),
+            ));
         }
 
         let local_latest = branch::load_latest(repository.clone(), branch)
@@ -179,7 +188,12 @@ async fn find_start_revision(
             return Ok((local_latest, Some(branch)));
         }
 
-        return Ok((load_remote_latest(repository, branch).await, Some(branch)));
+        return Ok((
+            require_remote_latest(repository, branch)
+                .await
+                .unwrap_or_default(),
+            Some(branch),
+        ));
     }
 
     let (anchor_signature, anchor_branch) = crate::instance::load_current_anchor(&repository)
@@ -195,7 +209,7 @@ async fn find_start_revision(
 
     if execution_context().globals().remote() {
         return Ok((
-            load_remote_latest(repository, anchor_branch).await,
+            require_remote_latest(repository, anchor_branch).await?,
             Some(anchor_branch),
         ));
     }
@@ -203,16 +217,21 @@ async fn find_start_revision(
     Ok((anchor_signature, Some(anchor_branch)))
 }
 
-/// Latest revision of a branch on the remote, or a zero hash when there is no
-/// remote or the branch is unknown to it.
-async fn load_remote_latest(repository: Arc<RepositoryContext>, branch: BranchId) -> Hash {
-    if let Ok(remote) = repository.remote().await {
-        branch::load_remote_latest(remote, repository.id, branch)
-            .await
-            .unwrap_or_default()
-    } else {
-        Hash::default()
-    }
+/// Latest revision of a branch on the remote, or a zero hash when the branch is unknown to it.
+/// Failing to reach or query the remote is an error.
+#[lore_macro::test_pub]
+async fn require_remote_latest(
+    repository: Arc<RepositoryContext>,
+    branch: BranchId,
+) -> Result<Hash, RevisionHistoryError> {
+    let remote = repository
+        .remote()
+        .await
+        .forward::<RevisionHistoryError>("connecting to the remote")?;
+    let latest = branch::remote_latest_if_present(remote, repository.id, branch)
+        .await
+        .forward::<RevisionHistoryError>("loading the remote branch latest")?;
+    Ok(latest.unwrap_or_default())
 }
 
 pub(crate) async fn history(

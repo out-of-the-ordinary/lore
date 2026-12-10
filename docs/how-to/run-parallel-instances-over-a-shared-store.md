@@ -154,7 +154,7 @@ lore repository instance list
 01a134f3df717142... /home/you/my-project-b feature b4e9f0a2...
 ```
 
-Each line gives the instance ID, its path, its branch, and its revision. A line ending in `(stale)` names an instance whose directory is gone, and one ending in `(no checkout)` an instance whose directory no longer holds it. Pruning removes both.
+Each line gives the instance ID, its path, its branch, and its revision. A virtual instance is listed with its VFS, `swfs` or `fuse`, after its revision. If the Lore service runs the command, the listing also says whether the instance is mounted, `(mounted)` or `(not mounted)`. Otherwise the listing says `(mount unknown)`. It says the same if the service's start failed to set up its record of mounts. An instance whose VFS Lore can't read is still listed, with `(vfs unreadable)` after its revision, and a warning gives the reason. With `--json`, its `vfsType` is `unreadable`. A line ending in `(stale)` names an instance whose directory is gone, and one ending in `(no checkout)` an instance whose directory no longer holds it. Pruning removes both.
 
 To list every shared store on the machine, with the instances of every repository over each:
 
@@ -171,6 +171,8 @@ Store at path: /home/you/.local/share/lore/shared_store/127.0.0.1_41337
 ```
 
 `--include-instances` takes a value, `true` or `false`.
+
+The listing waits 3 seconds in all for the stores other processes hold. A store another process still holds after that is listed without its instances, and a warning names it. Run the command again once that process is done.
 
 ## Remove an instance
 
@@ -256,6 +258,8 @@ To delete a store and everything in it:
 1. **Remove every instance over it.**
 
     `lore shared-store list --include-instances true` lists them, for every repository on the server. Remove each one as in [Remove an instance](#remove-an-instance).
+
+    A store the listing names in a warning is in use, and its instances aren't listed. Don't delete it until a listing gives no warning naming it.
 
 2. **Delete the store directory.**
 

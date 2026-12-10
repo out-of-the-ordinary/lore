@@ -16,9 +16,24 @@ from error_types import (
     NotFound,
     ZeroRevisionError,
 )
-from lore_parsers import parse_branch_list_json, parse_jsonl, parse_status_json
+from lore_parsers import (
+    parse_branch_list_json,
+    parse_complete_json,
+    parse_jsonl,
+    parse_status_json,
+)
 
 from lore import Lore, verify_signatures
+
+
+#: The error code of `DeleteProtected`: the branch to archive is protected.
+DELETE_PROTECTED = 47
+#: The error code of `DeleteCurrent`: the branch to archive is the current branch.
+DELETE_CURRENT = 48
+#: The error code of `DeleteDefault`: the branch to archive is the default branch.
+DELETE_DEFAULT = 49
+#: The error code of `Disconnected`: the remote could not be reached.
+DISCONNECTED = 28
 
 
 def generate_branch_id() -> str:
@@ -93,15 +108,17 @@ def test_branch(new_lore_repo):
     with pytest.raises(DeleteCurrentError):
         repo.branch_archive("test-branch")
     # Verify we cannot delete default branch
-    with pytest.raises(DeleteDefaultError):
+    with pytest.raises(DeleteDefaultError) as failure:
         repo.branch_archive("main")
+    assert failure.value.returncode == DELETE_DEFAULT
 
     # Verify protected branches can't be deleted
     repo.branch_switch("main")
     repo.repository_verify()
     repo.branch_protect("test-branch")
-    with pytest.raises(DeleteProtectedError):
+    with pytest.raises(DeleteProtectedError) as failure:
         repo.branch_archive("test-branch")
+    assert failure.value.returncode == DELETE_PROTECTED
 
     # Unprotect and verify we can delete the branch
     repo.branch_unprotect("test-branch")
@@ -273,7 +290,12 @@ def test_branch(new_lore_repo):
 
     # Ensure it can be created with a force flag
     repo.sync(revision="@1")
-    repo.branch_create("recreate-branch", force=True)
+    output = repo.branch_create("recreate-branch", force=True, json=True)
+    # The branch it replaces was created after the last archive on the remote and never pushed.
+    assert [
+        (event["name"], event["local"], event["remote"])
+        for event in parse_jsonl(output, "branchArchive")
+    ] == [("recreate-branch", True, False)], output
 
     revisions = repo.revision_history()
     verify_signatures(revisions, 1)
@@ -383,6 +405,24 @@ def test_branch(new_lore_repo):
         assert repo.file_exists(file), (
             "Branch switch with --force --reset deleted an untracked file"
         )
+
+
+@pytest.mark.smoke
+def test_branch_archive_current_fails_with_delete_current(new_lore_repo):
+    """Archiving the current branch fails with `DeleteCurrent`'s code and leaves it live."""
+    repo: Lore = new_lore_repo()
+    repo.write_commit_push(None, {"file.txt": b"content"})
+    repo.branch_create("feature")
+
+    with pytest.raises(DeleteCurrentError) as failure:
+        repo.branch_archive("feature", json=True)
+
+    assert failure.value.returncode == DELETE_CURRENT
+    complete = parse_complete_json(str(failure.value))
+    assert complete is not None, f"Expected a complete event, got: {failure.value}"
+    assert complete["status"] == DELETE_CURRENT
+    assert complete["error"]["errorCode"] == DELETE_CURRENT
+    assert repo.has_branch("feature")
 
 
 @pytest.mark.smoke
@@ -1691,6 +1731,13 @@ def test_branch_archive_unreachable_remote_fails(new_lore_repo):
 
     repo.branch_create("unreachable-remote", offline=True)
     repo.branch_switch("main", offline=True)
+
+    # A dry run can't tell whether the remote holds the branch, so it fails as
+    # the archive does, and archives nothing.
+    with pytest.raises(LoreException) as failure:
+        repo.branch_archive("unreachable-remote", dry_run=True)
+    assert failure.value.returncode == DISCONNECTED, failure.value
+    assert repo.branch_list(offline=True).has_local_branch("unreachable-remote")
 
     # The local archive succeeds, but the remote branch could not be archived
     # and the connection failure is not a not-found, so the command must fail.

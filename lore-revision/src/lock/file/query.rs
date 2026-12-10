@@ -9,8 +9,6 @@ use crate::auth;
 use crate::branch;
 use crate::errors::*;
 use crate::event;
-use crate::event::EventError;
-use crate::interface::LoreError;
 use crate::interface::LoreString;
 use crate::lock::util::lock_path_node;
 use crate::lock::util::lock_tree;
@@ -30,6 +28,7 @@ pub struct QueryOptions {
 
 #[error_set]
 pub enum QueryError {
+    Cancelled,
     Disconnected,
     InvalidArguments,
     SlowDown,
@@ -42,16 +41,6 @@ pub enum QueryError {
     NotSupported,
     InvalidPath,
     Oversized,
-}
-
-impl EventError for QueryError {
-    fn translated(&self) -> LoreError {
-        LoreError::Internal
-    }
-
-    fn inner(&self) -> String {
-        self.to_string()
-    }
 }
 
 /// Data for an event that marks the start of a lock query result.
@@ -76,7 +65,7 @@ pub struct LoreLockFileQueryEventData {
     pub path: LoreString,
     /// Identifier of the user that holds the lock.
     pub owner: LoreString,
-    /// Timestamp recorded when the lock was acquired.
+    /// Lock acquisition time in milliseconds since the Unix epoch, or zero if unavailable.
     pub locked_at: u64,
 }
 

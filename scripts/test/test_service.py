@@ -16,6 +16,7 @@ from pathlib import Path
 from time import monotonic, sleep
 
 import pytest
+from error_types import INVALID_ARGUMENTS
 
 from lore import Lore, external_root, strip_protocol
 from service_util import (
@@ -29,6 +30,7 @@ from service_util import (
     FRAME_STOP,
     FRAME_STOP_RESULT,
     SERVICE_UNAVAILABLE,
+    held_lock,
     read_frame,
     service_claim_path,
     service_socket_path,
@@ -858,16 +860,7 @@ def held_claim(socket_name: str):
     service locks, which conflicts with the one it takes on either system."""
     claim = service_claim_path(socket_name)
     claim.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    with open(claim, "a") as held:
-        if sys.platform == "win32":
-            import msvcrt
-
-            held.seek(0)
-            msvcrt.locking(held.fileno(), msvcrt.LK_NBLCK, 1)
-        else:
-            import fcntl
-
-            fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    with held_lock(claim):
         yield
 
 
@@ -1239,8 +1232,6 @@ def test_a_client_reports_a_service_of_an_older_protocol_as_unavailable(
             )
 
 
-# `InvalidArguments`: a refused target of `service set-external-directory`.
-INVALID_ARGUMENTS = 3
 # What `service status` prints of the external root's state while a move hasn't finished.
 EXTERNAL_ROOT_MOVING = "a move hasn't finished"
 

@@ -2,15 +2,18 @@
 // SPDX-License-Identifier: MIT
 use std::pin::Pin;
 use std::pin::pin;
+use std::sync::atomic::Ordering;
+use std::sync::atomic::fence;
 
 use futures::FutureExt;
 use futures::future::Either;
+use lore_base::error::Cancelled;
 use lore_base::error::InvalidArguments;
 use lore_base::error::ShutDown;
+use lore_base::runtime::OutstandingGuard;
 use lore_base::text::TextNotUtf8;
 use lore_base::text::ValidateText;
 use lore_error_set::prelude::*;
-use lore_revision::event::EventError;
 use lore_revision::event::LoreCompleteEventData;
 use lore_revision::event::LoreEndEventData;
 use lore_revision::event::LoreErrorDetail;
@@ -26,10 +29,12 @@ use crate::remote::call::Relayed;
 use crate::remote::call::ServiceCallError;
 use crate::remote::call::run_service_call;
 use crate::remote::command::LoreCommand;
+use crate::remote::service_process::Reached;
 use crate::remote::service_process::ServiceProcessError;
 use crate::remote::service_process::ServiceStart;
 use crate::remote::service_process::connect_or_spawn_service;
 use crate::remote::service_process::connect_to_running_service;
+use crate::remote::service_process::reach_running_service;
 use crate::remote::service_process::running_as_service;
 use crate::remote::service_process::service_in_use;
 use crate::remote::service_process::service_in_use_blocking;
@@ -41,7 +46,11 @@ pub(crate) enum ArgumentError {
     InvalidArguments,
 }
 
-impl EventError for ArgumentError {}
+/// Rejection of a call whose cancel token was cancelled before it started.
+#[error_set]
+pub(crate) enum StartCancelledError {
+    Cancelled,
+}
 
 /// Rejection of a call that arrived after `lore_shutdown()`.
 #[error_set]
@@ -49,22 +58,21 @@ pub(crate) enum ShutdownError {
     ShutDown,
 }
 
-impl EventError for ShutdownError {}
-
 /// Emits Complete and End events if called after shutdown. Shutdown is terminal
 /// and terminates the runtime. Therefore we cannot use the normal
-/// `crate::runtime().block_on(reject_call(...))` mechanism to emit the error events.
+/// `crate::runtime().block_on(reject_call(...))` mechanism to emit the events.
 fn reject_after_shutdown(callback: LoreEventCallbackConfig) -> i32 {
     let error = ShutdownError::from(ShutDown);
     let status = error.ffi_code();
     lore_base::lore_warn!("{error}");
 
     if let Some(callback) = lore_revision::event::convert_event_callback(callback) {
-        callback(&LoreEvent::Complete(LoreCompleteEventData {
+        let complete = LoreEvent::Complete(LoreCompleteEventData {
             status,
             error: LoreErrorDetail::from_error(&error),
-        }));
-        callback(&LoreEvent::End(LoreEndEventData::default()));
+        });
+        lore_revision::relay::deliver(&callback, &complete);
+        lore_revision::relay::deliver(&callback, &LoreEvent::End(LoreEndEventData::default()));
     }
 
     status
@@ -119,9 +127,9 @@ where
 {
     // Ahead of the sizing below, which would build the runtime that shutdown is
     // taking away.
-    if lore_base::runtime::runtime_shutdown_started() {
+    let Some(_running) = admit() else {
         return reject_after_shutdown(callback);
-    }
+    };
     // Every entry point here reaches the runtime, and by the time a call is
     // dispatched it has been built, so a relaying process is sized before then.
     // A no-op once one exists, which is the case for a caller that sized it
@@ -131,7 +139,12 @@ where
     let command = match command {
         Ok(command) => command,
         Err(error) => {
-            return crate::runtime().block_on(reject_call(globals.clone(), callback, error));
+            return crate::runtime().block_on(reject_call(
+                globals.clone(),
+                callback,
+                "validate_arguments",
+                error,
+            ));
         }
     };
     let mut globals = globals.clone();
@@ -140,7 +153,16 @@ where
         return crate::runtime().block_on(reject_call(
             globals,
             callback,
+            "validate_arguments",
             ArgumentError::from(error),
+        ));
+    }
+    if starts_cancelled(&globals, &command) {
+        return crate::runtime().block_on(reject_call(
+            globals,
+            callback,
+            "start_cancelled",
+            StartCancelledError::from(Cancelled),
         ));
     }
     run(globals, command, callback)
@@ -172,52 +194,88 @@ fn run_command_asynchronously<Run, Fut>(
     Run: FnOnce(LoreGlobalArgs, LoreCommand, LoreEventCallback) -> Fut,
     Fut: Future<Output = i32> + Send + 'static,
 {
-    if lore_base::runtime::runtime_shutdown_started() {
+    let Some(running) = admit() else {
         reject_after_shutdown(callback);
         return;
-    }
+    };
     crate::size_threads_for_relaying();
     let callback = lore_revision::event::convert_event_callback(callback);
     let command = match command {
         Ok(command) => command,
         Err(error) => {
-            drop(lore_base::lore_spawn!(reject_call(
-                globals.clone(),
-                callback,
-                error
-            )));
+            spawn_call(
+                running,
+                reject_call(globals.clone(), callback, "validate_arguments", error),
+            );
             return;
         }
     };
     let mut globals = globals.clone();
     // Resolving the credentials reads their text, so it follows the check above.
     if let Err(error) = globals.validate() {
-        drop(lore_base::lore_spawn!(reject_call(
-            globals,
-            callback,
-            ArgumentError::from(error)
-        )));
+        spawn_call(
+            running,
+            reject_call(
+                globals,
+                callback,
+                "validate_arguments",
+                ArgumentError::from(error),
+            ),
+        );
         return;
     }
-    drop(lore_base::lore_spawn!(run(globals, command, callback)));
+    if starts_cancelled(&globals, &command) {
+        spawn_call(
+            running,
+            reject_call(
+                globals,
+                callback,
+                "start_cancelled",
+                StartCancelledError::from(Cancelled),
+            ),
+        );
+        return;
+    }
+    spawn_call(running, run(globals, command, callback));
 }
 
-/// Report a malformed call the way a failing command reports: the status on the
-/// return value and on a `Complete` event carrying the detail. No verb ran, so
-/// no verb-specific terminal event fires.
-pub(crate) async fn reject_call(
+/// Counts a call among the library's running calls, which shutdown waits for, or refuses it,
+/// `None`, once shutdown has begun. Counted before the check, so a shutdown that begins meanwhile
+/// either finds the call counted or is seen here.
+fn admit() -> Option<OutstandingGuard> {
+    let running = lore_base::runtime::running_calls().enter();
+    fence(Ordering::SeqCst);
+    (!lore_base::runtime::runtime_shutdown_started()).then_some(running)
+}
+
+/// Spawns `call`, a call's future, counted among the library's running calls by `running` until
+/// it ends. Spawned without the caller's execution context, as the call sets up its own.
+fn spawn_call(running: OutstandingGuard, call: impl Future<Output = i32> + Send + 'static) {
+    drop(lore_base::lore_spawn_nocontext!(call.map(move |status| {
+        drop(running);
+        status
+    })));
+}
+
+/// Report a call refused before its verb runs, for malformed arguments or a cancelled token, the
+/// way a failing command reports: the status on the return value and on a `Complete` event
+/// carrying the detail, logged as `step`. No verb ran, so no verb-specific terminal event fires.
+pub(crate) async fn reject_call<E: FfiError + HasTrace + std::fmt::Display + 'static>(
     globals: LoreGlobalArgs,
     callback: LoreEventCallback,
-    error: ArgumentError,
+    step: &'static str,
+    error: E,
 ) -> i32 {
-    crate::call::no_repository_call(
-        globals,
-        callback,
-        (),
-        "validate_arguments",
-        |()| async move { Err::<(), ArgumentError>(error) },
-    )
+    crate::call::no_repository_call(globals, callback, (), step, |()| async move {
+        Err::<(), E>(error)
+    })
     .await
+}
+
+/// Whether a call of `command` completes as cancelled without running: its cancel token was
+/// cancelled before it started, and the command takes a cancel.
+fn starts_cancelled(globals: &LoreGlobalArgs, command: &LoreCommand) -> bool {
+    !command.takes_no_cancel() && crate::cancel::token_cancelled(globals.cancel_token)
 }
 
 /// Whether `globals` names a FUSE-backed instance that must reach the
@@ -615,5 +673,46 @@ pub(crate) fn dispatch_call<
             let handler = pin!(handler(globals, args, callback));
             handler.await
         }
+    }
+}
+
+/// Runs the call of `args` on the Lore service where one runs in another process, and with
+/// `handler` here otherwise, never starting one: for a call that may run in any process and would
+/// wait here for what a running service holds. Runs it here as well where the move reply has
+/// handed it back, from this relay or an earlier one.
+///
+/// Pins each branch's future, and leaves `Fut` unbound by `Send`, for the reasons [`dispatch_call`]
+/// gives.
+///
+/// Not an `async fn`, which would hold a second copy of its arguments.
+#[allow(clippy::manual_async_fn)]
+pub(crate) fn on_running_service_or_here<
+    ArgsType: LoreArgs,
+    Handler: Fn(LoreGlobalArgs, ArgsType, LoreEventCallback) -> Fut,
+    Fut: Future<Output = i32> + 'static,
+>(
+    globals: LoreGlobalArgs,
+    args: ArgsType,
+    callback: LoreEventCallback,
+    handler: Handler,
+) -> impl Future<Output = i32> {
+    async move {
+        if !running_as_service()
+            && !crate::call::runs_during_external_root_move()
+            && let Ok(Reached::Connected(connection)) = reach_running_service().await
+        {
+            let relayed = {
+                let relay = pin!(run_service_call(
+                    Some(connection),
+                    globals,
+                    args.to_command(),
+                    callback
+                ));
+                relay.await
+            };
+            return relayed_status(relayed).await;
+        }
+        let handler = pin!(handler(globals, args, callback));
+        handler.await
     }
 }

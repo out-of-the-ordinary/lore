@@ -143,7 +143,11 @@ async fn create_branch_with_history(
             false,
             DEFAULT_HISTORY_STEP_SIZE,
             lore_server::grpc::server::RevisionListAcceleration::default(),
-            &mut PushReport::new(PushHandler::Legacy, Default::default()),
+            &mut PushReport::new(
+                PushHandler::Legacy,
+                Default::default(),
+                branch_push::DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT,
+            ),
         )
         .await
         .expect("push revision")
@@ -217,7 +221,11 @@ async fn push_revision(
         false,
         DEFAULT_HISTORY_STEP_SIZE,
         lore_server::grpc::server::RevisionListAcceleration::default(),
-        &mut PushReport::new(PushHandler::Legacy, Default::default()),
+        &mut PushReport::new(
+            PushHandler::Legacy,
+            Default::default(),
+            branch_push::DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT,
+        ),
     )
     .await
     .expect("push revision");
@@ -2265,6 +2273,10 @@ impl lore_storage::MutableStore for FailingMutableStore {
         lore_storage::MutableStore::hold_for_command(self.inner.clone()).await
     }
 
+    fn stored_typed_key(&self, key: Hash, key_type: lore_storage::KeyType) -> Hash {
+        self.inner.stored_typed_key(key, key_type)
+    }
+
     async fn load(
         self: Arc<Self>,
         partition: lore_storage::Partition,
@@ -2310,8 +2322,12 @@ impl lore_storage::MutableStore for FailingMutableStore {
         self: Arc<Self>,
         partition: lore_storage::Partition,
         key_type: lore_storage::KeyType,
+        consistency: lore_storage::ReadConsistency,
     ) -> Result<lore_storage::KeyValueStream, lore_storage::StoreError> {
-        self.inner.clone().list(partition, key_type).await
+        self.inner
+            .clone()
+            .list(partition, key_type, consistency)
+            .await
     }
 
     async fn flush(self: Arc<Self>, options: FlushOptions) -> Result<(), lore_storage::StoreError> {
@@ -3683,7 +3699,9 @@ mod by_skipped_number {
     /// reads as missing on a server, where no remote is in reach. A walk
     /// that needs it fails the request as internal, and one that does not
     /// answers the page: never `NotFound` or another page.
-    #[tokio::test]
+    ///
+    /// The clock is paused, so the store's back-off between retries passes at once.
+    #[tokio::test(start_paused = true)]
     async fn a_state_the_store_slows_down_for_fails_only_the_walk_that_needs_it() {
         let slowed = |line: &Line, number: u64| -> Arc<dyn lore_storage::ImmutableStore> {
             let slowed = line.line[&number];

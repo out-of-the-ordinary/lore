@@ -28,7 +28,6 @@ pub struct LoreNotificationSubscribeArgs {}
 /// | Event | Description |
 /// |-------|-------------|
 /// | [`LoreEvent::Log`](crate::interface::LoreEvent::Log) | Diagnostic messages throughout execution |
-/// | [`LoreEvent::Error`](crate::interface::LoreEvent::Error) | Emitted for a non-fatal error during the operation |
 /// | [`LoreEvent::Complete`](crate::interface::LoreEvent::Complete) | Always emitted at the end; `status` is `0` on success or the error code on failure |
 /// | [`LoreEvent::End`](crate::interface::LoreEvent::End) | Always emitted after `Complete` to signal callback termination |
 ///
@@ -42,6 +41,7 @@ pub struct LoreNotificationSubscribeArgs {}
 /// | [`LoreEvent::NotificationBranchPushed`](crate::interface::LoreEvent::NotificationBranchPushed) | Emitted when a branch is pushed to (push notification) |
 /// | [`LoreEvent::NotificationResourceLocked`](crate::interface::LoreEvent::NotificationResourceLocked) | Emitted when a resource is locked (push notification) |
 /// | [`LoreEvent::NotificationResourceUnlocked`](crate::interface::LoreEvent::NotificationResourceUnlocked) | Emitted when a resource is unlocked (push notification) |
+/// | [`LoreEvent::NotificationRepositoryRenamed`](crate::interface::LoreEvent::NotificationRepositoryRenamed) | Emitted when the repository is renamed (push notification) |
 pub fn subscribe(
     globals: LoreGlobalArgs,
     args: LoreNotificationSubscribeArgs,
@@ -69,7 +69,6 @@ pub struct LoreNotificationUnsubscribeArgs {}
 /// | Event | Description |
 /// |-------|-------------|
 /// | [`LoreEvent::Log`](crate::interface::LoreEvent::Log) | Diagnostic messages throughout execution |
-/// | [`LoreEvent::Error`](crate::interface::LoreEvent::Error) | Emitted for a non-fatal error during the operation |
 /// | [`LoreEvent::Complete`](crate::interface::LoreEvent::Complete) | Always emitted at the end; `status` is `0` on success or the error code on failure |
 /// | [`LoreEvent::End`](crate::interface::LoreEvent::End) | Always emitted after `Complete` to signal callback termination |
 ///
@@ -99,12 +98,13 @@ async fn subscribe_local(
         lore_notification::initialize();
     });
 
+    let ended = crate::cancel::stopping(globals.cancel_token);
     repository_call_no_store(
         globals,
         callback,
         args,
         subscribe,
-        move |repository, _args| lore_revision::notification::subscribe(repository),
+        move |repository, _args| lore_revision::notification::subscribe(repository, ended),
     )
     .await
 }

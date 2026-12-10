@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
+mod branch_scope;
 mod environment;
 mod forwarded_lock_service;
 mod forwarded_repository;
@@ -11,6 +12,7 @@ mod lock_service;
 mod notification_service;
 mod push_protected;
 mod repository;
+mod repository_metadata;
 mod revision;
 mod server;
 mod storage;
@@ -578,7 +580,7 @@ mod timeout_grpc_tests {
         let status = timeout_grpc(Duration::from_millis(10), until_cancelled())
             .await
             .expect_err("the handler stops once cancelled");
-        assert_eq!(status.code(), Code::Cancelled);
+        assert_eq!(status.code(), Code::DeadlineExceeded);
         assert_eq!(status.message(), "Request handler timeout exceeded");
     }
 
@@ -595,7 +597,7 @@ mod timeout_grpc_tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_request_cancelled_after_the_deadline_keeps_its_own_status() {
+    async fn a_request_cancelled_after_the_deadline_reports_the_timeout() {
         let request = Cancellation::new();
         let cancel_late = request.clone();
         let handler = async move {
@@ -607,8 +609,25 @@ mod timeout_grpc_tests {
             with_request_cancellation(request, timeout_grpc(Duration::from_millis(10), handler))
                 .await
                 .expect_err("the handler fails as cancelled");
+        assert_eq!(status.code(), Code::DeadlineExceeded);
+        assert_eq!(status.message(), "Request handler timeout exceeded");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_request_cancelled_before_the_deadline_keeps_its_own_status() {
+        let request = Cancellation::new();
+        let cancel_early = request.clone();
+        let handler = async move {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            cancel_early.cancel();
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            Err::<i32, _>(Status::cancelled("client left"))
+        };
+        let status =
+            with_request_cancellation(request, timeout_grpc(Duration::from_millis(10), handler))
+                .await
+                .expect_err("the handler fails as cancelled");
         assert_eq!(status.code(), Code::Cancelled);
-        assert_eq!(status.message(), "client left");
     }
 
     #[tokio::test(start_paused = true)]
@@ -789,6 +808,20 @@ mod filter_slow_down_tests {
     }
 }
 
+mod is_code_considered_server_error {
+    use super::*;
+
+    #[test]
+    fn a_server_timeout_is_a_server_error() {
+        assert!(is_code_considered_server_error(&Code::DeadlineExceeded));
+    }
+
+    #[test]
+    fn a_client_cancel_is_not_a_server_error() {
+        assert!(!is_code_considered_server_error(&Code::Cancelled));
+    }
+}
+
 mod map_message_handle_error_to_status {
     use lore_server::protocol::storage::messages::MessageHandleError;
 
@@ -932,4 +965,37 @@ mod run_detached {
             .expect("the task runs to its end");
         checked.expect("the task does not see its request's cancellation");
     }
+}
+
+/// The creator is read from its own key of the stored metadata, whichever other keys the metadata
+/// lacks.
+#[tokio::test]
+async fn repository_creator_reads_the_creator_key_alone() {
+    let (immutable_store, mutable_store, execution) =
+        crate::store::test_support::test_store_create()
+            .await
+            .expect("Failed to create stores");
+    lore_base::runtime::LORE_CONTEXT
+        .scope(execution, async {
+            let repository = Arc::new(
+                lore_revision::repository::RepositoryContext::new_server_context(
+                    immutable_store,
+                    mutable_store,
+                    rand::random::<RepositoryId>(),
+                    allow_all_repositories(),
+                ),
+            );
+            let mut metadata = lore_revision::metadata::Metadata::new();
+            metadata
+                .set_string(lore_revision::repository::CREATOR, "alice")
+                .expect("the creator sets");
+            crate::store::test_support::store_repository_metadata(&repository, &metadata).await;
+            assert_eq!(
+                repository_creator(repository)
+                    .await
+                    .expect("the creator reads"),
+                "alice"
+            );
+        })
+        .await;
 }

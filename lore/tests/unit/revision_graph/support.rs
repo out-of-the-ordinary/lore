@@ -179,6 +179,7 @@ pub(crate) async fn create(
         creator,
         CREATED,
         stack,
+        None,
         latest,
         status,
         Context::default(),
@@ -560,8 +561,8 @@ pub(crate) enum SetAnswer {
 
 /// A remote revision service that answers every branch query as `query` says, every revision list
 /// as `list` says, every branch metadata get as `metadata` says and each branch metadata set as the
-/// next of its set answers says, records what each branch query, metadata get and metadata set
-/// asked for, and serves no other request.
+/// next of its set answers says, accepts every branch delete, records what each branch query,
+/// metadata get, metadata set and branch delete asked for, and serves no other request.
 pub(crate) struct NamingRevision {
     query: QueryAnswer,
     list: ListAnswer,
@@ -576,6 +577,8 @@ pub(crate) struct NamingRevision {
     pub(crate) metadata_sets: Mutex<Vec<(Hash, Hash)>>,
     /// Whether a set answered [`SetAnswer::NotFound`].
     metadata_went: AtomicBool,
+    /// The branch each branch delete asked for, in order.
+    pub(crate) deletes: Mutex<Vec<BranchId>>,
 }
 
 impl NamingRevision {
@@ -616,6 +619,7 @@ impl NamingRevision {
             set_answers: Mutex::default(),
             metadata_sets: Mutex::default(),
             metadata_went: AtomicBool::new(false),
+            deletes: Mutex::default(),
         })
     }
 }
@@ -634,12 +638,14 @@ impl Revision for NamingRevision {
         _: &str,
         _: &str,
         _: &[BranchPoint],
+        _: Option<lore_revision::scope::ScopeId>,
     ) -> Result<BranchRecord, ProtocolError> {
         Err(not_served())
     }
 
-    async fn branch_delete(&self, _: BranchId) -> Result<(), ProtocolError> {
-        Err(not_served())
+    async fn branch_delete(&self, branch: BranchId) -> Result<(), ProtocolError> {
+        self.deletes.lock().unwrap().push(branch);
+        Ok(())
     }
 
     async fn branch_query(
@@ -751,13 +757,36 @@ pub(crate) async fn store_with_remote_as(
     service: Arc<dyn Revision>,
     identity: &str,
 ) -> StoreInternal {
-    let connection = Connection::detached_revision_as(
-        identity.to_owned(),
-        Vec::new(),
-        Ok(()),
-        repository,
-        service,
-    );
+    store_over_connection(repository, connection_as(repository, service, identity)).await
+}
+
+/// [`store_with_remote_as`] whose remote's repository service is `scopes`.
+pub(crate) async fn store_with_scopes_as(
+    repository: Partition,
+    service: Arc<dyn Revision>,
+    scopes: Arc<dyn lore_transport::Repository>,
+    identity: &str,
+) -> StoreInternal {
+    let connection = connection_as(repository, service, identity).with_repository(scopes);
+    store_over_connection(repository, connection).await
+}
+
+/// A connection with no storage that authenticated as `identity`, whose revision service for
+/// `repository` is `service`.
+fn connection_as(
+    repository: Partition,
+    service: Arc<dyn Revision>,
+    identity: &str,
+) -> Arc<Connection> {
+    Connection::detached_revision_as(identity.to_owned(), Vec::new(), Ok(()), repository, service)
+}
+
+/// A new in-memory store whose remote reaches `repository` over `connection`, and that holds no
+/// identity of its own.
+async fn store_over_connection(
+    repository: Partition,
+    connection: Arc<Connection>,
+) -> StoreInternal {
     let endpoint = RemoteEndpoint::over(RemoteConnections::with_connection(repository, connection));
     let store = in_memory_store(Some(Arc::new(endpoint)), BoundFlags::default()).await;
     StoreInternal::new(

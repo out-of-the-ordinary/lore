@@ -10,6 +10,8 @@ mod auth;
 mod branch;
 mod call;
 mod call_delegation;
+mod cancel;
+mod check_sweep;
 mod close_race;
 mod file;
 mod log;
@@ -20,6 +22,8 @@ mod revision_graph;
 mod revision_tree;
 mod sandbox_tests;
 mod service;
+mod shared_store;
+mod spawn_inventory;
 mod storage;
 #[path = "../test_util.rs"]
 mod test_util;

@@ -73,6 +73,39 @@ LOCAL_MODIFICATIONS = 44
 #: The exit status of a command refused by a divergent history.
 DIVERGENT = 42
 
+#: The exit status of a command refused for its arguments.
+INVALID_ARGUMENTS = 3
+
+#: The exit status of a command line the argument parser rejects.
+USAGE_ERROR = 2
+
+#: The exit status of a command naming a path that is not a link.
+NOT_A_LINK = 6
+
+#: The exit status of a command that needs a remote the repository has none of.
+NO_REMOTE = 111
+
+#: The exit status of a command run with `--no-block` that found the instance in use.
+WOULD_BLOCK = 55
+
+#: The exit status of a command refused because the target name or resource already exists.
+ALREADY_EXISTS = 59
+
+#: The exit status of a command that names a resource the remote doesn't hold.
+NOT_FOUND = 79
+
+#: The exit status of a command that names a repository the remote doesn't hold.
+REPOSITORY_NOT_FOUND = 89
+
+#: The exit status of an operation the remote or the environment doesn't support.
+NOT_SUPPORTED = 9
+
+#: The exit status of a command the remote refuses for the caller's permissions.
+NOT_AUTHORIZED = 17
+
+#: The exit status of an internal error, `Internal`: -1 as a `u8`.
+INTERNAL = 255
+
 
 class FileAlreadyExist(LoreException): ...
 

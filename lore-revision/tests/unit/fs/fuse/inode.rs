@@ -44,6 +44,7 @@ fn file(marker: u64) -> InodeKind {
         size: 10,
         executable: false,
         local: false,
+        source: 0,
     }
 }
 
@@ -183,6 +184,21 @@ fn a_counted_lookup_overtaken_by_a_rename_over_the_name_counts_the_mover() {
 
     assert_eq!(lookup(&table, ROOT_INO, "k"), Some(mover));
     assert_eq!(nlookup(&table, mover), 2);
+}
+
+/// A move over a name whose inode is orphaned, as a swap leaves the target of a RENAME under
+/// way, indexes the mover at the name.
+#[test]
+fn a_move_over_a_name_whose_inode_is_orphaned_indexes_the_mover() {
+    let table = InodeTable::new();
+    let held = insert(&table, ROOT_INO, "k", file(1));
+    let mover = insert(&table, ROOT_INO, "tmp", file(2));
+    table.orphan(held);
+
+    table.move_child(mover, Some(held), ROOT_INO, "k", hash_string("k"));
+
+    assert_eq!(find(&table, ROOT_INO, "k"), Some(mover));
+    assert_eq!(find(&table, ROOT_INO, "tmp"), None);
 }
 
 #[test]
@@ -450,6 +466,32 @@ fn existing_inode_lookup_and_forget_allocate_nothing_in_a_full_shard() {
     }
 }
 
+/// Every shard of the child index passes through a full table on the way, where an entry-API
+/// call reserves room and grows the table even for a key it then finds. A move over a name that
+/// holds an inode finds the name's key through a plain lookup, and for a name of up to 24 bytes
+/// allocates nothing.
+#[test]
+fn a_move_over_an_indexed_name_allocates_nothing_in_a_full_shard() {
+    let table = InodeTable::new();
+    let names: Vec<(String, String)> = (0..4096)
+        .map(|i| (format!("file-{i}"), format!("mover-{i}")))
+        .collect();
+
+    for (name, temporary) in &names {
+        let hash = hash_string(name);
+        let held = insert(&table, ROOT_INO, name, file(1));
+        let mover = insert(&table, ROOT_INO, temporary, file(2));
+        let ((), allocated) = crate::util::allocations_during(|| {
+            table.move_child(mover, Some(held), ROOT_INO, name, hash);
+        });
+        assert_eq!(find(&table, ROOT_INO, name), Some(mover));
+        assert_eq!(
+            allocated, 0,
+            "{name}: a move over an indexed name must not allocate"
+        );
+    }
+}
+
 #[test]
 fn all_counts_zero_check_passes_after_forgets() {
     let table = InodeTable::new();
@@ -536,6 +578,7 @@ fn a_local_file_orphan_is_never_revived() {
         size: 0,
         executable: false,
         local: true,
+        source: 0,
     };
     let table = InodeTable::new();
     let f = insert(&table, ROOT_INO, "f", local());
@@ -565,6 +608,7 @@ fn live_collision_with_different_identity_rehashes() {
             read_cursor: AtomicU64::new(0),
             readahead_started: AtomicBool::new(false),
             access_recorded: AtomicBool::new(false),
+            listed: std::sync::atomic::AtomicU8::new(0),
             write_generation: AtomicU64::new(0),
             incarnation: 0,
             host_epoch: 0,

@@ -17,6 +17,7 @@ use super::State;
 use super::StateError;
 use crate::event;
 use crate::lore_debug;
+use crate::node::NodeFileMode;
 use crate::repository::RepositoryContext;
 use crate::util::path::RelativePath;
 use crate::util::path::RelativePathBuf;
@@ -39,17 +40,16 @@ pub async fn dump(
     .send();
 
     if let Some(path) = path {
-        let (node_link, (link_repository, link_state)) = state
-            .find_relative_held(repository.clone(), ROOT_NODE, path.as_str())
+        let held = state
+            .locate_held_node_below(repository.clone(), ROOT_NODE, path.as_str())
             .await?;
-        let entry_node = link_state
-            .node(link_repository.clone(), node_link.node)
-            .await?;
+        let entry_node = held.read().await?;
+        let (node_id, (link_repository, link_state)) = held.into_parts();
         let mut cycle = SiblingCycleGuard::new(entry_node.parent);
         dump_node(
             link_state,
             link_repository,
-            node_link.node,
+            node_id,
             entry_node.parent,
             RelativePathBuf::new(),
             0,
@@ -133,7 +133,7 @@ pub async fn dump_node(
             id: node_id,
             parent: node.parent,
             sibling: node.sibling,
-            mode: node.mode,
+            mode: NodeFileMode::caller_bits(node.mode),
             size: node.size,
             flags: node.flags,
             type_data: type_data.into(),
@@ -148,15 +148,14 @@ pub async fn dump_node(
         let link_entry = link_state
             .node(linked_repository.clone(), link_entry_id)
             .await?;
-        let link_expected_parent = link_entry.parent;
-        let mut link_child_node_ref = Some(link_entry_id);
-        let mut link_cycle = SiblingCycleGuard::new(link_expected_parent);
+        let mut link_child_node_ref = link_entry.child();
+        let mut link_cycle = SiblingCycleGuard::new(link_entry_id);
         while let Some(child_node_id) = link_child_node_ref {
             let fut = dump_node_recurse(
                 link_state.clone(),
                 linked_repository.clone(),
                 child_node_id,
-                link_expected_parent,
+                link_entry_id,
                 subpath.clone(),
                 depth + 1,
                 max_depth,

@@ -9,7 +9,7 @@ use lore_revision::branch;
 use lore_revision::lore::BranchId;
 use lore_revision::lore::RepositoryId;
 use lore_revision::metadata::Metadata;
-use lore_revision::metadata::branch::ARCHIVE_KEYS;
+use lore_revision::metadata::branch::NEVER_ADDED_KEYS;
 use lore_revision::repository::RepositoryContext;
 use lore_revision::state::allow_all_repositories;
 use lore_server::grpc::get_write_token;
@@ -20,6 +20,7 @@ use lore_transport::grpc::REPOSITORY_ID_KEY;
 use rand::random;
 use tonic::Request;
 
+use crate::store::test_support::store_branch_metadata;
 use crate::store::test_support::test_store_create;
 
 fn make_request(
@@ -271,11 +272,11 @@ async fn rejects_removal_of_read_only_creator() {
     .await;
 }
 
-/// A swap that adds any of the keys archives and restores write, to a branch without it, is
-/// refused: such a value would change what the next archive or restore of the branch does.
+/// A swap that adds any of the keys no metadata write may add, to a branch without it, is refused,
+/// the scope of a default-scope branch included.
 #[tokio::test]
-async fn rejects_addition_of_an_archive_key() {
-    for &key in ARCHIVE_KEYS {
+async fn rejects_addition_of_a_never_added_key() {
+    for &key in NEVER_ADDED_KEYS {
         let repository_id = random::<RepositoryId>();
         let branch_id = BranchId::from(uuid::Uuid::now_v7());
         let (immutable_store, mutable_store, execution) =
@@ -293,7 +294,7 @@ async fn rejects_addition_of_an_archive_key() {
             let mut proposed = Metadata::deserialize(repository.clone(), current)
                 .await
                 .expect("deserialize");
-            set_archive_key(&mut proposed, key, 1);
+            set_never_added_key(&mut proposed, key, 1);
             let updated = serialize(repository.clone(), &proposed).await;
 
             let err = handler(
@@ -303,7 +304,7 @@ async fn rejects_addition_of_an_archive_key() {
                 mutable_store.clone(),
             )
             .await
-            .expect_err("adding an archive key must fail");
+            .expect_err("adding a never-added key must fail");
             assert_eq!(err.code(), tonic::Code::InvalidArgument, "{key}");
             assert_eq!(
                 branch::metadata_hash(repository, branch_id).await.ok(),
@@ -315,11 +316,11 @@ async fn rejects_addition_of_an_archive_key() {
     }
 }
 
-/// A swap that changes the value of any of the keys archives and restores write, or removes one,
-/// is refused, and the metadata stays as it was.
+/// A swap that changes the value of any of the keys no metadata write may add, or removes one, is
+/// refused, and the metadata stays as it was.
 #[tokio::test]
-async fn rejects_change_or_removal_of_an_archive_key() {
-    for &key in ARCHIVE_KEYS {
+async fn rejects_change_or_removal_of_a_never_added_key() {
+    for &key in NEVER_ADDED_KEYS {
         for removed in [false, true] {
             let repository_id = random::<RepositoryId>();
             let branch_id = BranchId::from(uuid::Uuid::now_v7());
@@ -337,7 +338,7 @@ async fn rejects_change_or_removal_of_an_archive_key() {
                 let mut stamped = Metadata::deserialize(repository.clone(), created)
                     .await
                     .expect("deserialize");
-                set_archive_key(&mut stamped, key, 1);
+                set_never_added_key(&mut stamped, key, 1);
                 let current = serialize(repository.clone(), &stamped).await;
                 branch::mutable_store_metadata(repository.clone(), branch_id, current)
                     .await
@@ -347,7 +348,7 @@ async fn rejects_change_or_removal_of_an_archive_key() {
                 if removed {
                     proposed.remove_key(key);
                 } else {
-                    set_archive_key(&mut proposed, key, 2);
+                    set_never_added_key(&mut proposed, key, 2);
                 }
                 let updated = serialize(repository.clone(), &proposed).await;
 
@@ -358,7 +359,7 @@ async fn rejects_change_or_removal_of_an_archive_key() {
                     mutable_store.clone(),
                 )
                 .await
-                .expect_err("changing an archive key must fail");
+                .expect_err("changing a never-added key must fail");
                 assert_eq!(err.code(), tonic::Code::InvalidArgument, "{key} {removed}");
                 assert_eq!(
                     branch::metadata_hash(repository, branch_id).await.ok(),
@@ -371,9 +372,13 @@ async fn rejects_change_or_removal_of_an_archive_key() {
     }
 }
 
-/// Sets archive key `key` in `metadata` to a value of its type that `seed` picks.
-fn set_archive_key(metadata: &mut Metadata, key: &str, seed: u64) {
-    if key == branch::RESTORING || key == branch::RELEASED {
+/// Sets never-added key `key` in `metadata` to a value of its type that `seed` picks.
+fn set_never_added_key(metadata: &mut Metadata, key: &str, seed: u64) {
+    if key == branch::SCOPE {
+        let mut scope = [0u8; 16];
+        scope[..8].copy_from_slice(&seed.to_le_bytes());
+        metadata.set_binary(key, &scope).expect("set the key");
+    } else if key == branch::RESTORING || key == branch::RELEASED {
         metadata
             .set_string(key, &format!("name-{seed}"))
             .expect("set the key");
@@ -492,7 +497,11 @@ async fn cas_succeeds_on_deleted_branch() {
             false,
             lore_revision::branch::DEFAULT_HISTORY_STEP_SIZE,
             lore_server::grpc::server::RevisionListAcceleration::default(),
-            &mut PushReport::new(PushHandler::Legacy, Default::default()),
+            &mut PushReport::new(
+                PushHandler::Legacy,
+                Default::default(),
+                lore_server::grpc::handlers::branch_push::DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT,
+            ),
         )
         .await
         .expect("seed main")
@@ -701,4 +710,108 @@ async fn rejects_missing_repository_id() {
     .await
     .expect_err("missing repository must fail");
     assert_eq!(err.code(), tonic::Code::InvalidArgument);
+}
+
+/// A write whose metadata holds a key twice, a read-only one or another, under a known type tag
+/// or one no build knows, is refused as an invalid argument and leaves the metadata pointer as it
+/// was.
+#[tokio::test]
+async fn rejects_a_key_held_twice() {
+    let string = lore_revision::metadata::MetadataType::String as u32;
+    for (key, tag) in [
+        (branch::NAME, string),
+        ("custom-key", string),
+        ("custom-key", 99),
+    ] {
+        let repository_id = random::<RepositoryId>();
+        let branch_id = BranchId::from(uuid::Uuid::now_v7());
+        let (immutable_store, mutable_store, execution) =
+            test_store_create().await.expect("Failed to create stores");
+
+        Box::pin(LORE_CONTEXT.scope(execution, async move {
+            let repository = Arc::new(RepositoryContext::new_server_context(
+                immutable_store.clone(),
+                mutable_store.clone(),
+                repository_id,
+                allow_all_repositories(),
+            ));
+            let current = create_branch(repository.clone(), branch_id).await;
+
+            let mut twice = Metadata::deserialize(repository.clone(), current)
+                .await
+                .expect("deserialize current");
+            twice
+                .set_string("custom-key", "custom-value")
+                .expect("set custom key");
+            twice.append_raw_entry(key.as_bytes(), b"planted", tag);
+            let updated = serialize(repository.clone(), &twice).await;
+
+            let refused = handler(
+                make_request(repository_id, branch_id, current, updated),
+                &crate::util::test_support::allow_all_authorizer(),
+                immutable_store,
+                mutable_store,
+            )
+            .await;
+            assert_eq!(
+                refused.map(drop).map_err(|status| status.code()),
+                Err(tonic::Code::InvalidArgument),
+                "`{key}` held twice under tag {tag}"
+            );
+            assert_eq!(
+                branch::metadata_hash(repository, branch_id)
+                    .await
+                    .expect("Failed to load metadata hash"),
+                current,
+                "a refused write changes nothing"
+            );
+        }))
+        .await;
+    }
+}
+
+/// Stored metadata that holds a custom key twice, stored without the handler's checks, takes a
+/// write that clears the key.
+#[tokio::test]
+async fn a_stored_key_held_twice_is_cleared() {
+    let repository_id = random::<RepositoryId>();
+    let branch_id = BranchId::from(uuid::Uuid::now_v7());
+    let (immutable_store, mutable_store, execution) =
+        test_store_create().await.expect("Failed to create stores");
+
+    Box::pin(LORE_CONTEXT.scope(execution, async move {
+        let repository = Arc::new(RepositoryContext::new_server_context(
+            immutable_store.clone(),
+            mutable_store.clone(),
+            repository_id,
+            allow_all_repositories(),
+        ));
+        let created = create_branch(repository.clone(), branch_id).await;
+
+        let cleared = Metadata::deserialize(repository.clone(), created)
+            .await
+            .expect("deserialize current");
+        let mut twice = cleared.clone();
+        twice
+            .set_string("custom-key", "custom-value")
+            .expect("set custom key");
+        twice.append_raw_entry(
+            b"custom-key",
+            b"planted",
+            lore_revision::metadata::MetadataType::String as u32,
+        );
+        let current = store_branch_metadata(&repository, branch_id, created, &twice).await;
+        let updated = serialize(repository.clone(), &cleared).await;
+
+        let response = handler(
+            make_request(repository_id, branch_id, current, updated),
+            &crate::util::test_support::allow_all_authorizer(),
+            immutable_store,
+            mutable_store,
+        )
+        .await
+        .expect("a write clearing the key is taken");
+        assert_eq!(Hash::from(response.into_inner().metadata), updated);
+    }))
+    .await;
 }

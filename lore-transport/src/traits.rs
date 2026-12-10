@@ -12,6 +12,8 @@ use crate::connection::Connection;
 use crate::connection::SuppliedCredentials;
 use crate::error::BranchPushError;
 use crate::error::ProtocolError;
+use crate::error::RepositoryRenameError;
+use crate::error::ScopeRequestError;
 use crate::quic::client::CongestionAlgorithm;
 use crate::types::*;
 
@@ -295,7 +297,8 @@ pub trait Storage: Send + Sync {
 /// Revision protocol
 #[async_trait]
 pub trait Revision: Send + Sync {
-    /// Create a branch with the given identifier and name and parent branch stack.
+    /// Create a branch with the given identifier and name and parent branch stack, in `scope`
+    /// where it names one and otherwise in the scope the remote has it inherit.
     /// Returns the branch's record, whose latest revision tells a created branch from one that
     /// already existed.
     async fn branch_create(
@@ -305,6 +308,7 @@ pub trait Revision: Send + Sync {
         category: &str,
         creator: &str,
         stack: &[BranchPoint],
+        scope: Option<ScopeId>,
     ) -> Result<BranchRecord, ProtocolError>;
 
     /// Destroy the given branch
@@ -384,6 +388,9 @@ pub trait Repository: Send + Sync {
     /// Delete a repository
     async fn delete(&self, id: RepositoryId) -> Result<(), ProtocolError>;
 
+    /// Rename the repository `id` to `name`. Its ID does not change.
+    async fn rename(&self, id: RepositoryId, name: &str) -> Result<(), RepositoryRenameError>;
+
     /// Get repository metadata from id or name
     async fn query(
         &self,
@@ -404,6 +411,38 @@ pub trait Repository: Send + Sync {
         expected: Hash,
         new: Hash,
     ) -> Result<MetadataSetResult, ProtocolError>;
+
+    /// Create scope `id` named `name` in `repository`, or restore the archived scope `id` under
+    /// `name`, and return it. A server that predates scopes fails every scope request with
+    /// `NotSupported`.
+    async fn scope_create(
+        &self,
+        repository: RepositoryId,
+        id: ScopeId,
+        name: &str,
+    ) -> Result<Scope, ScopeRequestError>;
+
+    /// The scope of `repository` that `query` names.
+    async fn scope_get(
+        &self,
+        repository: RepositoryId,
+        query: ScopeQuery<'_>,
+    ) -> Result<Scope, ScopeRequestError>;
+
+    /// Rename the live scope `id` of `repository` to `name`, and return it.
+    async fn scope_rename(
+        &self,
+        repository: RepositoryId,
+        id: ScopeId,
+        name: &str,
+    ) -> Result<Scope, ScopeRequestError>;
+
+    /// Archive scope `id` of `repository`, and return it archived.
+    async fn scope_archive(
+        &self,
+        repository: RepositoryId,
+        id: ScopeId,
+    ) -> Result<Scope, ScopeRequestError>;
 }
 
 /// Admin protocol
@@ -531,9 +570,10 @@ pub trait Authentication: Send + Sync {
     ) -> Result<AuthorizationToken, ProtocolError>;
 
     /// Exchanges an authentication token for one authorization token scoped
-    /// to every one of `resource_ids`, arbitrary non-repository resource
-    /// identifiers. Each is passed through verbatim to the auth backend; the
-    /// caller is responsible for any prefix convention.
+    /// to the authorized subset of `resource_ids`, arbitrary non-repository
+    /// resource identifiers, failing only if none are permitted. Each is passed
+    /// through verbatim to the auth backend; the caller is responsible for any
+    /// prefix convention.
     async fn exchange_for_custom_resources(
         &self,
         auth_url: &str,

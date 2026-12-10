@@ -64,7 +64,8 @@ pub struct LoreRevisionTreeResolvePathCompleteEventData {
     pub repository: RepositoryId,
     /// Revision the resolved node belongs to.
     pub revision: Hash,
-    /// The outcome of the call.
+    /// The outcome: on a failure of the State, any code of the State's error set, while
+    /// `Complete` reports the verb's own code.
     pub error_code: LoreErrorCode,
 }
 
@@ -91,7 +92,8 @@ pub struct LoreRevisionTreeChildEventData {
     /// The change staged on the node, as a `LoreNodeStagedAction`. A child
     /// staged for deletion is still listed, carrying the deletion here.
     pub staged_action: u32,
-    /// The file mode bits.
+    /// The node's mode, bits 0 to 12, the caller's, of which Lore reads bit 0 as the executable
+    /// bit. Bits 13 to 15, which Lore reserves, read as zero.
     pub mode: u16,
     /// The size of the node's content in bytes.
     pub size: u64,
@@ -135,7 +137,8 @@ pub struct LoreRevisionTreeInfoEventData {
     pub author_identity: LoreString,
     /// The number of metadata keys on the revision.
     pub metadata_key_count: u32,
-    /// The outcome of the call.
+    /// The outcome: the code of the failure that ended it, while `Complete` reports the
+    /// verb's own code.
     pub error_code: LoreErrorCode,
 }
 
@@ -177,7 +180,8 @@ pub struct LoreRevisionTreeNodeInfoEventData {
     /// The change staged on the node, as a `LoreNodeStagedAction`. A node
     /// staged for deletion still reports, carrying the deletion here.
     pub staged_action: u32,
-    /// The file mode bits.
+    /// The node's mode, bits 0 to 12, the caller's, of which Lore reads bit 0 as the executable
+    /// bit. Bits 13 to 15, which Lore reserves, read as zero.
     pub mode: u16,
     /// The size of the node's content in bytes.
     pub size: u64,
@@ -185,7 +189,8 @@ pub struct LoreRevisionTreeNodeInfoEventData {
     pub address: Address,
     /// The preserved file id of the node.
     pub file_id: Context,
-    /// The outcome of the call.
+    /// The outcome: on a failure of the State, any code of the State's error set, while
+    /// `Complete` reports the verb's own code.
     pub error_code: LoreErrorCode,
 }
 
@@ -267,7 +272,8 @@ pub struct LoreRevisionTreeAddCompleteEventData {
     pub entry_id: u64,
     /// The newly-added node.
     pub node_id: NodeID,
-    /// The outcome of the call.
+    /// The outcome: on a failure of the State, any code of the State's error set, while
+    /// `Complete` reports the verb's own code.
     pub error_code: LoreErrorCode,
 }
 
@@ -291,7 +297,8 @@ pub struct LoreRevisionTreeDeleteCompleteEventData {
     /// How many nodes the entry's subtree removed, staged and discarded
     /// together. Zero on failure, whatever part of the subtree was removed.
     pub node_count: u64,
-    /// The outcome of the call.
+    /// The outcome: on a failure of the State, any code of the State's error set, while
+    /// `Complete` reports the verb's own code.
     pub error_code: LoreErrorCode,
 }
 
@@ -316,7 +323,8 @@ pub struct LoreRevisionTreeModifyCompleteEventData {
     pub entry_id: u64,
     /// The modified node.
     pub node_id: NodeID,
-    /// The outcome of the call.
+    /// The outcome: on a failure of the State, any code of the State's error set, while
+    /// `Complete` reports the verb's own code.
     pub error_code: LoreErrorCode,
 }
 
@@ -340,7 +348,8 @@ pub struct LoreRevisionTreeMoveCompleteEventData {
     pub entry_id: u64,
     /// The moved node.
     pub node_id: NodeID,
-    /// The outcome of the call.
+    /// The outcome: on a failure of the State, any code of the State's error set, while
+    /// `Complete` reports the verb's own code.
     pub error_code: LoreErrorCode,
 }
 
@@ -361,7 +370,8 @@ pub struct LoreRevisionTreeMoveCompleteEventData {
 pub struct LoreRevisionTreeMetadataSetCompleteEventData {
     /// Correlation id of the entry this reports, not of the call.
     pub entry_id: u64,
-    /// The outcome of the call.
+    /// The outcome: the code of the failure that ended it, while `Complete` reports the
+    /// verb's own code.
     pub error_code: LoreErrorCode,
 }
 
@@ -486,6 +496,7 @@ pub struct LoreRevisionTreeListChildrenBeginEventData {
     pub repository: RepositoryId,
     /// Revision the listed children belong to.
     pub revision: Hash,
-    /// The outcome of the call.
+    /// The outcome: on a failure of the State, any code of the State's error set, while
+    /// `Complete` reports the verb's own code.
     pub error_code: LoreErrorCode,
 }

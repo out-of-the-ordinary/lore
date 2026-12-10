@@ -53,7 +53,7 @@ The `[store]` table tunes the repository's local stores — the on-disk immutabl
 | Field | Type | Default | Description |
 | --- | --- | --- | --- |
 | `max_capacity` | integer (fragments) | `2000000` | Maximum number of fragments in the local immutable store. Eviction removes the least recently used fragments to hold the store near 70% of it. The periodic eviction pass treats a value below `1048576` as `1048576`. |
-| `eviction_delay` | integer (seconds) | `30` | Interval between background eviction passes. The first pass runs one interval after the store opens. |
+| `eviction_delay` | integer (seconds) | `30` | Interval between background eviction passes. The first pass runs one interval after the store opens. Under `--no-background-flush` a pass evicts in memory and leaves its index writes to the end of the command. |
 | `max_size` | integer (bytes) | `10737418240` (10 GiB) | Maximum total size of the local immutable store's packfiles. Above it, compaction evicts the least recently used content toward 70% of it and rewrites packfiles to reclaim the space. |
 | `compaction_delay` | integer (seconds) | `50` | Interval before a background compaction pass starts from the beginning. A pass that an earlier command stopped after its first step resumes as soon as the store opens. |
 | `verify_write` | Boolean | unset (behaves as `false`) | Verify each write by reading the data back and rehashing it. |
@@ -65,7 +65,13 @@ An instance over a shared store collects to the shared store's limits, not these
 
 Eviction removes only content the remote also holds, which Lore fetches again when it's next read. Content held only locally, such as commits not yet pushed, counts toward both limits but is never evicted. Once it fills about 70% of a limit, eviction removes the remote content cached beside it. The store keeps its packfiles in 256 groups, and compaction rewrites a group's packfiles only once at least 10% of their bytes are no longer referenced.
 
-The **Default** column shows the value `lore repository create` and `lore clone` write into a freshly generated `config.toml`. A new repository's `[store]` table already contains every field but `verify_write` and `cache_payloads` at these values, so editing the file means changing values that are already present rather than adding missing ones.
+The **Default** column shows the value `lore repository create` and `lore clone` write into a freshly generated `config.toml`. `lore clone --max-capacity` and `--max-size` write the given limits in place of the defaults, except over a shared store or with `--no-tracking`, where the clone writes the defaults and warns that the options had no effect. A new repository's `[store]` table already contains every field but `verify_write` and `cache_payloads` at these values, so editing the file means changing values that are already present rather than adding missing ones.
+
+A clone puts about 2.8 fragments per file into the store. A clone that fetches more fragments than `max_capacity` evicts part way through, and each eviction pass writes the index buckets it changes while the clone writes its files. A `--max-capacity` above what the clone fetches keeps the store from evicting during the clone, and the instance keeps the larger store afterwards. In one measured clone of 1,162,160 files, the store kept 3,254,903 fragments, against 1.4 to 1.5 million under the default limit:
+
+- the instance's `.lore` directory took 771 MB, against 585 to 599 MB;
+- `lore repository gc` took 15 s and at most 0.7 GiB of memory and evicted nothing. Over the default instance, a first pass took 51 s to evict 154,575 fragments, and a second pass took 9 s and 0.3 GiB;
+- `lore status` took about 2 s on both.
 
 #### `verify_write`
 
@@ -77,9 +83,22 @@ The `[file]` table controls how the client writes files into the working tree. B
 
 | Field | Type | Default | Description |
 | --- | --- | --- | --- |
-| `direct_write` | Boolean | `false` | Write to target files directly instead of writing a temporary file and moving it into place. Writes may not be atomic, so an error can leave a file in an inconsistent state. |
+| `direct_write` | Boolean | `false` | Write to target files directly instead of writing a temporary file and moving it into place, and on Windows write files past the file cache ([`direct_write` on Windows](#direct_write-on-windows)). Writes may not be atomic, so an error can leave a file in an inconsistent state. `lore clone` writes every file directly whatever this says. |
 | `flush_write` | Boolean | `false` | Flush file data to disk after each write. Parsed from the config but not currently wired to any write path, so setting it has no effect today. |
 
+#### `direct_write` on Windows
+
+On Windows, `direct_write` also writes files past the file cache: unbuffered, with `FILE_FLAG_NO_BUFFERING`. A file of one fragment, at most 256 KiB, is written in one write. A larger file is written as its fragments arrive, one write at a time, each write joining the fragments that have arrived and follow each other in the file, with the sectors two fragments share written once both have arrived. The data goes to the device as it is written, and the lazy writer has nothing left to write afterwards. A file that `lore_storage_get_file` writes sparse is written through the file cache. Where the volume refuses unbuffered writes, as a network share or an unusual sector size does, the file is written through the file cache, and the client logs a warning once per command, and again each time commands that run at the same time in one process, such as the Lore service, alternate.
+
+How much of a large file's data a clone written this way fetches ahead of its writes is bounded by the process's fragment budget, which `LORE_FRAGMENT_BUDGET_MIB` sets: a larger budget makes the clone faster and holds more memory ([Environment variables](#environment-variables)).
+
+Measured on a Windows cloud VM writing to a network block-storage volume, a whole clone of a test view of 2.8 million files and 505 GiB, most files small and most bytes in large files, took 1,378 seconds written this way at the default budget, against 1,623 seconds for the same clone writing its large files through the file cache. Through the file cache, the clone used up the machine's free memory within about 210 seconds, and the lazy writer then wrote about 477 GiB. Written this way, at least 79 GiB stayed free, the lazy writer wrote about 4 GiB, and the clone's peak private memory was 5.6 GiB, against 5.0 GiB.
+
+The cost is on the first read: a file written this way isn't in the file cache after the command, so its first read comes from the device. Measured on a Windows cloud VM with NTFS in a VHDX, reading about 22 GB of whole directories with eight readers right after a clone took 8.8 to 11.3 seconds from a clone written this way, against 6.3 to 7.2 seconds from one written through the file cache.
+
+`lore clone --direct-file-write` writes the clone's files this way without setting this field. The new instance's `direct_write` stays `false`, and later commands such as `lore sync` follow it.
+
+On Linux and macOS, `direct_write` writes files in place through the file cache.
 ### `[sync]` table
 
 | Field | Type | Default | Description |
@@ -210,6 +229,28 @@ If none of those resolve, starting a service fails and names both places one can
 idle_connection_timeout = 600
 ```
 
+### `[service.swfs]` table
+
+How the service mounts [SWFS](../glossary.md#swfs) instances, on Windows. Every key is optional, and none has a command: edit the file by hand. The service reads the table when it starts, so a change applies to every mount once the service restarts. An integer outside its range is brought to the nearest end of it, and the service logs a warning that names the key. A value of another type makes the file unreadable: the service starts, logs the parse error, and mounts none of the registered SWFS instances, until the file is corrected and the service restarted.
+
+| Field | Type | Default | Description |
+| --- | --- | --- | --- |
+| `mount_limit` | integer, 0 to 256 | `64` | The SWFS instances past which `lore clone` and `lore repository create` refuse another. A starting service mounts every registered SWFS instance, even past the limit, and logs a warning when they exceed it. |
+| `num_write_threads` | integer, 1 to 64 | `2` | Threads each mount writes file data with. |
+| `num_callback_threads` | integer, 0 to 64 | `64` | Threads each mount answers SWFS's reads and directory listings on. With `0` they share the write threads, and with `num_write_threads = 1` as well they run on the mount's one work thread, so a slow read holds up the whole mount. |
+| `read_files` | boolean | `true` | Whether SWFS asks for the files it fetches ahead as batches, rather than a file at a time. |
+| `prefetch_mode` | integer, 0 to 2 | `1` | When SWFS fetches a directory's small files ahead of their first read: `0` never, `1` when the first of them is read, `2` also when the directory is listed. |
+| `prefetch_max_jobs` | integer, 0 to 64 | `64` | Directories whose files a mount fetches ahead at once. SWFS takes `0` as 16. |
+| `prefetch_spread` | boolean | `true` | Whether, with `prefetch_mode = 1`, a first read in a second directory of one parent fetches the small files of every listed directory below that parent. |
+
+Each mount keeps its threads and memory in the service whether or not it is in use, so `mount_limit` multiplies the thread counts: 66 threads a mount and 4,224 in all by default, and up to 128 a mount and 32,768 in all at the top of every range. The SWFS driver attaches 256 mounts across the whole machine, and a process that asks for one more hangs, so leave room below 256 for other programs that mount through the driver.
+
+```toml
+[service.swfs]
+mount_limit = 16
+num_callback_threads = 16
+```
+
 Where the external directories of virtual instances live isn't a `config.toml` key. Lore records it in `external-root` in its global data directory, and changes it only through [`lore service set-external-directory`](lore-cli-commands.md#lore-service-set-external-directory), which moves them, or with `--adopt` or `--abandon` points the setting at another external root. See [Move the external directories of virtual instances](../how-to/move-the-external-directories-of-virtual-instances.md).
 
 ### `[auth]` table
@@ -245,12 +286,13 @@ The Python test suite sets this per run, so running it leaves a service you have
 
 ## Environment variables
 
-`LORE_SERVICE_EXECUTABLE`, `LORE_USE_SERVICE` and `LORE_SERVICE_SOCKET` choose the Lore service that carries out commands; the [`[service]` table](#service-table) and [Giving a run its own service](#giving-a-run-its-own-service) describe them. The variables below decide how a process reaches its remote.
+`LORE_SERVICE_EXECUTABLE`, `LORE_USE_SERVICE` and `LORE_SERVICE_SOCKET` choose the Lore service that carries out commands; the [`[service]` table](#service-table) and [Giving a run its own service](#giving-a-run-its-own-service) describe them. The variables below decide how a process reaches its remote, and how much fragment data it holds in memory.
 
 | Variable | Effect |
 | --- | --- |
 | `LORE_UDS_SOCKET` | Names the socket of a machine server. Every gRPC channel the process opens goes through it, and a `lore-unix` remote requires it. |
 | `LORE_QUIC_CONGESTION_ALGORITHM` | Names the congestion controller a QUIC storage connection runs when the process establishes it, as the CLI or a program using the storage API does: `bbr3`, the default in this fork, `bbr` or `cubic`. |
+| `LORE_FRAGMENT_BUDGET_MIB` | Sets, in MiB, the process's fragment budget: how much fragment data it holds in memory at once across its writes, its streamed reads and its reads into a file. 1024 by default. |
 
 `LORE_UDS_SOCKET` holds the absolute path of a socket a machine server listens on, typically one bind-mounted into a container (see [Container sockets](lore-server-config.md#container-sockets)). With it set, every gRPC channel the process opens, the authentication service's included, connects through the socket in plaintext and keeps the host it would have dialed as the request's authority, which the machine server forwards the request by. A `lore-unix` remote also sends its storage requests through the socket, over one storage connection per process. The process sizes its network threads for that one connection. OIDC login requests, which are HTTP, still go to the network.
 
@@ -273,6 +315,13 @@ The variables below control the pre-commit hook.
 | --- | --- |
 | `LORE_NO_VERIFY` | `1`, `true`, `yes` or `on` skips the pre-commit hook, like `--no-verify`. |
 | `LORE_TRUST_HOOKS` | The same spellings trust every repository for this process, which is meant for CI. |
+
+`LORE_FRAGMENT_BUDGET_MIB` bounds the fragments a process has fetched and not yet written: each fragment of a file a read writes holds its share of the budget from before it is fetched until its write ends. A read that returns content in memory isn't bounded by it.
+
+For a clone that writes past the file cache ([`direct_write` on Windows](#direct_write-on-windows)), the budget is the trade-off between throughput and memory. Such a clone writes a large file's fragments as they arrive, and a fragment waiting for its write holds its share meanwhile. The part of a fragment, under one sector, that waits for the fragment or hole it shares a sector with is copied and holds none, at most two sectors for each fragment fetched and not yet written, so no budget is too small for the clone to finish. A larger budget lets the clone fetch more fragments at once, so it finishes sooner and holds more memory in fragment buffers. A smaller one holds less memory, and the clone is slower. The measurement in [`direct_write` on Windows](#direct_write-on-windows) is at the default budget.
+
+- Unset or blank, the budget is 1024 MiB. A value below 4 is raised to 4, a value above 524287 is lowered to 524287, and a value that isn't a whole number, such as a negative one, leaves the default in place. Each of these three logs a warning.
+- Each process reads the variable once, the first time it needs the budget, and the budget is shared by every command the process runs. A command the Lore service runs uses the service's own budget, set from the environment the service started in.
 
 ## Examples
 

@@ -148,6 +148,8 @@ impl RootState {
     /// configured root while a directory is at the default location. A stat that fails other
     /// than with not-found answers unknown.
     pub fn lookup(&self, instance_id: InstanceId) -> Lookup {
+        #[cfg(feature = "test-util")]
+        test_util::count_lookup(&self.global);
         let root = match &self.availability {
             Availability::Available(root) => root,
             Availability::Unavailable(reason) => {
@@ -370,11 +372,16 @@ fn failed_read(err: &std::io::Error, missing: Unavailable) -> Unavailable {
 }
 
 /// Checks that the object at `path`, with `metadata`, passes [`is_private`] for the user this
-/// process runs as.
+/// process runs as. Built with `test-util`, an object
+/// [`lore_io::test_util::is_trusted_scratch`] trusts passes.
 #[cfg(target_family = "unix")]
 fn private_to_user(path: &Path, metadata: &std::fs::Metadata) -> Result<(), Unavailable> {
     use std::os::unix::fs::MetadataExt;
 
+    #[cfg(feature = "test-util")]
+    if lore_io::test_util::is_trusted_scratch(path) {
+        return Ok(());
+    }
     let acl_lets_others_write = acl_lets_others_write(path, metadata.uid())?;
     // SAFETY: geteuid has no preconditions.
     let user = unsafe { libc::geteuid() };
@@ -452,5 +459,17 @@ pub mod test_util {
     /// The reads resolutions of the global data directory `global` have made.
     pub fn reads_in(global: &Path) -> Reads {
         READS.lock().get(global).copied().unwrap_or_default()
+    }
+
+    static LOOKUPS: LazyLock<Mutex<HashMap<PathBuf, usize>>> = LazyLock::new(Default::default);
+
+    pub(super) fn count_lookup(global: &Path) {
+        *LOOKUPS.lock().entry(global.to_path_buf()).or_default() += 1;
+    }
+
+    /// The lookups of instances' external directories made so far in the external root of the
+    /// global data directory `global`.
+    pub fn lookups_in(global: &Path) -> usize {
+        LOOKUPS.lock().get(global).copied().unwrap_or_default()
     }
 }

@@ -118,9 +118,12 @@ impl AbsentPaths {
         let changed = {
             let mut paths = self.paths.write();
             let mut changed = false;
-            for path in present {
-                for path in self_and_ancestors(&path.as_str().to_lowercase()) {
-                    changed |= paths.remove(path);
+            // With nothing absent, no path is there to take out.
+            if !paths.is_empty() {
+                for path in present {
+                    for path in self_and_ancestors(&path.as_str().to_lowercase()) {
+                        changed |= paths.remove(path);
+                    }
                 }
             }
             for path in absent {
@@ -142,12 +145,16 @@ impl AbsentPaths {
         }
         let in_flight = SaveInFlight::begin(absent_key(&self.repository));
         let this = self.clone();
-        lore_base::lore_spawn_guarded!(async move {
-            let _in_flight = in_flight;
-            this.save_queued.store(false, Ordering::Release);
-            if let Err(error) = this.save().await {
-                lore_warn!("The paths absent from the SWFS instance could not be saved: {error}");
-            }
+        lore_base::runtime::outside_call(|| {
+            lore_base::lore_spawn_guarded!(async move {
+                let _in_flight = in_flight;
+                this.save_queued.store(false, Ordering::Release);
+                if let Err(error) = this.save().await {
+                    lore_warn!(
+                        "The paths absent from the SWFS instance could not be saved: {error}"
+                    );
+                }
+            });
         });
     }
 

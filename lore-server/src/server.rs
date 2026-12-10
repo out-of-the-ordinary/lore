@@ -33,10 +33,12 @@ use lore_base::version::LORE_LIBRARY_VERSION;
 use lore_revision::cluster::topology::Topology;
 use lore_revision::environment::EnvironmentConfig;
 use lore_revision::lock::LockStore;
+use lore_revision::lock::util::store_lock_batch_size;
 use lore_revision::notification::NotificationSender;
 use lore_revision::runtime::execution_context;
 use lore_revision::store::composite::CompositeStore;
 use lore_revision::store::composite::CompositeStoreBuilder;
+use lore_revision::store::composite::FreeSpace;
 use lore_revision::store::remote::RemoteImmutableStore;
 use lore_revision::store::remote::RemoteMutableStore;
 use lore_storage::FlushOptions;
@@ -77,6 +79,7 @@ use crate::auth::jwt::TokenVerification;
 use crate::auth::oidc::advertised_oidc;
 use crate::authnz::repository_authorizer::RepositoryAuthorizer;
 use crate::authnz::repository_catalog::RepositoryCatalog;
+use crate::authnz::repository_registry::RepositoryRegistry;
 use crate::grpc::GrpcInternalServerBuilder;
 use crate::grpc::GrpcServerBuilder;
 use crate::grpc::GrpcTimeouts;
@@ -84,6 +87,8 @@ use crate::grpc::forwarded_requests::ForwardedRequests;
 use crate::grpc::forwarded_requests::GrpcForwardedRequests;
 use crate::grpc::notification_service::NotificationService;
 use crate::grpc::tower::client_policy::ClientPolicy;
+use crate::grpc::revision::v1::branch_list::BranchListReads;
+use crate::grpc::revision::v1::service::RevisionServiceInstrumentProvider;
 use crate::hooks::HookDispatcher;
 use crate::hooks::HookRegistrationContext;
 use crate::hooks::HookRegistry;
@@ -127,6 +132,7 @@ use crate::settings::ReplicationMode;
 use crate::settings::Settings;
 use crate::settings::default_authorization_timeout_seconds;
 use crate::store::replica_factory::ReplicationStoreTargetFactory;
+use crate::store::replicated_store::ReplicatedResponseObserver;
 use crate::store::replicated_store::ReplicatedStore;
 use crate::store::resolve_plugin_config_with_fallback;
 use crate::telemetry::OtelTokioRuntimeMetrics;
@@ -463,6 +469,47 @@ pub fn compiled_features() -> Vec<String> {
     features
 }
 
+/// Narrow a configured batch limit to what the store behind it will actually take.
+///
+/// Whatever configuration asked for, a store that applies a request atomically only up to some size
+/// cannot be handed more than that. `0` is what the wire uses for "unset", so it reads as no
+/// configured limit rather than as a limit of nothing.
+fn narrow_to_store_limit(configured: &mut Option<usize>, limit: usize) {
+    let previous = configured.unwrap_or_default();
+
+    *configured = Some(if previous == 0 {
+        limit
+    } else {
+        limit.min(previous)
+    });
+}
+
+/// Narrow the batch limits `environment` advertises to what its stores take.
+///
+/// `query_limit`, when given, narrows the query limit. A lock store narrows the lock limit to
+/// [`store_lock_batch_size`] for it, including when the store names no limit of its own.
+#[lore_macro::test_pub]
+fn narrow_environment_to_stores(
+    environment: &mut EnvironmentConfig,
+    query_limit: Option<usize>,
+    lock_store: Option<&dyn LockStore>,
+) {
+    let lock_limit = lock_store.map(store_lock_batch_size);
+
+    if query_limit.is_none() && lock_limit.is_none() {
+        return;
+    }
+
+    let config = environment.config.get_or_insert_default();
+
+    if let Some(limit) = query_limit {
+        narrow_to_store_limit(&mut config.max_query_batch, limit);
+    }
+    if let Some(limit) = lock_limit {
+        narrow_to_store_limit(&mut config.max_lock_batch, limit);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn launch_grpc_server(
     immutable_store: Arc<dyn ImmutableStore>,
@@ -473,12 +520,14 @@ async fn launch_grpc_server(
     token_verification: TokenVerification,
     repository_authorizer: Arc<dyn RepositoryAuthorizer>,
     repository_catalog: Arc<dyn RepositoryCatalog>,
+    repository_registry: RepositoryRegistry,
     settings: Settings,
     notification_sender: Arc<dyn NotificationSender>,
     notification_service: Option<NotificationService>,
     hook_dispatcher: Arc<HookDispatcher>,
     user_agent_filter: Arc<UserAgentFilter>,
     forwarded_requests: Option<Arc<dyn ForwardedRequests>>,
+    branch_list_reads: Arc<BranchListReads>,
     mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
 ) -> Result<()> {
     let grpc_settings = settings
@@ -520,21 +569,15 @@ async fn launch_grpc_server(
     let mut environment = settings.environment.clone().unwrap_or_default();
     let feature = settings.feature.clone().unwrap_or_default();
 
-    // Enforce store limits
-    if let Some(limit) = immutable_store.max_query_batch() {
-        let mut config = environment.config.unwrap_or_default();
-        let previous_limit = config.max_query_batch.unwrap_or_default();
-        config.max_query_batch = Some(if previous_limit == 0 || limit < previous_limit {
-            limit
-        } else {
-            previous_limit
-        });
-        environment.config = Some(config);
-    }
+    narrow_environment_to_stores(
+        &mut environment,
+        immutable_store.max_query_batch(),
+        lock_store.as_deref(),
+    );
 
     GrpcServerBuilder::new()
         .with_environment(environment)
-        .with_feature(feature)
+        .with_feature(feature, branch_list_reads)
         .with_immutable_store(immutable_store, local_store, local_tier)
         .with_mutable_store(mutable_store)
         .with_lock_store(lock_store)
@@ -564,6 +607,7 @@ async fn launch_grpc_server(
             token_verification,
             repository_authorizer,
             repository_catalog,
+            repository_registry,
         )?
         .serve(addr, async move {
             let _ = shutdown_rx.wait_for(|&v| v).await;
@@ -634,6 +678,8 @@ async fn launch_grpc_internal_server(
     hook_dispatcher: Arc<HookDispatcher>,
     jwt_verifier: Option<JwtVerifier>,
     repository_authorizer: Arc<dyn RepositoryAuthorizer>,
+    repository_registry: RepositoryRegistry,
+    branch_list_reads: Arc<BranchListReads>,
     mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
 ) -> Result<()> {
     let grpc_settings = settings
@@ -669,13 +715,14 @@ async fn launch_grpc_internal_server(
             lock_store,
             notification_sender,
             hook_dispatcher,
-            settings.environment.clone().unwrap_or_default(),
+            repository_registry,
             jwt_verifier,
             repository_authorizer,
             settings.feature.as_ref().map_or(
                 crate::grpc::revision::v1::branch_list::DEFAULT_BRANCH_LIST_CONCURRENCY,
                 crate::grpc::server::FeatureSettings::branch_list_concurrency,
             ),
+            branch_list_reads,
         )?
         .with_tls_config(cert_path, key_path, cert_chain_path)?
         .with_http2_config(
@@ -945,10 +992,12 @@ impl ConfiguredImmutableStore {
     }
 }
 
+/// `local_free_space` is the reading of the volume a composite store's local tier is on.
 async fn configure_immutable_store_via_plugin(
     registry: &PluginRegistry,
     settings: &Settings,
     topology: Option<Arc<dyn Topology + Send + Sync>>,
+    local_free_space: &Arc<FreeSpace>,
 ) -> Result<ConfiguredImmutableStore> {
     let mode = &settings.immutable_store.mode;
 
@@ -958,8 +1007,14 @@ async fn configure_immutable_store_via_plugin(
             .composite
             .as_ref()
             .ok_or(anyhow!("Missing composite store settings"))?;
-        let composite =
-            configure_composite_store(registry, composite_settings, settings, topology).await?;
+        let composite = configure_composite_store(
+            registry,
+            composite_settings,
+            settings,
+            topology,
+            local_free_space,
+        )
+        .await?;
         return Ok(ConfiguredImmutableStore {
             local_tier: Some(composite.local()),
             store: composite,
@@ -1211,7 +1266,7 @@ fn local_store_locations(
     if immutable.mode == store_mode::COMPOSITE
         && let Some(composite) = immutable.composite.as_ref()
     {
-        let tiers = std::iter::once(("immutable composite local", &composite.local))
+        let tiers = std::iter::once((COMPOSITE_LOCAL_TIER_LABEL, &composite.local))
             .chain(
                 composite
                     .durable
@@ -1246,6 +1301,18 @@ fn local_store_locations(
     );
 
     stores
+}
+
+/// The label of the composite immutable store's local tier.
+const COMPOSITE_LOCAL_TIER_LABEL: &str = "immutable composite local";
+
+/// Where the composite immutable store's local tier is written, if the server writes one.
+#[lore_macro::test_pub]
+fn composite_local_tier_path(stores: &[LocalStoreLocation]) -> Option<PathBuf> {
+    stores
+        .iter()
+        .find(|store| store.reaches_disk && store.label == COMPOSITE_LOCAL_TIER_LABEL)
+        .map(|store| store.path.clone())
 }
 
 /// The store paths the disk space monitor watches.
@@ -1404,6 +1471,7 @@ async fn create_local_store(
             target_capacity_percentage: settings.target_capacity_percentage.unwrap_or(default_settings.target_capacity_percentage),
             target_size_percentage: settings.target_size_percentage.unwrap_or(default_settings.target_size_percentage),
             compaction_parallel_groups: settings.compaction_parallel_groups.unwrap_or(default_settings.compaction_parallel_groups),
+            max_parallel_background_flushes: std::num::NonZeroUsize::new(settings.max_parallel_background_flushes.unwrap_or(crate::settings::DEFAULT_MAX_PARALLEL_BACKGROUND_FLUSHES)),
             verify_write: false,
             atime: true,
             initial_fan_out_level: lore_storage::local::fan_out::FAN_OUT_LEVEL_MAX, /* Server mode, full 256-bucket layout from the start */
@@ -1455,6 +1523,7 @@ async fn configure_local_mutable_store(
             fan_out_threshold: lore_storage::local::fan_out::FAN_OUT_THRESHOLD_DEFAULT,
             authoritative: true, /* Server local store is the source of truth, not a cache */
             reuse_state_across_holds: true, /* Server mode, claimed for its life once configured: keeps what it loaded before the claim */
+            max_parallel_background_flushes: std::num::NonZeroUsize::new(settings.max_parallel_background_flushes.unwrap_or(crate::settings::DEFAULT_MAX_PARALLEL_BACKGROUND_FLUSHES)),
         },
         immutable_store,
     )
@@ -1479,11 +1548,12 @@ fn configure_remote_immutable_store(
     ))
 }
 
-/// The factory of a replicated store's clients, each connecting to the remote as `settings`
-/// configure it.
+/// The factory of a replicated store's clients in `slot`, each connecting to the remote as
+/// `settings` configure it.
 #[lore_macro::test_pub]
 fn replicated_client_factory(
     settings: &ReplicatedStoreSettings,
+    slot: usize,
 ) -> client_container::QuicClientFactory {
     let certs = if let Some(setting_certs) = &settings.certs {
         let setting_certs = setting_certs.clone();
@@ -1519,6 +1589,12 @@ fn replicated_client_factory(
     factory.transport_config.initial_cwnd = Some(settings.initial_cwnd_bytes.get());
     factory.transport_config.congestion_algorithm = settings.congestion_algorithm;
     factory.user_agent = Some(user_agent_with_component("replicated-immutable-store"));
+    factory.response_observer = Some(Arc::new(ReplicatedResponseObserver::new(
+        slot,
+        settings
+            .slow_response_threshold_ms
+            .map(Duration::from_millis),
+    )));
     factory
 }
 
@@ -1531,15 +1607,13 @@ async fn configure_replicated_immutable_store(
         "Wiring up replicated immutable store"
     );
 
-    let factory = replicated_client_factory(settings);
-
     let container_config = ClientContainerConfig {
         regenerate_retry_policy: (&settings.regenerate_retry).into(),
         connection_lost_sleep: Duration::from_secs(1),
     };
 
     let store = ReplicatedStore::new(
-        Arc::new(factory),
+        |slot| Arc::new(replicated_client_factory(settings, slot)),
         container_config,
         settings.num_clients,
         Duration::from_secs(settings.periodic_client_refresh_secs.get()),
@@ -1570,10 +1644,30 @@ async fn configure_composite_store(
     settings: &CompositeStoreSettings,
     global_settings: &Settings,
     topology: Option<Arc<dyn Topology + Send + Sync>>,
+    local_free_space: &Arc<FreeSpace>,
 ) -> Result<Arc<CompositeStore>> {
     info!("Wiring up Composite store");
 
-    let mut composite_store_builder = CompositeStoreBuilder::default()
+    let mut composite_store_builder = CompositeStoreBuilder::default();
+    if let Some(min_free_bytes) = settings.local_cache_min_free_bytes {
+        if global_settings
+            .server
+            .local_store_monitor
+            .check_interval_seconds
+            == 0
+        {
+            warn!(
+                min_free_bytes,
+                "The composite store's local_cache_min_free_bytes is set, but the local store \
+                 monitor is off, so free space is never read and the local tier is written \
+                 whatever its free space. Set server.local_store_monitor.check_interval_seconds \
+                 above 0."
+            );
+        }
+        composite_store_builder = composite_store_builder
+            .with_local_cache_floor(local_free_space.clone(), min_free_bytes);
+    }
+    composite_store_builder = composite_store_builder
         .with_cache_metadata(
             settings.cache_metadata.unwrap_or_default(),
             settings.cache_metadata_semaphore_size,
@@ -1676,6 +1770,7 @@ async fn configure_composite_store(
         factory.slow_response_threshold = factory_settings
             .slow_response_threshold_ms
             .map(Duration::from_millis);
+        factory.num_clients = factory_settings.num_clients;
 
         composite_store_builder = composite_store_builder.with_replica_builder(Arc::new(factory));
     }
@@ -2092,6 +2187,27 @@ async fn async_main(settings: (Settings, StringHash), config: ServerConfig) -> R
 
     let local_stores = local_store_locations(&settings.immutable_store, &settings.mutable_store);
     report_local_store_locations(&local_stores);
+    let local_free_space = Arc::new(FreeSpace::default());
+    let composite_local_tier = composite_local_tier_path(&local_stores);
+    if composite_local_tier.is_none()
+        && settings.immutable_store.mode == store_mode::COMPOSITE
+        && let Some(min_free_bytes) = settings
+            .immutable_store
+            .composite
+            .as_ref()
+            .and_then(|composite| composite.local_cache_min_free_bytes)
+    {
+        warn!(
+            min_free_bytes,
+            "The composite store's local_cache_min_free_bytes is set, but its local tier is not a \
+             local store with a path in [immutable_store.composite.local.local], so its free \
+             space is never read and the local tier is written whatever its free space."
+        );
+    }
+    let published_free_space = composite_local_tier
+        .map(|path| (path, local_free_space.clone()))
+        .into_iter()
+        .collect();
 
     #[cfg(feature = "seeding")]
     {
@@ -2149,7 +2265,13 @@ async fn async_main(settings: (Settings, StringHash), config: ServerConfig) -> R
     let ConfiguredImmutableStore {
         store: immutable_store,
         local_tier,
-    } = configure_immutable_store_via_plugin(&plugin_registry, &settings, topology.clone()).await?;
+    } = configure_immutable_store_via_plugin(
+        &plugin_registry,
+        &settings,
+        topology.clone(),
+        &local_free_space,
+    )
+    .await?;
 
     let mutable_store =
         configure_mutable_store_via_plugin(&plugin_registry, &settings, immutable_store.clone())
@@ -2157,6 +2279,7 @@ async fn async_main(settings: (Settings, StringHash), config: ServerConfig) -> R
 
     crate::util::local_store_monitor::start_local_store_monitor(
         monitored_local_store_paths(local_stores),
+        published_free_space,
         &settings.server.local_store_monitor,
     );
 
@@ -2226,6 +2349,7 @@ async fn async_main(settings: (Settings, StringHash), config: ServerConfig) -> R
     let repository_authorizer = crate::authnz::repository_authorizer::repository_authorizer(
         settings.server.auth.as_ref(),
         auth_url.clone(),
+        &settings.server.auth_service_client,
     )?;
     let user_url = settings
         .environment
@@ -2236,16 +2360,15 @@ async fn async_main(settings: (Settings, StringHash), config: ServerConfig) -> R
         settings.server.auth.as_ref(),
         auth_url.as_deref(),
         user_url,
+        &settings.server.auth_service_client,
         immutable_store.clone(),
         mutable_store.clone(),
     )?;
-    info!(
-        "Repository registry: {}",
-        crate::authnz::repository_registry::RepositoryRegistry::select(
-            auth_url.as_deref(),
-            user_url
-        )
-    );
+    let repository_registry = crate::authnz::repository_registry::repository_registry(
+        auth_url.as_deref(),
+        user_url,
+        &settings.server.auth_service_client,
+    )?;
 
     let forwarded_requests: Option<Arc<dyn ForwardedRequests>> =
         if let Some(forwarded_requests_settings) =
@@ -2331,6 +2454,14 @@ async fn async_main(settings: (Settings, StringHash), config: ServerConfig) -> R
             .expect("Failed to create hooks from configuration");
 
         let hook_dispatcher = Arc::new(HookDispatcher::from_hooks_default(enabled_hooks));
+        // One for the process, so that direct and forwarded calls share reads.
+        let branch_list_reads = BranchListReads::new(
+            settings.feature.as_ref().map_or(
+                crate::grpc::revision::v1::branch_list::DEFAULT_BRANCH_LIST_SHARE_WINDOW,
+                crate::grpc::server::FeatureSettings::branch_list_share_window,
+            ),
+            &RevisionServiceInstrumentProvider,
+        )?;
 
         lore_spawn!(endpoints, {
             let immutable_store = immutable_store.clone();
@@ -2339,10 +2470,12 @@ async fn async_main(settings: (Settings, StringHash), config: ServerConfig) -> R
             let token_verification = token_verification.clone();
             let repository_authorizer = repository_authorizer.clone();
             let repository_catalog = repository_catalog.clone();
+            let repository_registry = repository_registry.clone();
             let settings = settings.clone();
             let notification = notification.clone();
             let user_agent_filter = user_agent_filter.clone();
             let forwarded_requests = forwarded_requests.clone();
+            let branch_list_reads = branch_list_reads.clone();
             let shutdown_rx = _shutdown_rx.clone();
 
             let local_immutable_store = local_store().unwrap_or_else(|| {
@@ -2359,12 +2492,14 @@ async fn async_main(settings: (Settings, StringHash), config: ServerConfig) -> R
                 token_verification,
                 repository_authorizer,
                 repository_catalog,
+                repository_registry,
                 settings,
                 notification,
                 notification_service,
                 hook_dispatcher.clone(),
                 user_agent_filter,
                 forwarded_requests,
+                branch_list_reads,
                 shutdown_rx,
             )
         });
@@ -2394,6 +2529,8 @@ async fn async_main(settings: (Settings, StringHash), config: ServerConfig) -> R
                 let hook_dispatcher = hook_dispatcher.clone();
                 let jwt_verifier = jwt_verifier.clone();
                 let repository_authorizer = repository_authorizer.clone();
+                let repository_registry = repository_registry.clone();
+                let branch_list_reads = branch_list_reads.clone();
                 let shutdown_rx = _shutdown_rx.clone();
                 launch_grpc_internal_server(
                     settings,
@@ -2405,6 +2542,8 @@ async fn async_main(settings: (Settings, StringHash), config: ServerConfig) -> R
                     hook_dispatcher,
                     jwt_verifier,
                     repository_authorizer,
+                    repository_registry,
+                    branch_list_reads,
                     shutdown_rx,
                 )
             });

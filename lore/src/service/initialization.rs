@@ -11,6 +11,7 @@ use lore_error_set::ForwardAny;
 use lore_error_set::error_set;
 use lore_revision::event::LoreErrorDetail;
 use lore_revision::fs::mount_manager_state::MountManagerState;
+use lore_revision::global::SwfsSettings;
 use lore_revision::global::external_dir::recovery::AtStartFound;
 use lore_revision::global::external_dir::recovery::examine_at_start;
 use lore_revision::global::external_dir::recovery::recover_at_start;
@@ -34,28 +35,19 @@ pub enum ServiceInitializationError {
 /// Seconds after a write that the service's immutable disk stores flush their index.
 const SERVICE_STORE_FLUSH_SECONDS: NonZeroU64 = NonZeroU64::new(30).unwrap();
 
-/// Builds the execution context callback that buffers service-level logs and
-/// errors in `service_state`, so a status report can hand them back later.
+/// Builds the execution context callback that buffers service-level logs in
+/// `service_state`, so a status report can hand them back later.
 fn service_log_callback(service_state: Arc<ServiceStateImpl>) -> LoreEventCallback {
     Some(Box::new(move |event| {
         push_service_log(&service_state, event);
     }))
 }
 
-/// Buffers `event` in `service_state` where it is a log or an error, so a status report can hand
-/// it back later.
+/// Buffers `event` in `service_state` where it is a log, so a status report can hand it back
+/// later.
 pub(crate) fn push_service_log(service_state: &ServiceStateImpl, event: &LoreEvent) {
-    match event {
-        LoreEvent::Log(data) => {
-            service_state.push_log(data.level, data.message.as_str().to_string());
-        }
-        LoreEvent::Error(data) => {
-            service_state.push_log(
-                lore_base::log::LoreLogLevel::Error,
-                data.error_inner.as_str().to_string(),
-            );
-        }
-        _ => {}
+    if let LoreEvent::Log(data) = event {
+        service_state.push_log(data.level, data.message.as_str().to_string());
     }
 }
 
@@ -66,6 +58,7 @@ pub(crate) fn push_service_log(service_state: &ServiceStateImpl, event: &LoreEve
 pub async fn initialize_service(
     globals: LoreGlobalArgs,
     service_state: Arc<ServiceStateImpl>,
+    swfs_settings: Option<SwfsSettings>,
 ) -> Result<bool, ServiceInitializationError> {
     mark_running_as_service();
     lore_revision::store::immutable::set_background_flush_delay(SERVICE_STORE_FLUSH_SECONDS);
@@ -77,7 +70,7 @@ pub async fn initialize_service(
         .scope(execution, async move {
             let background = recover_before_mounting().await;
             let detail = LoreErrorDetail::from_result(
-                &MountManagerState::initialize()
+                &MountManagerState::initialize(swfs_settings)
                     .await
                     .forward_any::<ServiceInitializationError>(
                         "Failed initializing mounted repositories",
@@ -154,32 +147,22 @@ mod tests {
             location: crate::interface::LoreString::default(),
             message: crate::interface::LoreString::from("Test log message"),
         }));
-        callback(&LoreEvent::Error(crate::interface::LoreErrorEventData {
-            error_type: 0,
-            error_inner: crate::interface::LoreString::from("Test error message"),
-        }));
 
         let (messages, dropped) = state.drain_logs();
         assert_eq!(dropped, 0);
-        assert_eq!(messages.len(), 2);
+        assert_eq!(messages.len(), 1);
         assert_eq!(messages[0].level, LoreLogLevel::Info);
         assert_eq!(messages[0].message, "Test log message");
-        assert_eq!(
-            messages[1].level,
-            LoreLogLevel::Error,
-            "An error event is recorded at error level"
-        );
-        assert_eq!(messages[1].message, "Test error message");
     }
 
     #[test]
-    fn the_callback_ignores_events_that_are_not_logs_or_errors() {
+    fn the_callback_ignores_events_that_are_not_logs() {
         let state = Arc::new(ServiceStateImpl::new());
         let callback = service_log_callback(state.clone()).expect("A callback is always built");
 
         callback(&LoreEvent::End(LoreEndEventData::default()));
 
         let (messages, _dropped) = state.drain_logs();
-        assert!(messages.is_empty(), "Only logs and errors are buffered");
+        assert!(messages.is_empty(), "Only logs are buffered");
     }
 }

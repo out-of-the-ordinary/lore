@@ -10,13 +10,11 @@ use serde::Serialize;
 
 use crate::errors::*;
 use crate::event;
-use crate::event::EventError;
 use crate::fs::filesystem_provider::FileInfo;
 use crate::fs::filesystem_provider::InstanceOperation;
 use crate::fs::filesystem_provider::set_file_to_node;
 use crate::fs::filesystem_provider::with_operation;
 use crate::immutable;
-use crate::interface::LoreError;
 use crate::interface::LoreString;
 use crate::lore::Address;
 use crate::lore::Hash;
@@ -90,23 +88,6 @@ pub enum WriteError {
     SharedStoreNotFound,
     TokenNotFound,
     MissingIdentity,
-}
-
-impl EventError for WriteError {
-    fn translated(&self) -> LoreError {
-        match self {
-            WriteError::InvalidArguments(_)
-            | WriteError::InvalidPath(_)
-            | WriteError::InvalidAddress(_) => LoreError::InvalidArguments,
-            WriteError::RevisionNotFound(_) | WriteError::NotFound(_) => LoreError::NotFound,
-            WriteError::FileNotFound(_) => LoreError::FileNotFound,
-            _ => LoreError::Internal,
-        }
-    }
-
-    fn inner(&self) -> String {
-        self.to_string()
-    }
 }
 
 #[derive(Clone, Debug)]
@@ -237,9 +218,10 @@ pub(crate) async fn write_file(
         .forward::<WriteError>("Failed to deserialize state")?;
 
     let Some((node_id, (link_repository, link_state))) = state
-        .find_relative_held_if_present(repository.clone(), ROOT_NODE, relative_path.as_str())
+        .locate_held_node_below_if_present(repository.clone(), ROOT_NODE, relative_path.as_str())
         .await
         .forward_any::<WriteError>("finding the node")?
+        .map(state::HeldNode::into_parts)
     else {
         return Err(FileNotFound {
             resource: relative_path.to_string(),

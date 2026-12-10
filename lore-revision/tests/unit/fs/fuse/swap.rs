@@ -21,6 +21,7 @@ use lore_base::types::Context;
 use lore_base::types::Fragment;
 use lore_base::types::Hash;
 use lore_base::types::Partition;
+use lore_fuse::abi::file::open_flags;
 use lore_fuse::codec::dirent::DirentWriter;
 use lore_fuse::filesystem::Filesystem;
 use lore_fuse::reply::Errno;
@@ -35,7 +36,9 @@ use lore_revision::fs::fuse::deletions::DELETION_LIST;
 use lore_revision::fs::fuse::filesystem::FuseFilesystem;
 use lore_revision::fs::fuse::fragment_cache::FragmentCacheStrategy;
 use lore_revision::fs::fuse::fragment_cache::LeafPolicy;
+use lore_revision::fs::fuse::inode::InodeKind;
 use lore_revision::fs::fuse::inode::ROOT_INO;
+use lore_revision::fs::fuse::inode::listed;
 use lore_revision::fs::fuse::operation::FuseOperation;
 use lore_revision::fs::fuse::swap::NotificationSink;
 use lore_revision::fs::fuse::swap::swap;
@@ -133,10 +136,15 @@ impl Swapping {
         self.instance.repository.clone()
     }
 
-    /// Writes (`Some`) or deletes (`None`) each path, then commits the whole tree.
+    /// Writes (`Some`) or deletes (`None`) each path, makes each path ending in `/` an empty
+    /// directory, then commits the whole tree.
     async fn commit(&self, edits: &[(&str, Option<&[u8]>)]) -> Arc<State> {
         for (name, contents) in edits {
             let full = self.instance.path.join(name);
+            if name.ends_with('/') {
+                std::fs::create_dir_all(&full).expect("empty directory");
+                continue;
+            }
             match contents {
                 Some(contents) => {
                     if let Some(parent) = full.parent() {
@@ -177,6 +185,41 @@ impl Swapping {
         )
         .await
         .expect("swap");
+    }
+
+    /// [`Self::swap_to`], answering each change it reported as `<action> <path>`, sorted.
+    async fn swap_reporting(&self, target: &Arc<State>) -> Vec<String> {
+        use lore_revision::event::LoreEvent;
+        use lore_revision::interface::ExecutionContext;
+        use lore_revision::interface::LoreGlobalArgs;
+        use lore_revision::relay::EventDispatcher;
+
+        let reported = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let execution = Arc::new(ExecutionContext::new_client_with_user_id(
+            LoreGlobalArgs::default(),
+            EventDispatcher::new(Some(Box::new({
+                let reported = reported.clone();
+                move |event: &LoreEvent| {
+                    if let LoreEvent::RevisionSyncFile(file) = event {
+                        reported
+                            .lock()
+                            .expect("the reported files")
+                            .push(format!("{:?} {}", file.action, file.path));
+                    }
+                }
+            }))),
+            "test-user".to_string(),
+        ));
+        LORE_CONTEXT
+            .scope(
+                execution.clone(),
+                self.swap_to(target, Arc::new(RecordingSink::default())),
+            )
+            .await;
+        execution.dispatcher.drain().await;
+        let mut reported = reported.lock().expect("the reported files").clone();
+        reported.sort();
+        reported
     }
 
     async fn lookup(&self, parent: u64, name: &str) -> Result<u64, Errno> {
@@ -253,6 +296,10 @@ async fn swapping(files: &[(&str, &[u8])], work: impl AsyncFnOnce(Swapping)) {
             .await;
             for (name, contents) in files {
                 let full = instance.path.join(name);
+                if name.ends_with('/') {
+                    std::fs::create_dir_all(&full).expect("empty directory");
+                    continue;
+                }
                 if let Some(parent) = full.parent() {
                     std::fs::create_dir_all(parent).expect("parent directory");
                 }
@@ -339,10 +386,10 @@ fn served_as_link(s: &Swapping, ino: u64) -> bool {
         .is_some_and(|entry| entry.kind.is_link())
 }
 
-/// A swap to a revision holding links serves each as a link with its pin, which lists nothing:
-/// one the revision adds, and one in place of a directory. A swap back takes them away and
-/// restores the directory. Each swap orphans the inode the kernel held where a directory turned
-/// into a link or back.
+/// A swap to a revision holding links serves each as a link with its pin, which lists what the
+/// pin holds and nothing of the directory it replaced: one the revision adds, and one in place of a
+/// directory. A swap back takes them away and restores the directory. Each swap orphans the inode
+/// the kernel held where a directory turned into a link or back.
 #[tokio::test]
 async fn a_swap_serves_each_link_the_revision_holds_as_a_link() {
     swapping(
@@ -365,13 +412,14 @@ async fn a_swap_serves_each_link_the_revision_holds_as_a_link() {
                 assert!(node.is_link(), "{name} is served as a link");
                 assert_eq!(node.address.hash, pin, "{name} keeps its pin");
                 let ino = s.lookup(ROOT_INO, name).await.expect(name);
-                for below in ["l.txt", "x.txt"] {
-                    assert_eq!(
-                        s.lookup(ino, below).await,
-                        Err(Errno::ENOENT),
-                        "nothing is served below {name}"
-                    );
-                }
+                s.lookup(ino, "l.txt").await.unwrap_or_else(|errno| {
+                    panic!("the pin's file is served below {name}: {errno:?}")
+                });
+                assert_eq!(
+                    s.lookup(ino, "x.txt").await,
+                    Err(Errno::ENOENT),
+                    "nothing of the directory is served below {name}"
+                );
             }
 
             let link = s.lookup(ROOT_INO, "dir").await.expect("dir");
@@ -455,7 +503,18 @@ async fn mounting(s: &Swapping, linked: RepositoryId, pin: Hash, source: NodeID)
         child: source,
         ..in_memory::link_node("vendor", linked, pin)
     };
-    in_memory::add(&state, writer.clone(), ROOT_NODE, link, "vendor").await;
+    let node = in_memory::add(&state, writer.clone(), ROOT_NODE, link, "vendor").await;
+    state
+        .link_add(
+            writer.clone(),
+            linked,
+            lore_revision::lore::BranchId::default(),
+            pin,
+            node,
+            lore_revision::link::LinkFlags::NoFlags,
+        )
+        .await
+        .expect("registering the link");
     let revision = in_memory::commit(&writer, &state, base, in_memory::branch_id()).await;
     State::deserialize(repository, revision)
         .await
@@ -484,6 +543,301 @@ async fn a_swap_places_the_subtree_a_link_mounts() {
                 "mounting {what}: the subtree it mounts"
             );
         }
+    })
+    .await;
+}
+
+/// What a sync of an ordinary instance from `from` to `to`, two revisions of `s`'s repository,
+/// reports: each change of the diff between them, as `<action> <path>`, sorted.
+async fn reported_by_a_sync(s: &Swapping, from: &Arc<State>, to: &Arc<State>) -> Vec<String> {
+    let changes = state::diff_collect(
+        s.repository(),
+        from.clone(),
+        s.repository(),
+        to.clone(),
+        None,
+        FilterMode::empty(),
+    )
+    .await
+    .expect("the diff");
+    let mut reported: Vec<String> = changes
+        .iter()
+        .map(|change| {
+            let action = lore_revision::interface::LoreFileAction::from(change.action);
+            format!("{action:?} {}", change.path())
+        })
+        .collect();
+    reported.sort();
+    reported
+}
+
+/// A swap moving a served link's pin serves the link at the new pin, with the files the new pin
+/// holds below it and none the old pin alone holds. The inode the kernel held for the link at the
+/// old pin is orphaned. It reports what a sync of an ordinary instance reports: each linked file
+/// that changed, and nothing of the link node.
+#[tokio::test]
+async fn a_swap_moving_a_links_pin_serves_the_link_at_the_new_pin() {
+    swapping(&[("keep.txt", b"k")], async |s: Swapping| {
+        let writer = writer(&s.repository());
+        let linked = RepositoryId::from(uuid::Uuid::now_v7());
+        let first_pin = in_memory::linked_revision_holding(&writer, linked, &["l.txt"]).await;
+        let moved_pin = in_memory::linked_revision_holding(&writer, linked, &["two.txt"]).await;
+        let first = mounting(&s, linked, first_pin, ROOT_NODE).await;
+        let moved = mounting(&s, linked, moved_pin, ROOT_NODE).await;
+
+        s.swap_to(&first, Arc::new(RecordingSink::default())).await;
+        let old = s.lookup(ROOT_INO, "vendor").await.expect("vendor");
+        s.lookup(old, "l.txt")
+            .await
+            .expect("the first pin's file is served");
+        let reported = s.swap_reporting(&moved).await;
+        assert_eq!(
+            reported,
+            reported_by_a_sync(&s, &first, &moved).await,
+            "the swap reports what a sync of an ordinary instance does"
+        );
+        assert_eq!(
+            reported,
+            ["Add vendor/two.txt", "Delete vendor/l.txt"],
+            "each linked file the move changes is reported, and the link node is not"
+        );
+        assert!(
+            s.fs.inodes().get(old).is_some_and(|entry| entry.orphaned),
+            "the inode of the link at the old pin is orphaned"
+        );
+
+        let held = served_node(&s, "vendor").await;
+        assert!(held.is_link(), "vendor is served as a link");
+        assert_eq!(
+            held.address.hash, moved_pin,
+            "vendor is served at the new pin"
+        );
+        let vendor = s.lookup(ROOT_INO, "vendor").await.expect("vendor");
+        s.lookup(vendor, "two.txt")
+            .await
+            .expect("the new pin's file is served");
+        assert_eq!(
+            s.lookup(vendor, "l.txt").await,
+            Err(Errno::ENOENT),
+            "the old pin's file is not"
+        );
+    })
+    .await;
+}
+
+/// A swap moving a served link's pin to a revision whose content is the first pin's reports
+/// nothing, as a sync of an ordinary instance does, and still serves the link at the new pin.
+#[tokio::test]
+async fn a_swap_moving_a_links_pin_to_the_same_content_reports_nothing_and_moves_the_pin() {
+    swapping(&[("keep.txt", b"k")], async |s: Swapping| {
+        let writer = writer(&s.repository());
+        let linked = RepositoryId::from(uuid::Uuid::now_v7());
+        let first_pin = in_memory::linked_revision_holding(&writer, linked, &["l.txt"]).await;
+        let link_context = writer.to_link_context(linked).await;
+        let same = in_memory::revision_state(&link_context, first_pin).await;
+        let moved_pin =
+            in_memory::commit(&link_context, &same, first_pin, in_memory::branch_id()).await;
+        assert_ne!(moved_pin, first_pin);
+        let first = mounting(&s, linked, first_pin, ROOT_NODE).await;
+        let moved = mounting(&s, linked, moved_pin, ROOT_NODE).await;
+
+        s.swap_to(&first, Arc::new(RecordingSink::default())).await;
+        let reported = s.swap_reporting(&moved).await;
+        assert_eq!(
+            reported,
+            reported_by_a_sync(&s, &first, &moved).await,
+            "the swap reports what a sync of an ordinary instance does"
+        );
+        assert!(reported.is_empty(), "nothing is reported: {reported:?}");
+
+        let held = served_node(&s, "vendor").await;
+        assert_eq!(
+            held.address.hash, moved_pin,
+            "vendor is served at the new pin"
+        );
+        let vendor = s.lookup(ROOT_INO, "vendor").await.expect("vendor");
+        s.lookup(vendor, "l.txt")
+            .await
+            .expect("the pin's file is served");
+    })
+    .await;
+}
+
+/// What is served below a link is filtered by the view the mount serves, as below any directory:
+/// a view change after the mount entered the link hides below it what the new view leaves out,
+/// and shows what the new view brings in.
+#[tokio::test]
+async fn a_view_change_after_a_link_is_entered_filters_below_it_by_the_new_view() {
+    for excluding in [true, false] {
+        view_change_below_an_entered_link(excluding).await;
+    }
+}
+
+/// [`a_view_change_after_a_link_is_entered_filters_below_it_by_the_new_view`]: the link entered
+/// under the whole view, then a view leaving out `vendor/Docs/` where `excluding`, and the other
+/// way round where not.
+async fn view_change_below_an_entered_link(excluding: bool) {
+    use crate::helper::in_memory::Linked;
+
+    swapping(&[("keep.txt", b"k")], async |s: Swapping| {
+        let linked = RepositoryId::from(uuid::Uuid::now_v7());
+        let pin = in_memory::linked_revision_storing(
+            &writer(&s.repository()),
+            linked,
+            &[
+                ("Docs/x.txt", Linked::File(b"x")),
+                ("top.txt", Linked::File(b"t")),
+            ],
+        )
+        .await;
+        let target = mounting(&s, linked, pin, ROOT_NODE).await;
+        let narrow = s.viewed(&["vendor/Docs/"]);
+        let (entered_under, changed_to) = match excluding {
+            true => (s.repository(), narrow),
+            false => (narrow, s.repository()),
+        };
+        for (view, shown) in [(entered_under, excluding), (changed_to, !excluding)] {
+            swap(
+                &s.fs,
+                &s.operation,
+                view,
+                target.clone(),
+                Arc::new(RecordingSink::default()),
+            )
+            .await
+            .expect("swap");
+            let vendor = s.lookup(ROOT_INO, "vendor").await.expect("vendor");
+            s.lookup(vendor, "top.txt")
+                .await
+                .expect("the link's file is served");
+            assert_eq!(
+                s.lookup(vendor, "Docs").await.is_ok(),
+                shown,
+                "vendor/Docs is served where the view shows it (excluding: {excluding})"
+            );
+        }
+    })
+    .await;
+}
+
+/// A link whose pinned revision the mount cannot read when it first enters the link, as while the
+/// store fails for a moment, is entered again on the next request, and serves its content once
+/// the pin reads.
+#[tokio::test]
+async fn a_link_the_mount_failed_to_enter_is_entered_again_on_the_next_request() {
+    swapping(&[("keep.txt", b"k")], async |s: Swapping| {
+        let linked = RepositoryId::from(uuid::Uuid::now_v7());
+        let pin = in_memory::linked_revision(&writer(&s.repository()), linked).await;
+        let target = mounting(&s, linked, pin, ROOT_NODE).await;
+        let store = GatedImmutable::new(s.repository().immutable_store());
+        let fs = FuseFilesystem::new(s.through(store.clone()), target, attr_context())
+            .await
+            .expect("provider");
+        // The inode a lookup answers; 0 for a cached negative entry.
+        let lookup = async |parent: u64, name: &str| {
+            fs.lookup_at(&fs.served(), parent, name.as_bytes())
+                .await
+                .map(|entry| entry.ino)
+        };
+        let vendor = lookup(ROOT_INO, "vendor").await.expect("vendor");
+
+        store.failing.store(true, Ordering::SeqCst);
+        let failed = lookup(vendor, "l.txt").await;
+        store.failing.store(false, Ordering::SeqCst);
+        assert_eq!(
+            failed,
+            Err(Errno::ENOENT),
+            "nothing is served below the link while its pin cannot be read, and the kernel caches \
+             no negative entry, so the next lookup reaches the mount"
+        );
+        let served = lookup(vendor, "l.txt").await;
+        assert!(
+            matches!(served, Ok(ino) if ino != 0),
+            "the link's file is served once its pin reads: {served:?}"
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn the_kernel_caches_no_listing_of_a_link_the_mount_has_not_entered() {
+    swapping(&[("keep.txt", b"k")], async |s: Swapping| {
+        let linked = RepositoryId::from(uuid::Uuid::now_v7());
+        let pin = in_memory::linked_revision(&writer(&s.repository()), linked).await;
+        let target = mounting(&s, linked, pin, ROOT_NODE).await;
+        let store = GatedImmutable::new(s.repository().immutable_store());
+        let fs = FuseFilesystem::new(s.through(store.clone()), target, attr_context())
+            .await
+            .expect("provider");
+        let vendor = fs
+            .lookup_at(&fs.served(), ROOT_INO, b"vendor")
+            .await
+            .expect("vendor")
+            .ino;
+        let flags = |ino| fs.opendir(&req(), ino).expect("opendir").flags;
+
+        store.failing.store(true, Ordering::SeqCst);
+        let failed = fs
+            .lookup_at(&fs.served(), vendor, b"l.txt")
+            .await
+            .map(|entry| entry.ino);
+        store.failing.store(false, Ordering::SeqCst);
+        assert!(
+            !matches!(failed, Ok(ino) if ino != 0),
+            "nothing is served below the link while its pin cannot be read: {failed:?}"
+        );
+        assert_eq!(
+            flags(vendor),
+            0,
+            "a link the mount failed to enter is opened uncached, so its next listing reaches the \
+             mount"
+        );
+        fs.lookup_at(&fs.served(), vendor, b"l.txt")
+            .await
+            .expect("the link's file, once its pin reads");
+        assert_eq!(
+            flags(vendor),
+            open_flags::CACHE_DIR | open_flags::KEEP_CACHE,
+            "an entered link is cached as any directory"
+        );
+    })
+    .await;
+}
+
+/// A READDIRPLUS stream of a directory a link serves answers each entry with its attributes and
+/// counts its lookup, as one of a directory of the instance's own tree does.
+#[tokio::test]
+async fn a_readdirplus_stream_below_a_link_answers_its_entries_with_attributes() {
+    swapping(&[("dir/a.txt", b"a")], async |s: Swapping| {
+        let linked = RepositoryId::from(uuid::Uuid::now_v7());
+        let pin = in_memory::linked_revision(&writer(&s.repository()), linked).await;
+        let target = mounting(&s, linked, pin, ROOT_NODE).await;
+        let fs = FuseFilesystem::new(s.repository(), target, attr_context())
+            .await
+            .expect("provider");
+        let mut answered = Vec::new();
+        for dir in ["dir", "vendor"] {
+            let ino = fs
+                .lookup_at(&fs.served(), ROOT_INO, dir.as_bytes())
+                .await
+                .expect(dir)
+                .ino;
+            let fh = fs.opendir(&req(), ino).expect("opendir").fh;
+            let (counted, rows) = plus_rows(&fs, ino, fh, 0).await.expect("readdirplus");
+            let rows: Vec<(String, bool)> = rows
+                .into_iter()
+                .map(|(name, nodeid, _)| (name, nodeid != 0))
+                .collect();
+            answered.push((dir, counted, rows));
+        }
+        assert_eq!(
+            answered,
+            [
+                ("dir", 1, vec![("a.txt".to_string(), true)]),
+                ("vendor", 1, vec![("l.txt".to_string(), true)]),
+            ],
+            "each directory: the lookups counted, and each entry with whether it has an inode"
+        );
     })
     .await;
 }
@@ -7037,5 +7391,618 @@ async fn a_first_publish_onto_a_writable_provider_applies_its_local_changes_and_
             );
         },
     )
+    .await;
+}
+
+/// The names READDIR of `dir` lists past `.` and `..`.
+async fn listed_names(fs: &FuseFilesystem, dir: u64) -> Vec<String> {
+    let fh = fs.opendir(&req(), dir).expect("opendir").fh;
+    let mut buffer = vec![0u8; 64 * 1024];
+    let mut writer = DirentWriter::new(&mut buffer);
+    fs.readdir(&req(), dir, fh, 0, &mut writer)
+        .await
+        .expect("readdir");
+    let used = writer.finish();
+    fs.releasedir(dir, fh);
+    fuse_test_util::dirents(&buffer[..used], false)
+        .filter(|dirent| dirent.name != b"." && dirent.name != b"..")
+        .map(|dirent| String::from_utf8_lossy(dirent.name).into_owned())
+        .collect()
+}
+
+/// Under `**`, `!/a/**/*.bat` and `!/a/b/`, a sync that gives the hidden `a/d` a kept `.bat`
+/// two levels down invalidates the kernel's listing of `a`, whose entries are unchanged, and
+/// READDIR of `a` then lists `a/d`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sync_giving_a_hidden_directory_a_kept_file_invalidates_its_parent() {
+    swapping(
+        &[("a/b/x.txt", b"x"), ("a/d/some.thing", b"s")],
+        async |s: Swapping| {
+            let viewed = s.viewed(&["**", "!/a/**/*.bat", "!/a/b/"]);
+            let fs = FuseFilesystem::new(viewed.clone(), s.first.clone(), attr_context())
+                .await
+                .expect("provider construction");
+            let operation = InstanceOperationImpl::new(
+                StaticDispatchInstanceOperation::Fuse(FuseOperation::new(fs.clone())),
+                true,
+            );
+            let a = fs.lookup(&req(), ROOT_INO, b"a").await.expect("a").ino;
+            assert_eq!(listed_names(&fs, a).await, ["b"]);
+
+            let second = s.commit(&[("a/d/g/h/new.bat", Some(b"n"))]).await;
+            let sink = Arc::new(RecordingSink::default());
+            swap(&fs, &operation, viewed, second, sink.clone())
+                .await
+                .expect("swap");
+
+            assert!(sink.has(&Call::Inode(a)), "{:?}", sink.calls());
+            let mut names = listed_names(&fs, a).await;
+            names.sort();
+            assert_eq!(names, ["b", "d"]);
+        },
+    )
+    .await;
+}
+
+/// Under `**`, `!/a/**/*.bat` and `!/a/b/`, a READDIR stream of `a` served in pages, with a sync
+/// between its pages that changes what the hidden `a/d` holds, moving its address and leaving its
+/// answer as it was: the pages after the sync are served from what the stream read before it, so
+/// OPENDIR of `a` then lets the kernel keep no listing of it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sync_between_the_pages_of_a_stream_keeps_opendir_from_keeping_the_listing() {
+    use lore_revision::fs::fuse::inode::listed;
+
+    let mut files: Vec<(String, &[u8])> = (0..8)
+        .map(|index| (format!("a/k{index}.bat"), &b"k"[..]))
+        .collect();
+    files.push(("a/b/x.txt".to_string(), b"x"));
+    files.push(("a/d/some.thing".to_string(), b"s"));
+    let files: Vec<(&str, &[u8])> = files
+        .iter()
+        .map(|(name, body)| (name.as_str(), *body))
+        .collect();
+    swapping(&files, async |s: Swapping| {
+        let viewed = s.viewed(&["**", "!/a/**/*.bat", "!/a/b/"]);
+        let fs = FuseFilesystem::new(viewed.clone(), s.first.clone(), attr_context())
+            .await
+            .expect("provider construction");
+        let operation = InstanceOperationImpl::new(
+            StaticDispatchInstanceOperation::Fuse(FuseOperation::new(fs.clone())),
+            true,
+        );
+        let a = fs.lookup(&req(), ROOT_INO, b"a").await.expect("a").ino;
+        let fh = fs.opendir(&req(), a).expect("opendir").fh;
+        let page = |offset: u64| {
+            let fs = fs.clone();
+            async move {
+                let mut buffer = vec![0u8; 128];
+                let mut writer = DirentWriter::new(&mut buffer);
+                fs.readdir(&req(), a, fh, offset, &mut writer)
+                    .await
+                    .expect("readdir");
+                let used = writer.finish();
+                fuse_test_util::dirents(&buffer[..used], false)
+                    .map(|dirent| dirent.offset)
+                    .last()
+            }
+        };
+        let resume = page(0).await.expect("the first page lists entries");
+        let bits = fs.inodes().listed(a);
+        assert_eq!(bits & listed::UNRECORDED, 0, "{bits:#b}");
+
+        let second = s.commit(&[("a/d/some.thing", Some(b"changed"))]).await;
+        swap(
+            &fs,
+            &operation,
+            viewed,
+            second,
+            Arc::new(RecordingSink::default()),
+        )
+        .await
+        .expect("swap");
+        let mut offset = resume;
+        while let Some(next) = page(offset).await {
+            offset = next;
+        }
+        fs.releasedir(a, fh);
+
+        let open = fs.opendir(&req(), a).expect("opendir");
+        fs.releasedir(a, open.fh);
+        assert_eq!(
+            open.flags & lore_fuse::abi::file::open_flags::KEEP_CACHE,
+            0,
+            "the kernel lists a again"
+        );
+    })
+    .await;
+}
+
+/// A view change clears what each directory's inode records of the kernel's listing of it: a
+/// listing served with an answer not recorded under the view before no longer keeps OPENDIR from
+/// letting the kernel keep its listing under the view after.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_view_change_clears_what_an_inode_records_of_the_kernel_listing() {
+    swapping(&[("a/b/x.txt", b"x")], async |s: Swapping| {
+        let viewed = s.viewed(&["**", "!/a/**/*.bat"]);
+        let fs = FuseFilesystem::new(viewed.clone(), s.first.clone(), attr_context())
+            .await
+            .expect("provider construction");
+        let operation = InstanceOperationImpl::new(
+            StaticDispatchInstanceOperation::Fuse(FuseOperation::new(fs.clone())),
+            true,
+        );
+        let a = fs.lookup(&req(), ROOT_INO, b"a").await.expect("a").ino;
+        fs.inodes()
+            .set_listed(a, listed::UNDECIDED | listed::UNRECORDED);
+        let keeps = |fs: &FuseFilesystem| {
+            let open = fs.opendir(&req(), a).expect("opendir");
+            fs.releasedir(a, open.fh);
+            open.flags & lore_fuse::abi::file::open_flags::KEEP_CACHE != 0
+        };
+        assert!(!keeps(&fs), "an answer is not recorded");
+
+        swap(
+            &fs,
+            &operation,
+            s.viewed(&[]),
+            s.first.clone(),
+            Arc::new(RecordingSink::default()),
+        )
+        .await
+        .expect("swap to no view");
+        assert!(keeps(&fs), "the view change forgot the unrecorded answer");
+    })
+    .await;
+}
+
+/// [`a_sync_giving_a_hidden_directory_a_kept_file_invalidates_its_parent`] with the provider's
+/// listing of `a` dropped before the sync: the settle finds no listing of `a` and drops the
+/// kernel's, as READDIR served it with `a/d` left to what lies below it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sync_drops_the_kernel_listing_the_provider_dropped() {
+    swapping(
+        &[("a/b/x.txt", b"x"), ("a/d/some.thing", b"s")],
+        async |s: Swapping| {
+            let viewed = s.viewed(&["**", "!/a/**/*.bat", "!/a/b/"]);
+            let fs = FuseFilesystem::new(viewed.clone(), s.first.clone(), attr_context())
+                .await
+                .expect("provider construction");
+            let operation = InstanceOperationImpl::new(
+                StaticDispatchInstanceOperation::Fuse(FuseOperation::new(fs.clone())),
+                true,
+            );
+            let a = fs.lookup(&req(), ROOT_INO, b"a").await.expect("a").ino;
+            assert_eq!(listed_names(&fs, a).await, ["b"]);
+            let a_node = match fs.inodes().get(a).expect("a's inode").kind {
+                InodeKind::Dir { node, .. } => node,
+                _ => panic!("a is a directory"),
+            };
+            fs.served().listings.remove(a_node);
+
+            let second = s.commit(&[("a/d/g/h/new.bat", Some(b"n"))]).await;
+            let sink = Arc::new(RecordingSink::default());
+            swap(&fs, &operation, viewed, second, sink.clone())
+                .await
+                .expect("swap");
+
+            assert!(sink.has(&Call::Inode(a)), "{:?}", sink.calls());
+            let mut names = listed_names(&fs, a).await;
+            names.sort();
+            assert_eq!(names, ["b", "d"]);
+        },
+    )
+    .await;
+}
+
+/// Under `**`, `!/a/**/*.bat` and `!/a/b/`, a sync that changes what the hidden `a/d` holds
+/// rebuilds the listing of `a` with the answer recorded of the unchanged `a/e` kept.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_listing_rebuilt_after_a_sync_keeps_the_answers_of_its_unchanged_rows() {
+    swapping(
+        &[
+            ("a/b/x.txt", b"x"),
+            ("a/d/some.thing", b"s"),
+            ("a/e/other.thing", b"o"),
+        ],
+        async |s: Swapping| {
+            let viewed = s.viewed(&["**", "!/a/**/*.bat", "!/a/b/"]);
+            let fs = FuseFilesystem::new(viewed.clone(), s.first.clone(), attr_context())
+                .await
+                .expect("provider construction");
+            let operation = InstanceOperationImpl::new(
+                StaticDispatchInstanceOperation::Fuse(FuseOperation::new(fs.clone())),
+                true,
+            );
+            let a = fs.lookup(&req(), ROOT_INO, b"a").await.expect("a").ino;
+            assert_eq!(listed_names(&fs, a).await, ["b"]);
+
+            let second = s.commit(&[("a/d/more.thing", Some(b"m"))]).await;
+            swap(
+                &fs,
+                &operation,
+                viewed,
+                second,
+                Arc::new(RecordingSink::default()),
+            )
+            .await
+            .expect("swap");
+
+            let (listing, _) = fs.listing_for(&fs.served(), a).await.expect("listing");
+            let row = |name: &[u8]| listing.find(name).expect("listed");
+            assert_eq!(listing.recorded(row(b"e")), Some(false));
+            assert_eq!(listed_names(&fs, a).await, ["b"]);
+        },
+    )
+    .await;
+}
+
+/// The view the tests of answers a sync settles list under: it excludes what `a` holds and
+/// keeps the `.txt` files below it, so each directory in `a` is created only where it holds one.
+const SETTLED_VIEW: &[&str] = &["/a/*", "!/a/**/*.txt"];
+
+/// The tree the tests of answers a sync settles list under [`SETTLED_VIEW`]: in `a`, `b` and `k`
+/// hold a kept file, `d` and `e` hold only `.thing` files, and `d/f` holds one.
+const SETTLED_FILES: &[(&str, &[u8])] = &[
+    ("a/b/x.txt", b"x"),
+    ("a/d/some.thing", b"s"),
+    ("a/d/f/only.thing", b"o"),
+    ("a/e/other.thing", b"o"),
+    ("a/k/keep.txt", b"k"),
+    ("a/k/other.thing", b"o"),
+];
+
+/// Under [`SETTLED_VIEW`], lists `a` of [`SETTLED_FILES`], syncs to a revision making `edits`, and
+/// checks that the listing of `a` then records `recorded` for the row `row`, with no READDIR
+/// between, and that READDIR lists `listed` there, as a FUSE instance mounted at the new revision
+/// does.
+async fn settles_after_a_sync(
+    edits: &[(&str, Option<&[u8]>)],
+    row: &str,
+    recorded: Option<bool>,
+    listed: &[&str],
+) {
+    settles_after_a_swap(
+        (SETTLED_FILES, SETTLED_VIEW, &["b", "k"]),
+        async |s: &Swapping| s.commit(edits).await,
+        row,
+        recorded,
+        listed,
+    )
+    .await;
+}
+
+/// A tree, the view it is listed under, and what its directory `a` lists then.
+type Settling<'a> = (&'a [(&'a str, &'a [u8])], &'a [&'a str], &'a [&'a str]);
+
+/// [`settles_after_a_sync`] of the tree `files` under the view `view`, where `a` lists `before`,
+/// syncing to the revision `target` makes of the swapping fixture.
+async fn settles_after_a_swap(
+    (files, view, before): Settling<'_>,
+    target: impl AsyncFnOnce(&Swapping) -> Arc<State>,
+    row: &str,
+    recorded: Option<bool>,
+    listed: &[&str],
+) {
+    swapping(files, async |s: Swapping| {
+        let viewed = s.viewed(view);
+        let fs = FuseFilesystem::new(viewed.clone(), s.first.clone(), attr_context())
+            .await
+            .expect("provider construction");
+        let operation = InstanceOperationImpl::new(
+            StaticDispatchInstanceOperation::Fuse(FuseOperation::new(fs.clone())),
+            true,
+        );
+        let a = fs.lookup(&req(), ROOT_INO, b"a").await.expect("a").ino;
+        let mut names = listed_names(&fs, a).await;
+        names.sort();
+        assert_eq!(names, before);
+
+        let second = target(&s).await;
+        swap(
+            &fs,
+            &operation,
+            viewed.clone(),
+            second.clone(),
+            Arc::new(RecordingSink::default()),
+        )
+        .await
+        .expect("swap");
+        let (listing, _) = fs.listing_for(&fs.served(), a).await.expect("listing");
+        let index = listing.find(row.as_bytes()).expect("listed");
+        assert_eq!(listing.recorded(index), recorded, "the answer of {row}");
+
+        let mut names = listed_names(&fs, a).await;
+        names.sort();
+        let fresh = FuseFilesystem::new(viewed, second, attr_context())
+            .await
+            .expect("provider construction");
+        let fresh_a = fresh.lookup(&req(), ROOT_INO, b"a").await.expect("a").ino;
+        let mut mounted = listed_names(&fresh, fresh_a).await;
+        mounted.sort();
+        assert_eq!(names, mounted, "as an instance mounted at the new revision");
+        assert_eq!(names, listed);
+    })
+    .await;
+}
+
+/// A sync adding a file the view excludes below the hidden `a/d` keeps it hidden, settled with no
+/// decision.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sync_below_a_hidden_directory_keeps_it_hidden_undecided() {
+    settles_after_a_sync(
+        &[("a/d/more.thing", Some(b"m"))],
+        "d",
+        Some(false),
+        &["b", "k"],
+    )
+    .await;
+}
+
+/// A sync adding a kept file below the hidden `a/e` shows it, settled with no decision.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sync_adding_a_kept_file_below_a_hidden_directory_shows_it() {
+    settles_after_a_sync(
+        &[("a/e/new.txt", Some(b"n"))],
+        "e",
+        Some(true),
+        &["b", "e", "k"],
+    )
+    .await;
+}
+
+/// A sync removing the last kept file of the shown `a/k` leaves its answer to the next READDIR,
+/// which hides it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sync_removing_the_last_kept_file_of_a_shown_directory_hides_it() {
+    settles_after_a_sync(&[("a/k/keep.txt", None)], "k", None, &["b"]).await;
+}
+
+/// A sync adding a directory below the hidden `a/d` that holds only an excluded file keeps it
+/// hidden, settled with no decision.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sync_adding_a_directory_of_excluded_files_below_a_hidden_directory_keeps_it_hidden() {
+    settles_after_a_sync(
+        &[("a/d/g/new.thing", Some(b"n"))],
+        "d",
+        Some(false),
+        &["b", "k"],
+    )
+    .await;
+}
+
+/// A sync adding an empty directory below the hidden `a/d`, which the view excludes and so
+/// doesn't create, keeps `a/d` hidden, settled with no decision.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sync_adding_an_empty_directory_below_a_hidden_directory_keeps_it_hidden() {
+    settles_after_a_sync(&[("a/d/g/", None)], "d", Some(false), &["b", "k"]).await;
+}
+
+/// A sync moving `a/d/some.thing`, which the view excludes, to the kept `a/e/some.txt` shows the
+/// hidden `a/e` and keeps the hidden `a/d`, which still holds only an excluded file.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sync_moving_a_file_out_of_a_hidden_directory_keeps_it_hidden() {
+    settles_after_a_swap(
+        (SETTLED_FILES, SETTLED_VIEW, &["b", "k"]),
+        async |s: &Swapping| {
+            let instance = &s.instance;
+            let (from, to) = (
+                instance.path.join("a/d/some.thing"),
+                instance.path.join("a/e/some.txt"),
+            );
+            // A fixture edit, outside any repository write.
+            #[allow(clippy::disallowed_methods)]
+            std::fs::rename(&from, &to).expect("the move on disk");
+            lore_revision::file::stage::stage_move(
+                instance.repository.clone(),
+                &instance.write_token,
+                from.to_string_lossy().into_owned(),
+                to.to_string_lossy().into_owned(),
+                lore_revision::stage::StageOptions::default(),
+            )
+            .await
+            .expect("the staged move");
+            crate::helper::test_commit(instance, "move").await
+        },
+        "d",
+        Some(false),
+        &["b", "e", "k"],
+    )
+    .await;
+}
+
+/// [`SETTLED_VIEW`], keeping the directory `a/m/e` too.
+const KEPT_VIEW: &[&str] = &["/a/*", "!/a/**/*.txt", "!/a/m/e/"];
+
+/// [`SETTLED_FILES`] with the directory `a/m/e`, which the repository holds empty and
+/// [`KEPT_VIEW`] keeps, so that `a/m` is listed as its parent.
+const SETTLED_WITH_EMPTY: &[(&str, &[u8])] = &[
+    ("a/b/x.txt", b"x"),
+    ("a/d/some.thing", b"s"),
+    ("a/d/f/only.thing", b"o"),
+    ("a/e/other.thing", b"o"),
+    ("a/k/keep.txt", b"k"),
+    ("a/k/other.thing", b"o"),
+    ("a/m/e/", b""),
+];
+
+/// A sync moving `a/d/some.thing` into `a/m/e`, a directory the view keeps, keeps `a/m` listed,
+/// settled with no decision, as `a/m/e` is created whatever it holds.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sync_moving_a_file_into_a_kept_directory_keeps_its_parent_listed() {
+    settles_after_a_swap(
+        (SETTLED_WITH_EMPTY, KEPT_VIEW, &["b", "k", "m"]),
+        async |s: &Swapping| {
+            let instance = &s.instance;
+            let (from, to) = (
+                instance.path.join("a/d/some.thing"),
+                instance.path.join("a/m/e/some.thing"),
+            );
+            // A fixture edit, outside any repository write.
+            #[allow(clippy::disallowed_methods)]
+            std::fs::rename(&from, &to).expect("the move on disk");
+            lore_revision::file::stage::stage_move(
+                instance.repository.clone(),
+                &instance.write_token,
+                from.to_string_lossy().into_owned(),
+                to.to_string_lossy().into_owned(),
+                lore_revision::stage::StageOptions::default(),
+            )
+            .await
+            .expect("the staged move");
+            crate::helper::test_commit(instance, "move").await
+        },
+        "m",
+        Some(true),
+        &["b", "k", "m"],
+    )
+    .await;
+}
+
+/// A sync adding the empty `a/m/e/f`, which the view excludes, into `a/m/e`, which it keeps,
+/// keeps `a/m` listed, settled with no decision.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sync_adding_an_excluded_directory_into_a_kept_directory_keeps_its_parent_listed() {
+    settles_after_a_swap(
+        (
+            SETTLED_WITH_EMPTY,
+            &[
+                "/a/*",
+                "!/a/**/*.txt",
+                "!/a/m/e/",
+                "/a/m/e/f/",
+                "!/a/m/e/f/**/*.txt",
+            ],
+            &["b", "k", "m"],
+        ),
+        async |s: &Swapping| s.commit(&[("a/m/e/f/", None)]).await,
+        "m",
+        Some(true),
+        &["b", "k", "m"],
+    )
+    .await;
+}
+
+/// A sync emptying `a/d/f`, which the view excludes and so doesn't create empty, keeps the hidden
+/// `a/d` hidden, settled with no decision.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sync_emptying_a_directory_below_a_hidden_directory_keeps_it_hidden() {
+    settles_after_a_sync(&[("a/d/f/only.thing", None)], "d", Some(false), &["b", "k"]).await;
+}
+
+/// A sync moving `a/b/x.txt` to `a/k/x.thing` keeps the answer of `a/k`, which still holds its
+/// kept file, settled with no decision, and leaves `a/b`, which held the moved file, to the next
+/// READDIR, which hides it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sync_moving_a_file_into_a_shown_directory_keeps_its_answer() {
+    settles_after_a_swap(
+        (SETTLED_FILES, SETTLED_VIEW, &["b", "k"]),
+        async |s: &Swapping| {
+            let instance = &s.instance;
+            let (from, to) = (
+                instance.path.join("a/b/x.txt"),
+                instance.path.join("a/k/x.thing"),
+            );
+            // A fixture edit, outside any repository write.
+            #[allow(clippy::disallowed_methods)]
+            std::fs::rename(&from, &to).expect("the move on disk");
+            lore_revision::file::stage::stage_move(
+                instance.repository.clone(),
+                &instance.write_token,
+                from.to_string_lossy().into_owned(),
+                to.to_string_lossy().into_owned(),
+                lore_revision::stage::StageOptions::default(),
+            )
+            .await
+            .expect("the staged move");
+            crate::helper::test_commit(instance, "move").await
+        },
+        "k",
+        Some(true),
+        &["k"],
+    )
+    .await;
+}
+
+/// Under [`SETTLED_VIEW`], the listing of `a` records at its build that `a/g`, an excluded
+/// directory the repository holds empty, isn't created, so READDIR reads the rows it leaves out
+/// from the recorded answers.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_listing_records_an_empty_excluded_directory_at_its_build() {
+    let files: Vec<(&str, &[u8])> = SETTLED_FILES
+        .iter()
+        .copied()
+        .chain([("a/g/", &b""[..])])
+        .collect();
+    swapping(&files, async |s: Swapping| {
+        let viewed = s.viewed(SETTLED_VIEW);
+        let fs = FuseFilesystem::new(viewed, s.first.clone(), attr_context())
+            .await
+            .expect("provider construction");
+        let a = fs.lookup(&req(), ROOT_INO, b"a").await.expect("a").ino;
+        let mut names = listed_names(&fs, a).await;
+        names.sort();
+        assert_eq!(names, ["b", "k"]);
+        let (listing, left_out) = fs.listing_for(&fs.served(), a).await.expect("listing");
+        let g = listing.find(b"g").expect("a/g is listed");
+        assert_eq!(listing.recorded(g), Some(false));
+        assert!(left_out.is_ok_and(|left| left.is_recorded()));
+    })
+    .await;
+}
+
+/// Under [`SETTLED_VIEW`], a sync that changes the hidden `a/d` while `a` isn't listed carries its
+/// answer, and the next sync that settles an answer, here of `a/e`, drops it, though it deletes
+/// `a/d` and so never settles it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sync_settling_answers_drops_those_an_earlier_sync_carried() {
+    swapping(SETTLED_FILES, async |s: Swapping| {
+        let viewed = s.viewed(SETTLED_VIEW);
+        let fs = FuseFilesystem::new(viewed.clone(), s.first.clone(), attr_context())
+            .await
+            .expect("provider construction");
+        let operation = InstanceOperationImpl::new(
+            StaticDispatchInstanceOperation::Fuse(FuseOperation::new(fs.clone())),
+            true,
+        );
+        let a = fs.lookup(&req(), ROOT_INO, b"a").await.expect("a").ino;
+        let mut names = listed_names(&fs, a).await;
+        names.sort();
+        assert_eq!(names, ["b", "k"]);
+        let d = {
+            let (listing, _) = fs.listing_for(&fs.served(), a).await.expect("listing");
+            listing.node_ids[listing.find(b"d").expect("listed")]
+        };
+        let carried = |fs: &FuseFilesystem| fs.served().listings.carried.contains_key(&d);
+
+        let second = s.commit(&[("a/d/more.thing", Some(b"m"))]).await;
+        swap(
+            &fs,
+            &operation,
+            viewed.clone(),
+            second,
+            Arc::new(RecordingSink::default()),
+        )
+        .await
+        .expect("first swap");
+        assert!(carried(&fs), "the first sync carries the answer of a/d");
+
+        // A fixture edit, outside any repository write.
+        #[allow(clippy::disallowed_methods)]
+        std::fs::remove_dir_all(s.instance.path.join("a/d")).expect("remove a/d");
+        let third = s.commit(&[("a/e/more.thing", Some(b"m"))]).await;
+        swap(
+            &fs,
+            &operation,
+            viewed,
+            third,
+            Arc::new(RecordingSink::default()),
+        )
+        .await
+        .expect("second swap");
+        assert!(
+            !carried(&fs),
+            "the second sync drops the answer of the deleted a/d"
+        );
+    })
     .await;
 }

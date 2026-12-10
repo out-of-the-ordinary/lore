@@ -12,7 +12,6 @@ use lore_transport::quic::QuicClientError;
 
 mod integration {
     use std::net::SocketAddr;
-    use std::net::UdpSocket;
     use std::time::Duration;
     use std::time::Instant;
 
@@ -24,7 +23,6 @@ mod integration {
     use lore_server::protocol::client_identify::UserAgentValue;
     use lore_server::protocol::replication_store::get::Get;
     use lore_server::protocol::replication_store::header::ReplicationHeader;
-    use lore_server::quic::quinn::QuinnConfigBuilder;
     use lore_server::quic::quinn::QuinnServer;
     use lore_server::quic::replication_store_service::client::CommandBehavior;
     use lore_server::quic::replication_store_service::client::ReplicationStoreClient;
@@ -44,23 +42,21 @@ mod integration {
     use rand::random;
 
     use super::*;
+    use crate::quic::config_on_loopback_socket;
     use crate::store::test_support::test_store_create;
 
     fn start_test_server(
         immutable_store: std::sync::Arc<dyn lore_storage::ImmutableStore>,
         mutable_store: std::sync::Arc<dyn lore_storage::MutableStore>,
     ) -> (SocketAddr, QuinnServer, ObservedContexts) {
-        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
-        let server_addr = socket.local_addr().unwrap();
-        drop(socket);
+        let (builder, server_addr) = config_on_loopback_socket();
 
         let factory = TestHandlerFactory::new(immutable_store, mutable_store);
         let contexts = factory.observed_contexts();
 
         let (cert_path, key_path, _ca) = server_certs().expect("Bad server cert paths");
         let server = QuinnServer::start(
-            QuinnConfigBuilder::new()
-                .address(server_addr)
+            builder
                 .cert_file(cert_path)
                 .pkey_file(key_path)
                 .stream_handler_factory(Box::new(factory))
@@ -351,7 +347,7 @@ mod integration {
             ))
             .expect("valid settings");
 
-            let client = replicated_client_factory(&settings)
+            let client = replicated_client_factory(&settings, 0)
                 .make_client(None)
                 .await
                 .expect("a client of the replicated store");
@@ -360,6 +356,51 @@ mod integration {
                 client.quic().running_congestion_algorithm().await,
                 Some(CongestionAlgorithm::Bbr)
             );
+        }))
+        .await
+        .expect("Test task failed");
+    }
+
+    struct IgnoredResponses;
+
+    impl lore_transport::quic::response_observer::ResponseObserver for IgnoredResponses {
+        fn observe(
+            &self,
+            _response: &lore_transport::quic::response_observer::ObservedResponse,
+            _connection: &quinn::Connection,
+        ) {
+        }
+    }
+
+    /// A replicated store's client reports its responses from the moment it connects. A
+    /// connection takes one observer, so a second one is refused.
+    #[tokio::test]
+    async fn a_replicated_stores_client_observes_its_responses() {
+        let (immutable_store, mutable_store, execution) =
+            test_store_create().await.expect("Failed to create store");
+
+        lore_spawn!(LORE_CONTEXT.scope(execution.clone(), async move {
+            let (server_addr, _server, _contexts) =
+                start_test_server(immutable_store, mutable_store);
+            let settings: ReplicatedStoreSettings = toml::from_str(&format!(
+                r#"
+                    remote_url = "quic://{server_addr}"
+                    periodic_client_refresh_secs = 300
+
+                    [regenerate_retry]
+                    initial_backoff_ms = 250
+                    max_backoff_ms = 10_000
+                    max_attempts = 5
+                "#
+            ))
+            .expect("valid settings");
+
+            let client = replicated_client_factory(&settings, 1)
+                .make_client(None)
+                .await
+                .expect("a client of the replicated store");
+
+            assert!(!client.observe_responses(std::sync::Arc::new(IgnoredResponses)));
         }))
         .await
         .expect("Test task failed");

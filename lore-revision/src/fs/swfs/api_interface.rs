@@ -3,6 +3,9 @@
 //! The `SwfsInterface` type will always have the same interface, but on other targets it will
 //! return a `SwfsInterfaceError`.
 //! The `swfs_api` module will always contain the C API's types even if the library isn't linked.
+/// Answers to the reads SWFS asks for: compiled where SWFS is, and for the tests of it.
+#[cfg(any(all(windows, target_arch = "x86_64"), feature = "test-util"))]
+mod reads;
 pub mod swfs_api;
 
 use std::ffi::c_int;
@@ -13,9 +16,12 @@ use dashmap::DashSet;
 use lore_base::error::NotSupported;
 use lore_base::log::LoreLogLevel;
 use lore_error_set::error_set;
+#[cfg(feature = "test-util")]
+pub use reads::answer_each;
 use swfs_api::SWFSHandle;
 
 use crate::event::LoreErrorDetail;
+use crate::fs::prefetch::PrefetchTasks;
 use crate::fs::swfs::file::SwfsFileArray;
 use crate::fs::swfs::frozen_files::FrozenFile;
 use crate::fs::swfs::handle_gate::HandleGate;
@@ -25,6 +31,7 @@ use crate::fs::swfs::mount_resources::SwfsExecutionToken;
 use crate::fs::swfs::operation_lock::OperationGuard;
 use crate::fs::swfs::operation_lock::OperationLock;
 use crate::fs::swfs::paths::RelativePathKey;
+use crate::global::SwfsSettings;
 use crate::service_state::ServiceStateImpl;
 
 #[derive(Debug, Clone, Hash, Eq, PartialEq)]
@@ -61,6 +68,9 @@ pub struct SwfsInterface {
     failed_thaw: parking_lot::Mutex<Option<SwfsFileArray>>,
     #[allow(unused)]
     resources: MountResources,
+    /// The background warm-ups running on the mount, which closing it cancels. Here and not in
+    /// the resources, which the futures that mount an instance hold by value.
+    prefetch: PrefetchTasks,
 }
 
 /// The SWFS handle, for one use of it. [`SwfsInterface::close`] waits for the guard to be
@@ -99,6 +109,11 @@ impl SwfsInterface {
         self.operation_lock.acquire().await
     }
 
+    /// The background warm-ups running on the mount.
+    pub fn prefetch_tasks(&self) -> &PrefetchTasks {
+        &self.prefetch
+    }
+
     /// The handle as a key for finding this interface from an SWFS callback. It is never passed
     /// to SWFS, so it stays valid after the mount closes, to remove the entry it keys.
     pub fn lookup_key(&self) -> WrappedHandle {
@@ -111,8 +126,9 @@ impl SwfsInterface {
         error: impl lore_error_set::FfiError + std::fmt::Display + lore_error_set::HasTrace,
     ) {
         let message = LoreErrorDetail::from_error(&error).message_with_trace();
-        // Logged as well as kept for the service's status, as `handle_swfs_error` does: a
-        // `read_file` that fails here is served as zeros.
+        // Logged as well as kept for the service's status, as `handle_swfs_error` does: SWFS fails
+        // the application's read for a `read_file` that fails here, with an I/O error that
+        // doesn't say why.
         crate::lore_error!("SWFS callback failed: {message}");
         ServiceStateImpl::global().push_log(LoreLogLevel::Error, message);
     }
@@ -129,6 +145,7 @@ impl SwfsInterface {
             handle: WrappedHandle::new(std::ptr::null_mut()),
             gate,
             resources,
+            prefetch: PrefetchTasks::default(),
             operation_lock: OperationLock::default(),
             failed_thaw: parking_lot::Mutex::new(None),
         })
@@ -167,8 +184,9 @@ enum Thaw {
 /// in `kept`, with its files, for the next command to finish.
 ///
 /// A `swfsFreeze` or `swfsThaw` that returns `false` leaves `swfsIsFrozen` as it was, then and
-/// afterwards, so the next command finds the mount still frozen. The SWFS team guarantees this,
-/// though `swfs.h` describes a call whose wait ended as queued work that is still done.
+/// afterwards, so the next command finds the mount still frozen: SWFS withdraws the work its wait
+/// didn't see taken (`swfs.h`). A thaw SWFS has begun can't be withdrawn, and is waited for past
+/// [`THAW_WAIT_MS`], to its end.
 #[lore_macro::test_pub]
 #[cfg_attr(not(all(windows, target_arch = "x86_64")), allow(dead_code))]
 fn thaw_or_keep(
@@ -231,7 +249,10 @@ impl SwfsInterface {
     ) -> Result<OperationGuard, SwfsInterfaceError> {
         Err(Self::no_swfs_error())
     }
-    pub fn mount(_resources: MountResources) -> Result<Arc<Self>, SwfsInterfaceError> {
+    pub fn mount(
+        _resources: MountResources,
+        _settings: &SwfsSettings,
+    ) -> Result<Arc<Self>, SwfsInterfaceError> {
         Err(Self::no_swfs_error())
     }
     pub fn frozen_files(&self) -> Result<Vec<FrozenFile>, SwfsInterfaceError> {
@@ -256,6 +277,7 @@ impl SwfsInterface {
 
     /// Close the mount. Does nothing if it is already closed.
     pub fn close(&self) {
+        self.prefetch.stop();
         self.gate.close(|| {});
     }
 
@@ -287,6 +309,7 @@ mod swfs_impl {
     use crate::fs::swfs::api_interface::swfs_api::SWFSFile;
     use crate::fs::swfs::api_interface::swfs_api::SWFSHandle;
     use crate::fs::swfs::api_interface::swfs_api::SWFSInit;
+    use crate::fs::swfs::api_interface::swfs_api::SWFSReadRequest;
     use crate::fs::swfs::api_interface::swfs_api::SWFSResult_Enum;
     use crate::fs::swfs::api_interface::swfs_api::swfs_u16;
     use crate::fs::swfs::api_interface::swfs_api::swfs_u32;
@@ -401,14 +424,18 @@ mod swfs_impl {
             removals: &ThawRemovals,
             operation: OperationGuard,
         ) -> Result<OperationGuard, SwfsWorkError> {
-            let (files, served, named, described) = match self
+            let (files, served, named, directories, described) = match self
                 .describe_written(token, apply_changes, written_paths, removals)
                 .await
             {
-                Ok((files, served, named)) => {
-                    (SwfsFileArray::new(files), Some(served), Some(named), Ok(()))
-                }
-                Err(error) => (SwfsFileArray::empty(), None, None, Err(error)),
+                Ok((files, served, named, directories)) => (
+                    SwfsFileArray::new(files),
+                    Some(served),
+                    Some(named),
+                    directories,
+                    Ok(()),
+                ),
+                Err(error) => (SwfsFileArray::empty(), None, None, None, Err(error)),
             };
             let conflicts = THAW_CONFLICTS.load(Ordering::Acquire);
             let thawed = self
@@ -448,7 +475,12 @@ mod swfs_impl {
                 (Thaw::Thawed, Some(operation)) => {
                     if let Some(served) = served.filter(|_| apply_changes) {
                         self.resources.set_described(served);
-                        self.resources.note_described_unlisted(written_paths);
+                        match &directories {
+                            Some(directories) => {
+                                self.resources.note_described_unlisted_among(directories);
+                            }
+                            None => self.resources.note_described_unlisted(written_paths),
+                        }
                     }
                     Ok(operation)
                 }
@@ -547,8 +579,9 @@ mod swfs_impl {
         /// Reloads the state the mount serves, whatever `apply_changes` is, so the mount serves the
         /// state the operation left, then returns the files a thaw applies for the changes to
         /// `written_paths`, described as that state holds them, none unless `apply_changes`, and
-        /// the tree they are described from, and the paths it names other than as directories. The
-        /// paths in `removals` are named as [`written_files`] names them.
+        /// the tree they are described from, the paths it names other than as directories, and
+        /// the directories holding what was written, `None` where the files were not described.
+        /// The paths in `removals` are named as [`written_files`] names them.
         ///
         /// The modified-file record moves to the state reloaded, rather than being emptied by it,
         /// until the thaw is applied to it ([`ModifiedTree::end_thaw`]).
@@ -559,28 +592,11 @@ mod swfs_impl {
             written_paths: &DashSet<RelativePathKey>,
             removals: &ThawRemovals,
         ) -> Result<DescribedThaw, SwfsWorkError> {
-            let file_time: u64;
-            #[cfg(target_os = "windows")]
-            {
-                let mut windows_file_time = windows_sys::Win32::Foundation::FILETIME::default();
-                unsafe {
-                    windows_sys::Win32::System::SystemInformation::GetSystemTimePreciseAsFileTime(
-                        std::ptr::from_mut(&mut windows_file_time),
-                    );
-                }
-                file_time = ((windows_file_time.dwHighDateTime as u64) << 32)
-                    + windows_file_time.dwLowDateTime as u64;
-            }
-            #[cfg(not(target_os = "windows"))]
-            {
-                file_time = 0;
-            }
-
             self.resources.modified().begin_thaw();
             self.resources.update_state(token).await?;
             let served = self.resources.served_tree();
             if !apply_changes {
-                return Ok((Vec::new(), served, Vec::new()));
+                return Ok((Vec::new(), served, Vec::new(), None));
             }
             // SWFS lists a moved file by its new path, and its origin as a deletion. A thaw naming only
             // the new path commits the add and leaves the origin deleted in SWFS's list, so a path the
@@ -618,25 +634,27 @@ mod swfs_impl {
             }
             let mut files = Vec::new();
             let mut named = Vec::new();
+            let mut directories = None;
             // With no revision there is nothing to describe from: what the operation wrote that
             // no state holds was written to the mount when it finalized (ADR-00033), which is all
             // of it, such as during a clone that tracks no remote branch.
             if served.current().is_some() {
-                named = written_files(
+                let (described, holding) = written_files(
                     &mut files,
                     &served,
                     self.resources.mount_path(),
                     removals,
                     &self.resources.take_removed_below_mounts(),
                     written_paths,
-                    file_time,
                 )
                 .await?;
+                named = described;
+                directories = Some(holding);
             }
             self.resources
                 .list_directories_described_again(written_paths)
                 .await;
-            Ok((files, served, named))
+            Ok((files, served, named, directories))
         }
 
         /// Ends a freeze of the mount of `handle` that no operation holds, applying the files of a
@@ -653,7 +671,34 @@ mod swfs_impl {
             )
         }
 
-        pub fn mount(resources: MountResources) -> Result<Arc<Self>, SwfsInterfaceError> {
+        /// What a mount asks of SWFS as `settings` say, in an `SWFSInit` whose other fields are
+        /// zero, which leaves each of them off.
+        #[lore_macro::test_pub]
+        fn init_of(settings: &SwfsSettings) -> SWFSInit {
+            SWFSInit {
+                num_write_threads: settings.num_write_threads,
+                num_callback_threads: settings.num_callback_threads,
+                read_files: if settings.read_files {
+                    Some(swfs_c_read_files)
+                } else {
+                    None
+                },
+                prefetch_mode: settings.prefetch_mode,
+                prefetch_max_jobs: settings.prefetch_max_jobs,
+                prefetch_spread: c_int::from(settings.prefetch_spread),
+                // `dir_readahead` stays off. With it SWFS asks for listings nobody opened, and the
+                // mount's record of the listings SWFS holds, which says what a thaw describes,
+                // doesn't match what SWFS keeps: a sync that shrinks a file nobody has listed
+                // leaves the file at its old size (`test_swfs_sync_shrinks_a_file_never_listed`).
+                ..unsafe { std::mem::zeroed::<SWFSInit>() }
+            }
+        }
+
+        /// Mounts `resources` through SWFS, asking of it what `settings` say.
+        pub fn mount(
+            resources: MountResources,
+            settings: &SwfsSettings,
+        ) -> Result<Arc<Self>, SwfsInterfaceError> {
             let mut init = SWFSInit {
                 name: resources.name_nul_terminated.as_ptr(),
                 write_dir: resources.write_path_nul_terminated.as_ptr(),
@@ -668,10 +713,7 @@ mod swfs_impl {
                     notify_move: Some(swfs_c_notify_move),
                     notify_delete: Some(swfs_c_notify_delete),
                 },
-                // SWFS takes anything below 1 as 1, writing synchronously; 2 was its default before
-                // it said so.
-                num_write_threads: 2,
-                ..unsafe { std::mem::zeroed::<SWFSInit>() }
+                ..Self::init_of(settings)
             };
 
             unsafe {
@@ -695,6 +737,7 @@ mod swfs_impl {
                 operation_lock: OperationLock::default(),
                 failed_thaw: parking_lot::Mutex::new(None),
                 resources,
+                prefetch: PrefetchTasks::default(),
             });
             Ok(this)
         }
@@ -772,6 +815,8 @@ mod swfs_impl {
         /// end, however long they take, and every caller returns only after it is closed. Must
         /// not be called while holding a [`SwfsHandleGuard`].
         pub fn close(&self) {
+            // A warm-up fetches for a mount that is going away, and holds the interface.
+            self.prefetch.stop();
             self.gate.close(|| {
                 // Paired with the lines around `swfsInit` in `mount`.
                 let handle = self.handle.handle();
@@ -795,32 +840,27 @@ mod swfs_impl {
             read_offset: swfs_u64,
             num_bytes_to_read: swfs_u64,
         ) -> swfs_u64 {
-            self.resources.callbacks().record_read_file();
-            let file = unsafe { &mut *file };
-            let file_name = unsafe { CStr::from_ptr(file.path).to_string_lossy() };
-            let out_buffer = unsafe {
-                &mut *slice_from_raw_parts_mut(out_buffer.cast::<u8>(), num_bytes_to_read as usize)
-            };
-            let read_result = self
-                .resources
+            self.resources
                 .run_in_runtime_with_context(async move |token| {
-                    self.resources
-                        .read_file(
-                            token,
-                            SwfsPath(&file_name),
-                            read_offset as usize..(read_offset + num_bytes_to_read) as usize,
-                            out_buffer,
-                        )
+                    self.answer_read(token, file, out_buffer, read_offset, num_bytes_to_read)
                         .await
+                })
+        }
+
+        /// Answers the batch of `num_requests` reads at `requests` ([`Self::answer_reads`]).
+        fn read_files(&self, requests: *mut SWFSReadRequest, num_requests: swfs_u32) {
+            let requests =
+                unsafe { &mut *slice_from_raw_parts_mut(requests, num_requests as usize) };
+            // Logged outside the mount's context, whose events go to the command that mounted it:
+            // from here the line goes to the log file alone.
+            lore_debug!(
+                "SWFS read_files: {num_requests} reads of {}",
+                self.resources.mount_path_nul_terminated.to_string_lossy()
+            );
+            self.resources
+                .run_in_runtime_with_context(async move |token| {
+                    self.answer_reads(token, requests).await;
                 });
-            let Some((read_count, file_info)) = Self::handle_lore_result(read_result) else {
-                return 0;
-            };
-            file.finfo.time_create = file_info.mtime();
-            file.finfo.time_write = file_info.mtime();
-            file.finfo.size = file_info.size();
-            file.finfo.attrs = 0;
-            read_count as swfs_u64
         }
 
         fn fill_dir_begin(&self, path: *const c_char) {
@@ -946,8 +986,9 @@ mod swfs_impl {
                 error_message.to_string_lossy()
             );
             // Logged as well as kept for the service's status: the status is only read when asked
-            // for, and SWFS serves a read it could not complete as zeros, so this may be the only
-            // trace of a file served wrong.
+            // for, and SWFS fails a read it could not complete with an I/O error that doesn't say
+            // why (`SWFSResult_VirtualFileReadFailed` in `swfs.h`), so this may be the only trace
+            // of the cause.
             crate::lore_error!("{message}");
             if error_code == swfs_api::SWFSResult_Enum_SWFSResult_ThawPathConflict {
                 THAW_CONFLICTS.fetch_add(1, Ordering::AcqRel);
@@ -982,8 +1023,14 @@ mod swfs_impl {
     static THAW_CONFLICTS: AtomicU64 = AtomicU64::new(0);
 
     /// What [`SwfsInterface::describe_written`] gives a thaw: its files, the tree they are described
-    /// from, and the paths it names other than as directories.
-    type DescribedThaw = (Vec<SwfsFile>, Arc<ServedTree>, Vec<RelativePath>);
+    /// from, the paths it names other than as directories, and the directories holding what was
+    /// written ([`written_files`]), `None` where the files were not described.
+    type DescribedThaw = (
+        Vec<SwfsFile>,
+        Arc<ServedTree>,
+        Vec<RelativePath>,
+        Option<Vec<String>>,
+    );
 
     /// The one buffer frozen reads are made in, one read at a time.
     static FROZEN_READ_SERIAL: parking_lot::Mutex<FrozenReadBuffer> =
@@ -1080,6 +1127,7 @@ mod swfs_impl {
 
     handle_redirect!(swfs_c_read_file, read_file, (file: *mut SWFSFile, out_buffer: *mut c_void, read_offset: swfs_u64, num_bytes_to_read: swfs_u64) -> swfs_u64);
 
+    handle_redirect!(swfs_c_read_files, read_files, (requests: *mut SWFSReadRequest, num_requests: swfs_u32));
     handle_redirect!(swfs_c_fill_dir_begin, fill_dir_begin, (path: *const c_char));
     handle_redirect!(swfs_c_notify_write, notify_write, (file: *mut SWFSFile));
     handle_redirect!(swfs_c_notify_create, notify_create, (file: *mut SWFSFile));

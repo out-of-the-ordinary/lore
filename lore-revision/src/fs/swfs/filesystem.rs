@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::path::Path;
@@ -16,9 +18,12 @@ use lore_base::types::Fragment;
 use lore_error_set::ForwardAny;
 use lore_error_set::WrapInternal;
 use lore_error_set::error_set;
+use lore_storage::StoreMatch;
 use lore_storage::WindowRead;
 
+use crate::change::FileAction;
 use crate::change::NodeChange;
+use crate::errors::LocalModifications;
 use crate::filter::Filter;
 use crate::filter::FilterMode;
 use crate::fs::filesystem_provider::CloneAnswer;
@@ -28,11 +33,15 @@ use crate::fs::filesystem_provider::FileInfo;
 use crate::fs::filesystem_provider::FilesystemDiffContext;
 use crate::fs::filesystem_provider::FilesystemProvider;
 use crate::fs::filesystem_provider::FsError;
+use crate::fs::filesystem_provider::HoldOptions;
 use crate::fs::filesystem_provider::InstanceOperation;
 use crate::fs::filesystem_provider::InstanceOperationImpl;
 use crate::fs::filesystem_provider::StaticDispatchInstanceOperation;
+use crate::fs::hold;
 use crate::fs::os::OsFilesystem;
 use crate::fs::os::OsOperation;
+use crate::fs::swfs::across_threads::answered_across_threads;
+use crate::fs::swfs::across_threads::sorted_across_threads;
 use crate::fs::swfs::api_interface::SwfsInterface;
 use crate::fs::swfs::api_interface::swfs_api::SWFSNodeModFlag_Deleted;
 use crate::fs::swfs::callback_counters::CallbackMark;
@@ -52,6 +61,7 @@ use crate::fs::swfs::record_diff;
 use crate::fs::swfs::renamed_at_risk::give_renamed_files_at_risk_bytes_of_their_own;
 use crate::fs::swfs::served_tree::MountChange;
 use crate::fs::swfs::served_tree::Served;
+use crate::fs::swfs::served_tree::ServedCursor;
 use crate::fs::swfs::served_tree::ServedMount;
 use crate::fs::swfs::served_tree::ServedTree;
 use crate::fs::swfs::served_tree::mount_changes;
@@ -69,11 +79,14 @@ use crate::fs::swfs::view::file_not_found;
 use crate::immutable;
 use crate::immutable::stored_content;
 use crate::lore_debug;
+use crate::lore_error;
 use crate::lore_warn;
 use crate::node::INVALID_NODE;
 use crate::node::Node;
+use crate::node::NodeFlags;
 use crate::repository::DOT_LOREIGNORE;
 use crate::repository::RepositoryContext;
+use crate::repository::prefetch::PrefetchPlan;
 use crate::state::ChangeStream;
 use crate::state::FilesystemDiffStats;
 use crate::state::NodeComparison;
@@ -216,8 +229,10 @@ impl SwfsFilesystem {
 
 #[async_trait]
 impl FilesystemProvider for SwfsFilesystem {
-    fn supports_dependency_sync(&self) -> bool {
-        false
+    /// The mount serves the revision the instance stores, so an operation is handed a revision
+    /// to hold, not each of its files ([`SwfsOperation::hold_state`]).
+    fn holds_state(&self) -> bool {
+        true
     }
 
     async fn begin_operation(&self) -> Result<Arc<InstanceOperationImpl>, FsError> {
@@ -243,6 +258,62 @@ impl FilesystemProvider for SwfsFilesystem {
 /// How much of a file [`SwfsOperation::copy_file`] holds at once: the window content is hashed
 /// and chunked in.
 const COPY_WINDOW: usize = 2 * lore_storage::FRAGMENT_SIZE_THRESHOLD;
+
+/// Makes the content at `address` local and returns its size. Fetches only the fragments the
+/// local store lacks ([`immutable::cache_through`]); of those it holds, only fragment lists are
+/// read. Without a cache session the content is read instead, which fails where a fragment can
+/// be had from neither the store nor a remote.
+///
+/// Not an `async fn`, which would hold a second copy of its arguments.
+#[allow(clippy::manual_async_fn)]
+#[lore_macro::test_pub]
+pub(crate) fn cache_contents<'a>(
+    repository: &'a Arc<RepositoryContext>,
+    address: Address,
+) -> impl Future<Output = Result<u64, FsError>> + 'a {
+    async move {
+        if address.is_zero() {
+            return Ok(0);
+        }
+        let Ok((session, permits)) = immutable::cache_session(repository).await else {
+            let options = immutable::read_options_from_repository(repository);
+            let content = immutable::read(repository.clone(), address, None, options)
+                .await
+                .forward_any::<FsError>("reading file contents into the store")?;
+            return Ok(content.len() as u64);
+        };
+        immutable::cache_through(repository.clone(), session, permits, vec![address], true)
+            .await
+            .into_result()
+            .forward_any::<FsError>("caching file contents")?;
+        let held = repository
+            .immutable_store()
+            .get_metadata(repository.id, address)
+            .await
+            .forward_any::<FsError>("reading the size of cached file contents")?;
+        if held.match_made == StoreMatch::MatchNone {
+            return Err(FsError::internal(
+                "the store holds no entry for file contents it cached",
+            ));
+        }
+        Ok(held.fragment.size_content)
+    }
+}
+
+/// Whether `view` excludes each of `paths`, with whether it is a directory, and everything below
+/// it, in their order: what [`MountResources::view_hides`] answers for each under that view.
+#[lore_macro::test_pub]
+async fn view_hides_each(
+    view: Arc<Filter>,
+    paths: Vec<(RelativePath, bool)>,
+) -> Result<Vec<bool>, FsError> {
+    let hidden = answered_across_threads(Arc::new(paths), move |(path, is_directory)| {
+        !path.is_empty() && view.excludes_tree(path, *is_directory, FilterMode::View)
+    })
+    .await
+    .internal("Asking the view of the paths an operation wrote")?;
+    Ok(hidden)
+}
 
 /// SWFS-backed filesystem operation context.
 pub struct SwfsOperation {
@@ -296,12 +367,18 @@ pub struct SwfsOperation {
     revision_diffs: AtomicUsize,
     /// The served trees the operation removed whole, user files included, that the thaw describes
     /// as holding nothing: a link or layer mount path, as `link remove` and `layer remove --purge`
-    /// remove (ADR-00037), or a tree the new revision no longer holds. What SWFS holds of the
-    /// user's below them is deleted once the thaw has dropped the rest.
+    /// remove, dropped in one thaw entry, or a tree the new revision no longer holds. What SWFS
+    /// holds of the user's below them is deleted once the thaw has dropped the rest.
     removed_subtrees: parking_lot::Mutex<Vec<RelativePath>>,
     /// The paths [`InstanceOperation::remove`] removed as intents: each alone, not with what lies
     /// below it, as it would have from disk.
     removed_singly: DashSet<RelativePathKey>,
+    /// The paths a hold noted a change of the revision at ([`Self::hold_state`]). The thaw
+    /// describes each as the revision the instance stores holds it, and nothing of one is ever
+    /// written or removed through the mount: where the instance does not come to store the
+    /// revision the hold was handed, as where the operation fails first, the path is left as the
+    /// mount serves it.
+    held: DashSet<RelativePathKey>,
     /// The paths a commit told the operation it stored, which the thaw names once the commit is
     /// known to have succeeded.
     committed: DashSet<RelativePathKey>,
@@ -317,12 +394,22 @@ pub struct SwfsOperation {
     /// from holds that content, so SWFS and the record drop a file the user changed back
     /// ([`Self::name_unchanged_files`]).
     unchanged: DashMap<RelativePathKey, (Address, u64)>,
+    /// The create and write times SWFS froze for each file the thaw names so that SWFS drops a
+    /// change the revision now holds, a file a commit stored or one found unchanged: the user
+    /// wrote it, so it keeps the time of that write ([`MountResources::keep_times`]).
+    kept_times: DashMap<RelativePathKey, (u64, u64)>,
     /// The directories this operation removed from the mount itself, which the thaw does not name: an
     /// entry naming one reads to SWFS as something that exists.
     removed_on_mount: DashSet<RelativePathKey>,
     /// The removed link and layer mount paths the operation means a directory at, made once the
     /// thaw has dropped what they held.
     recreated_mounts: parking_lot::Mutex<Vec<RelativePath>>,
+    /// Whether the thaw names the root, so SWFS lists it again: the operation was handed a revision
+    /// while the mount served none ([`Self::hold_state`]).
+    relists_root: AtomicBool,
+    /// The background warm-up to start once the thaw has the mount serving the revision the
+    /// operation leaves ([`Self::start_prefetch`]).
+    prefetch: parking_lot::Mutex<Option<PrefetchPlan>>,
     /// What the operation reads and writes on the mount itself, each syscall with a permit from
     /// `mount_io` (ADR-00035).
     os: OsOperation,
@@ -348,9 +435,10 @@ impl Intent {
     }
 }
 
-/// The changes between what `old` and `new` serve: each link or layer whose repository, revision
-/// or source changed, added or removed, reported at the paths it is mounted at, except one the
-/// `view` leaves out, and with `revisions`, the parent's revisions outside every mount. Counts in
+/// The changes between what `old` and `new` serve: each layer whose repository, revision or
+/// source changed, added or removed, reported at the paths it is mounted at, except one the
+/// `view` leaves out, and with `revisions`, the parent's revisions outside every mount. A link is
+/// left out: it is served at the pin the instance stores, and nothing of it is written. Counts in
 /// `revision_diffs` each diff of the parent's revisions.
 async fn served_changes(
     old: &ServedTree,
@@ -401,6 +489,12 @@ async fn served_changes(
             continue;
         }
         let (from, to) = (old.mount_at(path), new.mount_at(path));
+        // A link is served at the pin the instance stores, as every provider that holds its state
+        // serves one: no command writes a link's files, so an operation leaves none of them
+        // unwritten, and there is nothing of the link to keep as the working tree held it.
+        if to.or(from).is_some_and(|mount| mount.repository.is_link()) {
+            continue;
+        }
         // The side with no mount holds nothing there, spelled with the other side's state.
         let side = async |mount: Option<&ServedMount>, other: Option<&ServedMount>| {
             let (spelled_by, source) = match (mount, other) {
@@ -539,45 +633,63 @@ fn mount_holding<'a>(
 }
 
 /// For each directory, the names of its children through which an operation's intents to make
-/// something lie, each with how many: the directories an operation means to create, which the
-/// mount does not hold until the operation finalizes, and what it means to create in each.
+/// something lie: the directories an operation means to create, which the mount does not hold
+/// until the operation finalizes, and what it means to create in each.
 /// Kept beside the intents rather than found by scanning them, which a clone holds one of for
 /// every file it writes.
+///
+/// A name's count is one if an intent makes something at that path, plus the number of names
+/// counted in the directory at that path. So a directory has an entry exactly while an intent
+/// makes something below it, and making or forgetting a path changes the counts of the
+/// directories above it only as far up as a name appears or goes.
 #[derive(Default)]
 struct IntendedChildren(DashMap<RelativePathKey, HashMap<String, usize>>);
 
 impl IntendedChildren {
-    /// Counts an intent to make something at `path` in every directory above it.
+    /// Counts an intent to make something at `path`.
     // The entry's shard lock is held for one count, with no await while it is.
     #[allow(clippy::disallowed_methods)]
     fn add(&self, path: &RelativePath) {
-        let mut directory = RelativePath::default();
-        for name in path.as_str().split('/') {
-            *self
-                .0
-                .entry(RelativePathKey(directory.clone()))
-                .or_default()
-                .entry(name.to_owned())
-                .or_default() += 1;
-            directory = directory.join(name);
+        let mut at = path.clone();
+        while !at.is_empty() {
+            let directory = at.parent_path();
+            let made = {
+                let mut children = self
+                    .0
+                    .entry(RelativePathKey(directory.clone()))
+                    .or_default();
+                let count = children.entry(at.name().to_owned()).or_default();
+                *count += 1;
+                *count == 1
+            };
+            if !made {
+                break;
+            }
+            at = directory;
         }
     }
 
     /// Takes back what [`Self::add`] counted for `path`.
     fn remove(&self, path: &RelativePath) {
-        let mut directory = RelativePath::default();
-        for name in path.as_str().split('/') {
+        let mut at = path.clone();
+        while !at.is_empty() {
+            let directory = at.parent_path();
             let key = RelativePathKey(directory.clone());
+            let mut gone = false;
             if let Some(mut children) = self.0.get_mut(&key)
-                && let Some(count) = children.get_mut(name)
+                && let Some(count) = children.get_mut(at.name())
             {
                 *count -= 1;
                 if *count == 0 {
-                    children.remove(name);
+                    children.remove(at.name());
+                    gone = true;
                 }
             }
+            if !gone {
+                break;
+            }
             self.0.remove_if(&key, |_, children| children.is_empty());
-            directory = directory.join(name);
+            at = directory;
         }
     }
 
@@ -603,7 +715,11 @@ impl IntendedChildren {
 /// rather than found by scanning them, so a listing of a directory the operation removes nothing
 /// in costs nothing in proportion to how much it removes elsewhere.
 #[derive(Default)]
-struct RemovedChildren(DashMap<RelativePathKey, usize>);
+struct RemovedChildren {
+    by_directory: DashMap<RelativePathKey, usize>,
+    /// How many intents to remove something there are, in any directory.
+    removals: AtomicUsize,
+}
 
 impl RemovedChildren {
     /// Counts an intent to remove `path` in the directory holding it.
@@ -611,28 +727,94 @@ impl RemovedChildren {
     #[allow(clippy::disallowed_methods)]
     fn add(&self, path: &RelativePath) {
         *self
-            .0
+            .by_directory
             .entry(RelativePathKey(path.parent_path()))
             .or_default() += 1;
+        self.removals.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Takes back what [`Self::add`] counted for `path`.
     fn remove(&self, path: &RelativePath) {
         let directory = RelativePathKey(path.parent_path());
-        if let Some(mut count) = self.0.get_mut(&directory) {
+        if let Some(mut count) = self.by_directory.get_mut(&directory) {
             *count -= 1;
+            self.removals.fetch_sub(1, Ordering::Relaxed);
         }
-        self.0.remove_if(&directory, |_, count| *count == 0);
+        self.by_directory
+            .remove_if(&directory, |_, count| *count == 0);
+    }
+
+    /// Whether the operation means anything gone at all.
+    fn any(&self) -> bool {
+        self.removals.load(Ordering::Relaxed) != 0
     }
 
     /// Whether the operation means a child of the directory at `path` gone.
     fn removes_in(&self, path: &RelativePath) -> bool {
-        self.0.contains_key(&RelativePathKey(path.clone()))
+        self.by_directory
+            .contains_key(&RelativePathKey(path.clone()))
     }
 
     fn clear(&self) {
-        self.0.clear();
+        self.by_directory.clear();
+        self.removals.store(0, Ordering::Relaxed);
     }
+}
+
+/// The content of the files SWFS holds changed, compared as the operation reads them, for a
+/// hold's check of the local changes it would replace.
+struct RecordedContent<'a> {
+    operation: &'a SwfsOperation,
+    repository: Arc<RepositoryContext>,
+}
+
+impl hold::LocalContent for RecordedContent<'_> {
+    async fn holds_content(
+        &self,
+        path: &RelativePath,
+        address: Address,
+        size: u64,
+        established: &lore_storage::ContentHashes,
+    ) -> Result<bool, FsError> {
+        // A file below a link or layer is compared in the store of the repository serving it.
+        let repository = match self.operation.served_at_begin.resolve(path).await {
+            Ok(Some(Served::Node { repository, .. })) => repository,
+            _ => self.repository.clone(),
+        };
+        let compared = self
+            .operation
+            .file_holds_content(repository, path, 0, address, size, established)
+            .await?;
+        Ok(matches!(compared, NodeComparison::Matches))
+    }
+}
+
+/// The paths `record` holds deleted.
+async fn deleted_in_record(record: &ModifiedTree) -> Result<Vec<RelativePath>, FsError> {
+    let mut deleted = Vec::new();
+    for path in record
+        .paths()
+        .await
+        .forward_any::<FsError>("listing the modified-file record")?
+    {
+        if record
+            .coverage(path.as_str())
+            .await
+            .forward_any::<FsError>("asking the modified-file record")?
+            == Coverage::Deleted
+        {
+            deleted.push(path);
+        }
+    }
+    Ok(deleted)
+}
+
+/// Whether `record` holds a change at `path`, or holds a directory above it added or deleted.
+async fn covered(record: &ModifiedTree, path: &RelativePath) -> Result<bool, FsError> {
+    record
+        .covers(path.as_str())
+        .await
+        .forward_any::<FsError>("asking the modified-file record")
 }
 
 impl SwfsOperation {
@@ -679,12 +861,16 @@ impl SwfsOperation {
             revision_diffs: AtomicUsize::new(0),
             removed_subtrees: Default::default(),
             removed_singly: Default::default(),
+            held: Default::default(),
             committed: Default::default(),
             committed_removed: Default::default(),
             committed_removed_trees: Default::default(),
             unchanged: Default::default(),
+            kept_times: Default::default(),
             removed_on_mount: Default::default(),
             recreated_mounts: Default::default(),
+            relists_root: AtomicBool::new(false),
+            prefetch: parking_lot::Mutex::new(None),
             os,
             mount_io,
         }
@@ -816,7 +1002,8 @@ impl SwfsOperation {
     /// Whether the intent nearest at or above `path` is a removal, whatever the operation wrote
     /// below `path` since.
     fn removal_reaches(&self, path: &RelativePath) -> bool {
-        if self.intents.is_empty() {
+        // No intent is a removal, so none at or above `path` is.
+        if !self.removed_children.any() {
             return false;
         }
         let mut ancestor = path.clone();
@@ -1318,7 +1505,7 @@ impl SwfsOperation {
         if !self.wrote_to_disk(path) {
             // What the mount serves, rather than holds of the operation's own making, is removed
             // as an intent, as `remove_recursive` removes, and so realized when the operation
-            // finalizes or left to the description of a link or layer it lies under (ADR-00037).
+            // finalizes or left to the description of a link or layer it lies under.
             // Removed through the mount now, during the freeze, it is SWFS's own change to a name
             // touched while frozen, which no description in the thaw ending this freeze undoes,
             // hiding a link that comes to serve the name until a later operation's thaw. A
@@ -1386,7 +1573,7 @@ impl SwfsOperation {
         }
         // The links and layers that changed since the mount last described them are described by
         // their mount paths, which refreshes or drops all below them in one entry and keeps the
-        // user's changes there (ADR-00037).
+        // user's changes there, rather than one entry per file the revision holds below it.
         let mut changed_mounts = resources
             .described_tree()
             .map_or_default(|described| mount_changes(&described, &served));
@@ -1396,18 +1583,52 @@ impl SwfsOperation {
             !(matches!(change, MountChange::Removed) && self.view.froze_file_at(mount))
         });
         // Collected first, so no shard guard is held across an await.
-        let mut intents: Vec<(RelativePath, Intent)> = self
+        let intents: Vec<(RelativePath, Intent)> = self
             .intents
             .iter()
             .map(|entry| (entry.key().0.clone(), entry.value().clone()))
             .collect();
-        // Removals last, deepest first, so a directory removed alone is empty by then.
-        intents.sort_by_key(|(path, intent)| match intent {
-            Intent::Removed => (1, std::cmp::Reverse(path.as_str().len())),
-            _ => (0, std::cmp::Reverse(0)),
-        });
-        for (path, intent) in intents {
+        // Removals last, deepest first, so a directory removed alone is empty by then. What the
+        // operation made comes in path order, so each path is resolved from the directory it
+        // shares with the one before it rather than from the root.
+        let intents = sorted_across_threads(
+            intents,
+            |(path, intent), (other_path, other_intent)| match (intent, other_intent) {
+                (Intent::Removed, Intent::Removed) => {
+                    other_path.as_str().len().cmp(&path.as_str().len())
+                }
+                (Intent::Removed, _) => std::cmp::Ordering::Greater,
+                (_, Intent::Removed) => std::cmp::Ordering::Less,
+                _ => path.as_str().cmp(other_path.as_str()),
+            },
+        )
+        .await
+        .internal("Sorting what the operation means its paths to hold")?;
+        // Of every intent, a removal included, whose answer goes unread.
+        let hidden = view_hides_each(
+            resources.served_filter(),
+            intents
+                .iter()
+                .map(|(path, intent)| (path.clone(), matches!(intent, Intent::Directory)))
+                .collect(),
+        )
+        .await?;
+        let mut made_cursor = ServedCursor::new(&served);
+        for ((path, intent), view_hides) in intents.into_iter().zip(hidden) {
+            let held = self.held.contains(&RelativePathKey(path.clone()));
             let description = match intent {
+                // The revision the instance stores still holds the path a hold removed: the
+                // instance did not move to the hold's target, so the path stays as it is served.
+                Intent::Removed
+                    if held
+                        && served
+                            .resolve(&path)
+                            .await
+                            .internal("Finding a path a hold removed")?
+                            .is_some() =>
+                {
+                    Description::Dropped
+                }
                 Intent::Removed => {
                     self.realize_removal(&path, &changed_mounts, &served, state.is_some())
                         .await?
@@ -1423,8 +1644,9 @@ impl SwfsOperation {
                             address,
                         },
                         &changed_mounts,
-                        &served,
+                        &mut made_cursor,
                         state.is_some(),
+                        view_hides,
                     )
                     .await?
                 }
@@ -1433,8 +1655,9 @@ impl SwfsOperation {
                         &path,
                         Made::Directory,
                         &changed_mounts,
-                        &served,
+                        &mut made_cursor,
                         state.is_some(),
+                        view_hides,
                     )
                     .await?
                 }
@@ -1614,16 +1837,19 @@ impl SwfsOperation {
         Ok(())
     }
 
-    /// Realizes on the mount what the operation `made` at `path`, unless `served`, the tree the
-    /// thaw describes from, holds it, with `changed_mounts` the links and layers described by
-    /// their mount paths, and `has_revision` whether there is a current revision to describe from.
+    /// Realizes on the mount what the operation `made` at `path`, unless the tree the thaw
+    /// describes from, which `cursor` resolves paths of, holds it, with `changed_mounts` the links
+    /// and layers described by their mount paths, `has_revision` whether there is a current
+    /// revision to describe from, and `view_hides` whether the view the mount serves under leaves
+    /// `path` out ([`MountResources::view_hides`]).
     async fn realize_made(
         &self,
         path: &RelativePath,
         made: Made,
         changed_mounts: &[(RelativePath, MountChange)],
-        served: &ServedTree,
+        cursor: &mut ServedCursor<'_>,
         has_revision: bool,
+        view_hides: bool,
     ) -> Result<Description, FsError> {
         let resources = self.mount.resources();
         // A directory the operation means at a removed mount path, as removing a link staged for
@@ -1636,10 +1862,11 @@ impl SwfsOperation {
             self.recreated_mounts.lock().push(mount.clone());
             return Ok(Description::Kept);
         }
+        let held_by_hold = self.held.contains(&RelativePathKey(path.clone()));
         // Thaw describes from the served tree, which below a link or layer is the repository
         // mounted there. With no revision it describes nothing.
         let held = if has_revision {
-            served
+            cursor
                 .resolve(path)
                 .await
                 .internal("Finding a written path's node")?
@@ -1656,7 +1883,7 @@ impl SwfsOperation {
         // What is served leaves out what the working tree does not hold, as the view it was
         // loaded with sees it; a widening view is written only after the sync that applies it, so
         // what it brings in goes to the mount (ADR-00034).
-        let holds = holds && !resources.hides(path, directory);
+        let holds = holds && !view_hides && !resources.is_absent(path);
         // What the served tree holds is left to the thaw, a path the user deleted on the mount
         // included: the thaw names the path and every directory leading to it, which brings it
         // back from the source. Written through the mount, it would be a copy SWFS holds as the
@@ -1681,6 +1908,12 @@ impl SwfsOperation {
                     .await;
             }
             return Ok(Description::Kept);
+        }
+        // A change of the revision is described or left alone, never written: a write through the
+        // mount is the user's change as far as SWFS can tell. The served tree does not hold what
+        // a hold noted where the instance did not come to store the hold's target.
+        if held_by_hold {
+            return Ok(Description::Dropped);
         }
         match made {
             Made::Content {
@@ -1730,10 +1963,18 @@ impl SwfsOperation {
                     .internal("Asking the modified-file record")?
                     == Coverage::Changed
             {
+                self.keep_frozen_times(&path);
                 self.touched_nodes.insert(RelativePathKey(path));
             }
         }
         Ok(())
+    }
+
+    /// Notes the times SWFS froze for the file at `path`, for the thaw to keep.
+    fn keep_frozen_times(&self, path: &RelativePath) {
+        if let Some(times) = self.view.frozen_times(path) {
+            self.kept_times.insert(RelativePathKey(path.clone()), times);
+        }
     }
 
     /// Describes each changed mount path in place of the paths below it that SWFS holds no change
@@ -1803,13 +2044,14 @@ impl SwfsOperation {
 
     /// Where the operation moved a link or layer to another revision, or, having said it leaves
     /// changes unwritten ([`Self::leaves_changes_unwritten`]), the instance, keeps what it did not
-    /// write as the working tree held it (ADR-00034, ADR-00037). On a plain filesystem a file an
-    /// operation does not write stays as it is; an SWFS mount serves what the instance now
-    /// stores, so each path the two served trees differ at that the operation left alone, that the
-    /// view includes and that SWFS holds no change to, is kept: a path the old tree served gets
-    /// that content written to the mount, from the repository that served it, and one only the
-    /// new tree serves is recorded as absent and no longer served. Any other operation that moves
-    /// the instance writes every change of the revision, so the revisions are not diffed.
+    /// write as the working tree held it (ADR-00034), across a link or layer's mount as well. On
+    /// a plain filesystem a file an operation does not write stays as it is; an SWFS mount serves
+    /// what the instance now stores, so each path the two served trees differ at that the
+    /// operation left alone, that the view includes and that SWFS holds no change to, is kept: a
+    /// path the old tree served gets that content written to the mount, from the repository that
+    /// served it, and one only the new tree serves is recorded as absent and no longer served. Any
+    /// other operation that moves the instance writes every change of the revision, so the
+    /// revisions are not diffed.
     async fn keep_unwritten_changes(&self) -> Result<(), FsError> {
         let resources = self.mount.resources();
         let old = self.served_at_begin.clone();
@@ -1901,6 +2143,203 @@ impl SwfsOperation {
             self.touched_nodes.remove(&RelativePathKey(path));
         }
         resources.update_absent(&absent, &written);
+        Ok(())
+    }
+
+    /// Whether the operation is handed the revisions of `repository` to hold
+    /// ([`Self::hold_state`]): the instance's own. A layer's repository is realized through the
+    /// operation's writes, as the mount serves a layer from its own repository (ADR-00036). A
+    /// link's is not realized at all: a command changing a link stores the change, and the thaw
+    /// describes the link's mount path, which refreshes or drops what the revision holds below
+    /// it in one thaw entry.
+    #[lore_macro::test_pub]
+    pub(crate) fn holds_revisions_of(&self, repository: &RepositoryContext) -> bool {
+        self.served_at_begin.repository().id == repository.id
+    }
+
+    /// Takes `target`, under `repository`, as the revision the working tree stands at once the
+    /// operation finalizes, its local changes refused, kept, overwritten or reset as `options`
+    /// asks ([`hold`]).
+    ///
+    /// The mount serves the revision the instance stores when the operation thaws, so nothing is
+    /// applied here: the changes from the revision the mount serves to `target` are noted as what
+    /// the operation means each path to hold, as a write of each would note them, and the thaw
+    /// describes them. No content is fetched, and the tree is read only where the two revisions
+    /// differ. A mount that serves no revision names the root alone, which SWFS then lists, and
+    /// each directory below it, when something first opens it.
+    ///
+    /// The local changes are the ones the modified-file record holds, whose State marks them as
+    /// [`hold::check`] reads them.
+    #[lore_macro::test_pub]
+    pub(crate) async fn hold_state(
+        &self,
+        repository: Arc<RepositoryContext>,
+        target: Arc<State>,
+        options: HoldOptions,
+    ) -> Result<(), FsError> {
+        let Some(held) = self
+            .served_at_begin
+            .current()
+            .filter(|held| !held.revision().is_zero())
+        else {
+            if !options.dry_run {
+                self.relists_root.store(true, Ordering::Release);
+            }
+            return Ok(());
+        };
+        let resources = self.mount.resources();
+        let served_filter = resources.served_filter();
+        let same_view = served_filter.view.same_rules(&repository.filter.view);
+        let held_repository = Arc::new(repository.to_filter_context(served_filter));
+        let held = (&held_repository, held);
+        let record = resources.modified().clone();
+        let record_repository = record.repository();
+        let record_state = record.state();
+        let mut paths = hold::Resolver::new((&record_repository, &record_state));
+
+        let mut replaced = BTreeMap::new();
+        let mut read = None;
+        if options.reset_local {
+            let revision = State::deserialize(held_repository.clone(), held.1.revision())
+                .await
+                .forward_any::<FsError>("reading the served revision for a reset")?;
+            let deleted = deleted_in_record(&record).await?;
+            // A directory renamed in case alone keeps the user's spelling: no thaw renames a
+            // directory SWFS holds.
+            hold::add_reset_paths(
+                &mut paths,
+                (&held_repository, &revision),
+                (&repository, &target),
+                &deleted,
+                &mut replaced,
+            )
+            .await
+            .forward_any::<FsError>("listing the local changes a reset discards")?;
+            read = Some(revision);
+        }
+        // The changes of the link nodes themselves are not used: a link is left to the description
+        // of its mount path, as `Self::holds_revisions_of` describes.
+        let (applied, _links, before) =
+            hold::changes(held, (&repository, &target), &replaced, read)
+                .await
+                .forward_any::<FsError>("diffing the served revision against the target")?;
+        let changes = hold::in_view(&repository, &applied);
+        // A view change also carries what enters and leaves the view, which the unfiltered diff
+        // holds nothing of.
+        let shown: Cow<'_, [NodeChange]> = if same_view {
+            Cow::Borrowed(&changes)
+        } else {
+            Cow::Owned(
+                hold::shown_changes(held, (&repository, &target), &before)
+                    .await
+                    .forward_any::<FsError>("diffing what the served and the target views show")?,
+            )
+        };
+        let host = RecordedContent {
+            operation: self,
+            repository: held_repository.clone(),
+        };
+        hold::check((&host, &mut paths), &shown, options).await?;
+        if !options.overwrites_local() && !options.keep_local {
+            self.refuse_to_replace_unrecorded_files(&record, &shown)
+                .await?;
+        }
+        if !options.dry_run {
+            for change in shown.iter() {
+                self.intend_change(change, options.keep_local).await?;
+            }
+        }
+        hold::report(&shown)
+            .await
+            .forward_any::<FsError>("reporting what holding the target changes")
+    }
+
+    /// Refuses `changes`, a hold's, where one places a node at a path holding a file SWFS froze
+    /// that `record` holds no change at, or below such a file. The record leaves out a file the
+    /// ignore rules exclude and the revision does not track, so [`hold::check`], which reads the
+    /// record, finds nothing there, while the thaw naming the path would replace the user's file.
+    async fn refuse_to_replace_unrecorded_files(
+        &self,
+        record: &ModifiedTree,
+        changes: &[NodeChange],
+    ) -> Result<(), FsError> {
+        let mut refused = false;
+        for change in changes {
+            if change.action == FileAction::Delete || change.to.flags.contains(NodeFlags::Link) {
+                continue;
+            }
+            let path = change.path();
+            let frozen = if self.view.froze_file_at(path) {
+                Some(path.clone())
+            } else {
+                self.file_blocking_a_directory_at(&path.parent_path())
+            };
+            if let Some(frozen) = frozen
+                && !covered(record, &frozen).await?
+            {
+                lore_error!("{frozen} has local changes the target revision replaces");
+                refused = true;
+            }
+        }
+        if refused {
+            return Err(LocalModifications.into());
+        }
+        Ok(())
+    }
+
+    /// Notes what `change`, one of a hold's, leaves at its path and at the path it moves from, as
+    /// the removal, the directory or the stored content a write of it through the operation notes.
+    /// With `keep_local`, a path SWFS holds a change at, or below a directory the record holds
+    /// added or deleted, is left as the user has it. A link is left to the description of its
+    /// mount path ([`Self::holds_revisions_of`]).
+    async fn intend_change(&self, change: &NodeChange, keep_local: bool) -> Result<(), FsError> {
+        let removed = match change.action {
+            FileAction::Delete => Some(change.path()),
+            _ => change.move_source(),
+        };
+        if let Some(path) = removed
+            && !change.from.flags.contains(NodeFlags::Link)
+            && !(keep_local && self.swfs_holds_changed(path).await?)
+        {
+            self.held.insert(RelativePathKey(path.clone()));
+            if hold::is_file(&change.from) {
+                // The revision the mount serves holds the file, which the change says.
+                self.remove_found(path, true).await?;
+            } else {
+                let written = self.intend_removal(path);
+                if !written.is_empty() {
+                    Box::pin(self.remove_on_mount(written)).await?;
+                }
+            }
+        }
+        if change.action == FileAction::Delete {
+            return Ok(());
+        }
+        let path = change.path();
+        let side = &change.to;
+        if side.flags.contains(NodeFlags::Link)
+            || (keep_local && self.swfs_holds_changed(path).await?)
+        {
+            return Ok(());
+        }
+        self.held.insert(RelativePathKey(path.clone()));
+        if !hold::is_file(side) {
+            if change.action != FileAction::Keep {
+                self.create_dir_all(path).await?;
+            }
+            return Ok(());
+        }
+        self.refuse_a_directory_over_a_file(&path.parent_path())?;
+        self.forget_written_to_disk(path);
+        self.forget_written(path);
+        self.intend(
+            path,
+            Intent::Content {
+                repository: side.mapping.repository.clone(),
+                address: side.address,
+            },
+        );
+        self.record_written(path);
         Ok(())
     }
 
@@ -2160,12 +2599,16 @@ impl SwfsOperation {
     /// moves the record rather than emptying it, as [`ModifiedTree::begin_thaw`] has begun the
     /// thaw.
     async fn note_held_deleted(&self, removals: &mut ThawRemovals) {
+        let record = self.mount.resources().modified().clone();
+        // A record holding nothing holds nothing deleted.
+        if record.holds_nothing().await {
+            return;
+        }
         let paths: Vec<RelativePath> = self
             .touched_nodes
             .iter()
             .map(|path| path.0.clone())
             .collect();
-        let record = self.mount.resources().modified().clone();
         for path in paths {
             let key = RelativePathKey(path.clone());
             if removals.held_deleted.contains(&key) || removals.committed.contains(&key) {
@@ -2205,11 +2648,30 @@ impl SwfsOperation {
             .iter()
             .map(|path| path.0.clone())
             .collect();
-        for path in touched {
-            if !resources.view_hides(&path, false) {
+        let view = resources.served_filter();
+        let hidden = match view_hides_each(
+            view.clone(),
+            touched.iter().map(|path| (path.clone(), false)).collect(),
+        )
+        .await
+        {
+            Ok(hidden) => hidden,
+            Err(error) => {
+                lore_warn!(
+                    "Asking the view of the paths the thaw describes across tasks failed, \
+                     asking on one task: {error}"
+                );
+                touched
+                    .iter()
+                    .map(|path| resources.view_hides(path, false))
+                    .collect()
+            }
+        };
+        for (path, hidden) in touched.into_iter().zip(hidden) {
+            if !hidden {
                 continue;
             }
-            let directory = !resources.view_hides(&path, true)
+            let directory = !view.excludes_tree(&path, true, FilterMode::View)
                 && served
                     .resolve(&path)
                     .await
@@ -2229,6 +2691,23 @@ impl SwfsOperation {
                 .collect::<Vec<_>>()
         );
         described
+    }
+
+    /// Warms what `plan` names in the background once the operation has ended and the mount
+    /// serves the revision it leaves, which the thaw loads. An operation that fails starts nothing.
+    pub(crate) fn start_prefetch(&self, plan: PrefetchPlan) {
+        *self.prefetch.lock() = Some(plan);
+    }
+
+    /// Starts the warm-up the operation was handed, if any, where the mount has come to serve
+    /// what it leaves, `serving`, and drops it otherwise. Apart from [`Self::finalize`], so that
+    /// its future holds no plan.
+    fn end_prefetch(&self, serving: bool) {
+        if let Some(plan) = self.prefetch.lock().take()
+            && serving
+        {
+            self.mount.start_prefetch(plan);
+        }
     }
 
     /// Realizes what the revision does not hold of the operation's results, then thaws the frozen
@@ -2316,6 +2795,7 @@ impl SwfsOperation {
                 }
             }
             for path in committed {
+                self.keep_frozen_times(&path);
                 self.record_written(&path);
             }
         }
@@ -2331,6 +2811,14 @@ impl SwfsOperation {
         } else {
             0
         };
+        if changes_made && self.relists_root.load(Ordering::Acquire) {
+            self.touched_nodes
+                .insert(RelativePathKey(RelativePath::new()));
+        }
+        // Given to the listings before the thaw asks for them, in place of the last thaw's
+        // whatever this one names.
+        self.mount.resources().keep_times(&self.kept_times);
+        self.kept_times.clear();
         let token = SwfsExecutionToken {};
         let Some(operation) = operation else {
             self.mount.resources().modified().end_thaw(None).await;
@@ -2354,11 +2842,13 @@ impl SwfsOperation {
         // Whatever the outcome, none of these writes are pending any longer.
         self.touched_nodes.clear();
         self.intents.clear();
+        self.held.clear();
         self.intended_children.clear();
         self.removed_children.clear();
         let removed_subtrees = std::mem::take(&mut *self.removed_subtrees.lock());
         let recreated_mounts = std::mem::take(&mut *self.recreated_mounts.lock());
         realized?;
+        self.end_prefetch(succeeded && result.is_ok());
         if result.is_ok() {
             // What the thaw could not remove below a removed mount, as the directories the mount made
             // itself, a removed link's mount path recreated earlier, goes with the mount, unless it
@@ -2591,10 +3081,13 @@ impl InstanceOperation for SwfsOperation {
         };
         let repository = resources.repository();
         let node_at = async |path: &RelativePath| match state
-            .find_node_link(repository.clone(), path.as_str())
+            .locate_node(repository.clone(), path.as_str())
             .await
         {
-            Ok(link) if link.is_valid() => Ok(Some((link.repository, link.node, link.revision))),
+            Ok(found) if found.is_valid() => {
+                let link = found.identity();
+                Ok(Some((link.repository, link.node, link.revision)))
+            }
             Ok(_) | Err(StateError::NodeNotFound(_)) => Ok(None),
             Err(err) => Err(FsError::internal_with_context(
                 err,
@@ -2667,10 +3160,7 @@ impl InstanceOperation for SwfsOperation {
         } else {
             self.refuse_a_directory_over_a_file(&path.parent_path())?;
         }
-        let options = immutable::read_options_from_repository(&repository);
-        immutable::read(repository.clone(), node.address, None, options)
-            .await
-            .internal("Failed to cache file contents")?;
+        cache_contents(&repository, node.address).await?;
 
         if node.is_directory() {
             self.record_written(path);
@@ -2690,7 +3180,6 @@ impl InstanceOperation for SwfsOperation {
         path: &RelativePath,
     ) -> Result<(Fragment, Option<FileInfo>), FsError> {
         self.refuse_a_directory_over_a_file(&path.parent_path())?;
-        let options = immutable::read_options_from_repository(&repository);
         self.intend(
             path,
             Intent::Content {
@@ -2698,20 +3187,22 @@ impl InstanceOperation for SwfsOperation {
                 address,
             },
         );
-        let content = immutable::read(repository, address, None, options)
-            .await
-            .internal("Failed to cache file contents")?;
+        let size_content = cache_contents(&repository, address).await?;
 
         self.record_written(path);
-        // The content was fetched whole into the store, which is what a clone reports
-        // transferring (ADR-00033 writes it to the mount, or SWFS fetches it, from there).
+        // The content is whole in the store, which is what a clone reports transferring
+        // (ADR-00033 writes it to the mount, or SWFS fetches it, from there).
         Ok((
             Fragment {
-                size_content: content.len() as u64,
+                size_content,
                 ..Fragment::default()
             },
             None,
         ))
+    }
+
+    fn stored(&self, path: &RelativePath, _address: Address, _size: u64, _mode: u16, _mtime: u64) {
+        self.committed_path(path);
     }
 
     fn changes_from_filesystem_to_state(
@@ -2934,6 +3425,11 @@ pub mod test_util {
                 .iter()
                 .map(|path| path.as_str().to_owned())
                 .collect()
+        }
+
+        /// Whether the thaw would name the root.
+        pub fn relists_root_for_test(&self) -> bool {
+            self.relists_root.load(Ordering::Acquire)
         }
 
         /// The modified-file record of the mount the operation is on.

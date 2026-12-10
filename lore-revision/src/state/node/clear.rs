@@ -438,6 +438,7 @@ fn walk_stretch(
     one: bool,
     visit: &mut impl FnMut(&Node) -> bool,
 ) -> Stretch {
+    let mut steps = crate::state::step_counting::Steps::walk();
     while let Some(mut child) = at {
         let block_index = NodeBlock::index(child);
         let mut resident: Option<Arc<NodeBlock>> = None;
@@ -461,6 +462,7 @@ fn walk_stretch(
                 hook_walk_changed(state, one);
                 return Stretch::Done(false);
             }
+            steps.step();
             if !visit(node) {
                 return Stretch::Done(false);
             }
@@ -538,18 +540,16 @@ async fn copy_name(spelled: ClearAgainst<'_>, name: &mut Vec<u8>) -> Result<bool
         .state
         .block_with_nametable(spelled.repository.clone(), NodeBlock::index(spelled.node))
         .await?;
-    Ok(
-        block.read_node_and_name(Node::index(spelled.node), |node, held| {
-            name.clear();
-            match held {
-                Ok(held) if !node.is_discarded() => {
-                    name.extend_from_slice(held.as_bytes());
-                    true
-                }
-                _ => false,
+    Ok(block.read_node_and_name(spelled.node, |node, held| {
+        name.clear();
+        match held {
+            Ok(held) if !node.is_discarded() => {
+                name.extend_from_slice(held.as_bytes());
+                true
             }
-        }),
-    )
+            _ => false,
+        }
+    }))
 }
 
 impl Drop for PendingClear<'_> {

@@ -30,11 +30,13 @@ use lore_storage::hash::hash_string;
 use crate::fs::filesystem_provider::setup_test_execution;
 use crate::fs::filesystem_provider::test_store_create;
 use crate::helper::in_memory;
+use crate::helper::in_memory::Linked;
 use crate::helper::in_memory::add;
 use crate::helper::in_memory::branch_id;
 use crate::helper::in_memory::directory;
 use crate::helper::in_memory::link_node;
 use crate::helper::in_memory::linked_revision;
+use crate::helper::in_memory::linked_revision_storing;
 
 fn link(link_repository_id: RepositoryId, link_node_id: NodeID) -> LinkContext {
     LinkContext {
@@ -1222,10 +1224,26 @@ fn first_reach(repository: RepositoryId, pin: Hash, mount_path: &str) -> LinkRea
         repository,
         pin,
         branch: branch_id(),
-        mount_path: mount_path.to_string(),
+        source: LinkSource {
+            revision: pin,
+            node: ROOT_NODE,
+        },
+        place: LinkPlace::Mounted(mount_path.parse().expect("a path")),
         depth: 1,
         leads: true,
     }
+}
+
+/// The places a walk reached `repository` at.
+fn reached_places(reached: &[ReachedRepository], repository: RepositoryId) -> Vec<String> {
+    reached
+        .iter()
+        .find(|linked| linked.repository == repository)
+        .expect("the repository is reached")
+        .reaches
+        .iter()
+        .map(|reach| reach.place.to_string())
+        .collect()
 }
 
 /// A walk reaches a repository through a cycle once, reads each distinct pin of it, and never lists
@@ -1257,16 +1275,95 @@ async fn a_link_walk_reads_each_pin_once_and_skips_the_root() {
 
             let listed: Vec<_> = reached.iter().map(|linked| linked.repository).collect();
             assert_eq!(listed, [a, b]);
-            let a_paths: Vec<_> = reached[0]
-                .reaches
-                .iter()
-                .map(|r| r.mount_path.as_str())
-                .collect();
-            assert_eq!(a_paths, ["a", "a/b/a"]);
+            assert_eq!(reached_places(&reached, a), ["a", "a/b/a"]);
             let a_pins: Vec<_> = reached[0].pins.iter().map(|walked| walked.pin).collect();
             assert_eq!(a_pins, [a_pin, a_unlinked]);
             assert_eq!(reached[0].pins[0].linked, [b]);
             assert_eq!(reached[1].reaches[0].depth, 2);
+        })
+        .await;
+}
+
+/// A walk follows the links of a repository mounted from two of its folders through each mount: a
+/// link inside a mount's folder is reached where that mount holds it, and one outside both at its
+/// path in the repository holding it.
+#[tokio::test]
+async fn a_link_walk_names_nested_links_where_each_mount_holds_them() {
+    LORE_CONTEXT
+        .scope(setup_test_execution(), async {
+            let (immutable_store, mutable_store, _execution) =
+                test_store_create().await.expect("making test stores");
+            let root = Arc::new(RepositoryContext::new_null_context(
+                immutable_store,
+                mutable_store,
+                allow_all_repositories(),
+            ));
+            let [holder, b, c, d] = [1, 2, 3, 4].map(|byte| RepositoryId::from([byte; 16]));
+            let mut entries = Vec::new();
+            for (path, linked) in [("f/b", b), ("g/c", c), ("x/d", d)] {
+                let pin = revision_linking(&root, linked, &[]).await;
+                entries.push((path, Linked::Link(linked, pin)));
+            }
+            let pin = linked_revision_storing(&root, holder, &entries).await;
+            let context = root.to_link_context(holder).await;
+            let state = State::deserialize(context.clone(), pin)
+                .await
+                .expect("reading the holder's revision");
+            let mut first_level = Vec::new();
+            for (mount, folder) in [("m1", "f"), ("m2", "g")] {
+                let source = state
+                    .find_subnode(context.clone(), ROOT_NODE, hash_string(folder))
+                    .await
+                    .expect("finding the mounted folder");
+                first_level.push(LinkReach {
+                    source: LinkSource {
+                        revision: pin,
+                        node: source,
+                    },
+                    ..first_reach(holder, pin, mount)
+                });
+            }
+
+            let reached = collect_with_context(&root, first_level)
+                .await
+                .expect("walking the links");
+
+            assert_eq!(reached_places(&reached, b), ["m1/b"]);
+            assert_eq!(reached_places(&reached, c), ["m2/c"]);
+            assert_eq!(
+                reached_places(&reached, d),
+                [format!("x/d in linked repository {holder}")]
+            );
+        })
+        .await;
+}
+
+/// A walk follows the links of a repository reached at two depths through both places.
+#[tokio::test]
+async fn a_link_walk_follows_a_repository_reached_at_two_depths_through_both() {
+    LORE_CONTEXT
+        .scope(setup_test_execution(), async {
+            let (immutable_store, mutable_store, _execution) =
+                test_store_create().await.expect("making test stores");
+            let root = Arc::new(RepositoryContext::new_null_context(
+                immutable_store,
+                mutable_store,
+                allow_all_repositories(),
+            ));
+            let [a, b, c] = [1, 2, 3].map(|byte| RepositoryId::from([byte; 16]));
+            let c_pin = revision_linking(&root, c, &[]).await;
+            let b_pin = revision_linking(&root, b, &[("c", c, c_pin)]).await;
+            let a_pin = revision_linking(&root, a, &[("b", b, b_pin)]).await;
+
+            let reached = collect_with_context(
+                &root,
+                vec![first_reach(a, a_pin, "a"), first_reach(b, b_pin, "b")],
+            )
+            .await
+            .expect("walking the links");
+
+            assert_eq!(reached_places(&reached, b), ["b", "a/b"]);
+            assert_eq!(reached_places(&reached, c), ["b/c", "a/b/c"]);
         })
         .await;
 }
@@ -1304,6 +1401,96 @@ async fn a_link_walk_stops_at_the_depth_limit() {
         .await;
 }
 
+/// Whether mounting `pin` of `link` below `holders` is refused as a link cycle.
+async fn closes_a_cycle(
+    root: &Arc<RepositoryContext>,
+    link: RepositoryId,
+    pin: Hash,
+    holders: &[RepositoryId],
+) -> bool {
+    let context = root.to_link_context(link).await;
+    let state = State::deserialize(context.clone(), pin)
+        .await
+        .expect("reading the pinned revision");
+    let mount = RelativePath::from_str("mount").expect("a valid path");
+    match refuse_link_cycle(&context, &state, holders, &mount).await {
+        Ok(()) => false,
+        Err(err) => {
+            assert!(err.is_invalid_arguments(), "{err:?}");
+            true
+        }
+    }
+}
+
+/// A revision linking any repository holding the mount, the outermost or the innermost, is
+/// refused, and one linking back only to itself is not.
+#[tokio::test]
+async fn a_link_cycle_is_refused_through_any_holder_of_the_mount() {
+    LORE_CONTEXT
+        .scope(setup_test_execution(), async {
+            let (immutable_store, mutable_store, _execution) =
+                test_store_create().await.expect("making test stores");
+            let root = Arc::new(RepositoryContext::new_null_context(
+                immutable_store,
+                mutable_store,
+                allow_all_repositories(),
+            ));
+            let [outer, inner, linked, other] =
+                [1, 2, 3, 4].map(|byte| RepositoryId::from([byte; 16]));
+            let holders = [outer, inner];
+            let outer_pin = revision_linking(&root, outer, &[]).await;
+            let inner_pin = revision_linking(&root, inner, &[]).await;
+            let linking_outer = revision_linking(&root, linked, &[("o", outer, outer_pin)]).await;
+            let linking_inner = revision_linking(&root, linked, &[("i", inner, inner_pin)]).await;
+            let linked_unlinked = revision_linking(&root, linked, &[]).await;
+            let other_pin = revision_linking(&root, other, &[("l", linked, linked_unlinked)]).await;
+            let linking_a_cycle = revision_linking(&root, linked, &[("o", other, other_pin)]).await;
+
+            assert!(closes_a_cycle(&root, linked, linking_outer, &holders).await);
+            assert!(closes_a_cycle(&root, linked, linking_inner, &holders).await);
+            assert!(!closes_a_cycle(&root, linked, linking_a_cycle, &holders).await);
+        })
+        .await;
+}
+
+/// A holder linked `MAX_LINK_DEPTH` links below the mount is refused, and one a link deeper is not.
+#[tokio::test]
+async fn a_link_cycle_is_refused_up_to_the_depth_limit() {
+    LORE_CONTEXT
+        .scope(setup_test_execution(), async {
+            let (immutable_store, mutable_store, _execution) =
+                test_store_create().await.expect("making test stores");
+            let root = Arc::new(RepositoryContext::new_null_context(
+                immutable_store,
+                mutable_store,
+                allow_all_repositories(),
+            ));
+            let holder = RepositoryId::from([99; 16]);
+            let holder_pin = revision_linking(&root, holder, &[]).await;
+            // The chain of revisions down to the one linking the holder, the deepest last.
+            let chain_to_holder = async |links: usize| {
+                let chain: Vec<RepositoryId> = (1..=links as u8)
+                    .map(|byte| RepositoryId::from([byte; 16]))
+                    .collect();
+                let mut next = (holder, holder_pin);
+                for &repository in chain.iter().rev() {
+                    next = (
+                        repository,
+                        revision_linking(&root, repository, &[("next", next.0, next.1)]).await,
+                    );
+                }
+                next
+            };
+            let limit = lore_revision::state::MAX_LINK_DEPTH;
+
+            let (link, pin) = chain_to_holder(limit).await;
+            assert!(closes_a_cycle(&root, link, pin, &[holder]).await);
+            let (link, pin) = chain_to_holder(limit + 1).await;
+            assert!(!closes_a_cycle(&root, link, pin, &[holder]).await);
+        })
+        .await;
+}
+
 /// A revision of `linked` holding a directory for each of `names`, added in that order.
 async fn revision_with_directories(linked: &Arc<RepositoryContext>, names: &[&str]) -> Hash {
     let state = State::new();
@@ -1320,10 +1507,29 @@ async fn mounting_foo_and_bar(
     linked: &Arc<RepositoryContext>,
     pin: Hash,
 ) -> (Arc<State>, NodeID, NodeID) {
+    mounting(
+        repository,
+        linked,
+        pin,
+        [("a", "foo"), ("b", "bar")],
+        LinkFlags::NoFlags,
+    )
+    .await
+}
+
+/// A State linking `linked` at each of `mounts`, a link's name and the folder it exposes, all of
+/// the revision `pin` with `flags`, with the nodes of the two mounts.
+async fn mounting(
+    repository: &Arc<RepositoryContext>,
+    linked: &Arc<RepositoryContext>,
+    pin: Hash,
+    mounts: [(&str, &str); 2],
+    flags: LinkFlags,
+) -> (Arc<State>, NodeID, NodeID) {
     let pinned = in_memory::revision_state(linked, pin).await;
     let state = State::new();
-    let mut mounts = Vec::new();
-    for (name, source) in [("a", "foo"), ("b", "bar")] {
+    let mut nodes = Vec::new();
+    for (name, source) in mounts {
         let child = node_at(linked, &pinned, source).await;
         let node = add(
             &state,
@@ -1343,13 +1549,139 @@ async fn mounting_foo_and_bar(
                 BranchId::default(),
                 pin,
                 node,
-                LinkFlags::NoFlags,
+                flags,
             )
             .await
             .expect("registering the mount");
-        mounts.push(node);
+        nodes.push(node);
     }
-    (state, mounts[0], mounts[1])
+    (state, nodes[0], nodes[1])
+}
+
+/// One row of a repository left to the user leaves every row of it to the user: the merged branch
+/// moves the pin of both mounts, and this branch remounts `a` at a folder the new pin lacks, so
+/// `a` conflicts, and `b`, which only the merged branch changed, conflicts with it rather than
+/// take a pin `a` does not.
+#[tokio::test]
+async fn a_conflicting_row_leaves_its_sibling_rows_to_the_user() {
+    LORE_CONTEXT
+        .scope(setup_test_execution(), async {
+            let (immutable, mutable, _execution) =
+                test_store_create().await.expect("making test stores");
+            let repository = in_memory::repository(immutable, mutable);
+            let linked = repository
+                .to_link_context(RepositoryId::from(uuid::Uuid::now_v7()))
+                .await;
+            let old = revision_with_directories(&linked, &["foo", "bar", "qux"]).await;
+            let new = revision_with_directories(&linked, &["foo", "bar"]).await;
+            let fixed = LinkFlags::DisableAutoFollow;
+            let (base, _, _) = mounting(
+                &repository,
+                &linked,
+                old,
+                [("a", "foo"), ("b", "bar")],
+                fixed,
+            )
+            .await;
+            let (current, a, b) = mounting(
+                &repository,
+                &linked,
+                old,
+                [("a", "qux"), ("b", "bar")],
+                fixed,
+            )
+            .await;
+            let (incoming, _, _) = mounting(
+                &repository,
+                &linked,
+                new,
+                [("a", "foo"), ("b", "bar")],
+                fixed,
+            )
+            .await;
+
+            let LinkPinClassification { planned, conflicts } = classify_link_pins(
+                repository.clone(),
+                &current,
+                BranchId::default(),
+                &incoming,
+                LinkPinResolution::ThreeWay(base),
+                &[],
+            )
+            .await
+            .expect("classifying the rows");
+
+            assert!(planned.is_empty());
+            let mut rows: Vec<_> = conflicts
+                .iter()
+                .map(|conflict| {
+                    (
+                        conflict.target.local_node,
+                        conflict.target.signature,
+                        conflict.source.signature,
+                    )
+                })
+                .collect();
+            rows.sort();
+            assert_eq!(rows, [(a, old, new), (b, old, new)]);
+        })
+        .await;
+}
+
+/// `a` conflicts, and `b`, which only this branch holds, conflicts with it rather than keep a pin
+/// `a` may leave.
+#[tokio::test]
+async fn a_conflicting_row_leaves_a_sibling_row_only_this_branch_holds_to_the_user() {
+    LORE_CONTEXT
+        .scope(setup_test_execution(), async {
+            let (immutable, mutable, _execution) =
+                test_store_create().await.expect("making test stores");
+            let repository = in_memory::repository(immutable, mutable);
+            let linked = repository
+                .to_link_context(RepositoryId::from(uuid::Uuid::now_v7()))
+                .await;
+            let old = revision_with_directories(&linked, &["foo", "bar", "old"]).await;
+            let mine = revision_with_directories(&linked, &["foo", "bar", "mine"]).await;
+            let theirs = revision_with_directories(&linked, &["foo", "bar"]).await;
+            let fixed = LinkFlags::DisableAutoFollow;
+            let shared = [("a", "foo"), ("c", "bar")];
+            let (base, _, _) = mounting(&repository, &linked, old, shared, fixed).await;
+            let (incoming, _, _) = mounting(&repository, &linked, theirs, shared, fixed).await;
+            let (current, a, b) = mounting(
+                &repository,
+                &linked,
+                mine,
+                [("a", "foo"), ("b", "bar")],
+                fixed,
+            )
+            .await;
+
+            let LinkPinClassification { planned, conflicts } = classify_link_pins(
+                repository.clone(),
+                &current,
+                BranchId::default(),
+                &incoming,
+                LinkPinResolution::ThreeWay(base),
+                &[],
+            )
+            .await
+            .expect("classifying the rows");
+
+            assert!(planned.is_empty());
+            let mut rows: Vec<_> = conflicts
+                .iter()
+                .map(|conflict| {
+                    (
+                        conflict.target.local_node,
+                        conflict.target.signature,
+                        conflict.source.signature,
+                    )
+                })
+                .collect();
+            rows.sort();
+            assert_eq!(rows, [(a, mine, theirs), (b, mine, theirs)]);
+        })
+        .await;
 }
 
 /// Repinning a repository rewrites the row and the node of every mount: a mount whose folder keeps
@@ -1777,7 +2109,7 @@ async fn a_commit_refuses_a_staged_revision_lacking_a_folder_another_mount_expos
 
             for state in [top_level, nested] {
                 let refused =
-                    lore_revision::commit::reject_unmovable_link_mounts(&repository, &state)
+                    lore_revision::commit::reject_unmovable_link_mounts(&repository, &state, None)
                         .await
                         .expect_err("bar is gone from the staged revision");
                 assert!(refused.is_invalid_arguments(), "{refused:?}");

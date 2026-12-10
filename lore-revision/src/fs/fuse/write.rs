@@ -54,7 +54,10 @@ use lore_fuse::reply::OpenReply;
 use lore_fuse::reply::ReadFault;
 use smallvec::SmallVec;
 
+use crate::change::NodeChange;
 use crate::filter::FilterStates;
+use crate::fs::created_directory::created_after;
+use crate::fs::created_directory::effects_below;
 use crate::fs::fuse::FuseProviderError;
 use crate::fs::fuse::attr::host_attr;
 use crate::fs::fuse::attr::served_file_permissions;
@@ -87,6 +90,7 @@ use crate::fs::fuse::served::Served;
 use crate::fs::fuse::spelling::DEFAULT_TIMEOUTS;
 use crate::fs::fuse::view::filter_states_to_u8;
 use crate::fs::fuse::view::view_line;
+use crate::fs::hold;
 use crate::fs::hold::SwapPhase;
 use crate::hash::hash_string;
 use crate::lore_warn;
@@ -1216,7 +1220,7 @@ fn resolved_from_block(
     name: &str,
 ) -> Result<Option<Resolved>, Errno> {
     block
-        .read_node_and_name(Node::index(node_id), |node, held| {
+        .read_node_and_name(node_id, |node, held| {
             if !holds_name(node, dir, hash_string(name)) {
                 return Ok(None);
             }
@@ -2007,12 +2011,14 @@ impl FuseFilesystem {
         }
         self.write_step_allowed(WriteStep::Created);
         self.invalidate_spellings(parent, name_hash, name.as_bytes());
+        self.show_written(parent);
         let inode_kind = match kind {
             LocalKind::File => InodeKind::File {
                 address: Address::default(),
                 size: 0,
                 executable,
                 local: true,
+                source: 0,
             },
             LocalKind::Symlink => InodeKind::Symlink,
             LocalKind::Dir => {
@@ -2029,6 +2035,8 @@ impl FuseFilesystem {
                     node: node_id,
                     local: true,
                     link: false,
+                    entered: false,
+                    source: 0,
                 }
             }
         };
@@ -2249,6 +2257,8 @@ impl FuseFilesystem {
         let local = self.writable()?;
         let kept = match self.inodes().get(ino).ok_or(Errno::ENOENT)?.kind {
             InodeKind::File { local: true, .. } => None,
+            // What a link serves, which no write changes.
+            InodeKind::File { source, .. } if source != 0 => return Err(Errno::EROFS.into()),
             InodeKind::File { size, .. } => Some(truncate_to.map_or(size, |len| len.min(size))),
             InodeKind::Dir { .. } => return Err(Errno::EISDIR.into()),
             InodeKind::Symlink => return Err(Errno::EINVAL.into()),
@@ -2305,8 +2315,11 @@ impl FuseFilesystem {
             let entry = self.inodes().get(ino).ok_or(Errno::ENOENT)?;
             match entry.kind {
                 InodeKind::File { local: true, .. } => return Ok(()),
-                // Its path is gone, and a copy-up has nowhere to go.
-                InodeKind::File { .. } if entry.orphaned => return Err(Errno::EROFS.into()),
+                // Its path is gone, and a copy-up has nowhere to go; what a link serves no write
+                // changes.
+                InodeKind::File { source, .. } if entry.orphaned || source != 0 => {
+                    return Err(Errno::EROFS.into());
+                }
                 InodeKind::File {
                     address,
                     size,
@@ -2501,8 +2514,8 @@ impl FuseFilesystem {
     }
 
     /// SETATTR of inode `ino`: size, mode and times; owner and group only as they are. A
-    /// tracked file is copied up first, a tracked directory takes a new time only, and a link
-    /// takes nothing (`EROFS`).
+    /// tracked file is copied up first, a tracked directory takes a new time only, and a link and
+    /// what it serves take nothing (`EROFS`).
     pub(crate) async fn setattr_node(
         &self,
         ino: u64,
@@ -2510,7 +2523,13 @@ impl FuseFilesystem {
         fetch: bool,
     ) -> Result<AttrReply, ReadFault> {
         let local = self.writable()?;
-        if self.inodes().get(ino).ok_or(Errno::ENOENT)?.kind.is_link() {
+        if self
+            .inodes()
+            .get(ino)
+            .ok_or(Errno::ENOENT)?
+            .kind
+            .is_read_only()
+        {
             return Err(Errno::EROFS.into());
         }
         let valid = attr.valid;
@@ -2727,6 +2746,7 @@ impl FuseFilesystem {
                         self.inodes().orphan(ino);
                         self.invalidate_spellings(parent, hash_string(spelled), spelled.as_bytes());
                         self.touch_dir(parent);
+                        self.show_written(parent);
                         return Ok(());
                     }
                     Ok(false) => self.restore_aside(local, parent, spelled, aside),
@@ -3214,6 +3234,7 @@ impl FuseFilesystem {
         }
         self.invalidate_spellings(from.dir, from_hash, from.name.as_bytes());
         self.invalidate_spellings(to.dir, to_hash, to.name.as_bytes());
+        self.show_written(to.dir);
         // The kernel moves the source's dentry to the name it renamed to, so it caches that
         // spelling with no LOOKUP recording it: a swap removing the name drops it only where it
         // is recorded.
@@ -3560,7 +3581,7 @@ impl FuseFilesystem {
             let Some((_, block)) = &current else {
                 return Err(ReadFault::WouldFetch);
             };
-            let (child, name) = block.node_and_name_ref(Node::index(child_id));
+            let (child, name) = block.node_and_name_ref(child_id);
             if child.parent != node {
                 return Err(ReadFault::WouldFetch);
             }
@@ -3665,6 +3686,48 @@ impl FuseFilesystem {
         let file = self.descriptor(ino)?;
         self.writable()?.pin_file(ino, file);
         Ok(())
+    }
+
+    /// Places `placing` as `name` in directory inode `parent` of the filesystem State: a link
+    /// node of the instance's own tree in place of what stands there, the taking away of the link
+    /// standing there, or a copy of a committed node where nothing stands
+    /// ([`hold::place_link`], [`hold::place_copy`]), serialized with swaps; answers whether the
+    /// State changed. The inode the kernel holds at the name is orphaned, so a lookup finds what
+    /// was placed. A directory inside a link takes nothing: the link's pin serves it.
+    pub(crate) async fn place(
+        &self,
+        parent: u64,
+        name: &str,
+        placing: hold::Placing<'_>,
+    ) -> Result<bool, Errno> {
+        if self
+            .inodes()
+            .get(parent)
+            .is_some_and(|entry| entry.kind.is_read_only())
+        {
+            return Ok(false);
+        }
+        let _swaps = self.swap_plan().lock().await;
+        let (dir, _) = self.dir_node(parent)?;
+        let served = self.served();
+        let held = (&served.repository, &*served.state);
+        let placed = match placing {
+            hold::Placing::Link(link) => hold::place_link(held, dir, name, link).await,
+            hold::Placing::Copy(side) => hold::place_copy(held, dir, name, side).await,
+        }
+        .map_err(|error| {
+            lore_warn!("FUSE placing '{name}' failed: {error}");
+            Errno::EIO
+        })?;
+        if placed {
+            let name_hash = hash_string(name);
+            if let Some(ino) = self.inodes().find_child(parent, name_hash, name) {
+                self.inodes().orphan(ino);
+            }
+            self.invalidate_spellings(parent, name_hash, name.as_bytes());
+            self.touch_dir(parent);
+        }
+        Ok(placed)
     }
 
     /// Drops the kernel's dentries for every other spelling of `name`'s key in `parent`, which
@@ -3884,6 +3947,7 @@ impl FuseFilesystem {
         self.rewrite_deletions((&mut in_revision, &mut in_state), listed, gone)
             .await?;
         self.remove_settled_host_dirs(&current, &settled.cleared);
+        self.relist_committed(&settled.cleared);
         Ok(clean && settled.clean)
     }
 
@@ -4760,22 +4824,30 @@ impl FuseFilesystem {
     /// holding `target`'s content, and where it carries the name `before`, the revision served
     /// before the swap, gives its path, or `target` where `before` lacks it. One that differs
     /// keeps its address and flags, so a diff descends it. The clear is the served State's
-    /// ([`crate::state::ServedNodes::node_clear`]).
+    /// ([`crate::state::ServedNodes::node_clear`]). Settles from `changes`, the swap's, the answer
+    /// recorded of whether a plain instance creates each of them ([`Self::settle_answers`]), and
+    /// answers the parent of each answer changed or forgotten; then, under a view that can leave
+    /// a row to what lies below it, the parent of each directory settled whose answer no listing
+    /// of that parent records, sorted.
     pub(crate) async fn settle_swapped(
         &self,
         current: &Served,
         (target, before): (StateIn<'_>, StateIn<'_>),
-        dirs: Vec<RelativePath>,
-    ) {
+        (dirs, changes): (Vec<RelativePath>, &[NodeChange]),
+    ) -> (Vec<RelativePath>, Vec<RelativePath>) {
         let paths = with_ancestors(dirs);
         if paths.is_empty() {
-            return;
+            return (Vec::new(), Vec::new());
         }
         let mut pass = Box::new(SwapPass {
             in_revision: ChildIndex::new(target),
             in_before: ChildIndex::new(before),
             in_state: ChildIndex::new((&current.state, &current.repository)),
             scratch: ClearScratch::default(),
+            answered: Vec::new(),
+            emptied: Vec::new(),
+            decides: current.decides(),
+            unknown: Vec::new(),
         });
         for (_, dir) in &paths {
             if let Err(error) = self
@@ -4785,6 +4857,68 @@ impl FuseFilesystem {
                 lore_warn!("FUSE settling '{dir}' with a swap failed: {error}");
             }
         }
+        let mut unknown = std::mem::take(&mut pass.unknown);
+        unknown.sort_unstable_by(|a, b| a.as_str().cmp(b.as_str()));
+        unknown.dedup();
+        if pass.answered.is_empty() {
+            return (Vec::new(), unknown);
+        }
+        // Boxed: it runs once a swap, only where a listing records an answer, and inline it
+        // would grow the future of every swap's settle.
+        let answers: crate::BoxFuture<'_, _> =
+            Box::pin(self.settle_answers(current, changes, &mut pass));
+        (answers.await, unknown)
+    }
+
+    /// Drops the answers an earlier sync carried
+    /// ([`crate::fs::fuse::listing_cache::ListingCache::drop_carried`]), then settles the answer
+    /// recorded of each directory `pass` found answered from `changes` and the directories it found
+    /// emptied alone ([`created_after`]), each change below such a directory read once against the
+    /// view ([`effects_below`]), held against the address the directory has once settled, and
+    /// answers the parent of each answer it changed or forgot. Reads the record of each such
+    /// directory again, and nothing below it. The cold path of a swap's settle, taken only where a
+    /// listing records an answer.
+    async fn settle_answers(
+        &self,
+        current: &Served,
+        changes: &[NodeChange],
+        pass: &mut SwapPass<'_, '_, '_>,
+    ) -> Vec<RelativePath> {
+        current.listings.drop_carried();
+        let emptied = std::mem::take(&mut pass.emptied);
+        let below = {
+            let mut dirs: Vec<&str> = pass
+                .answered
+                .iter()
+                .map(|answered| answered.dir.as_str())
+                .collect();
+            dirs.sort_unstable();
+            effects_below(&current.repository.filter, changes, &emptied, &dirs)
+        };
+        let mut inside = String::new();
+        let mut parents = Vec::new();
+        for answered in std::mem::take(&mut pass.answered) {
+            inside.clear();
+            inside.push_str(answered.dir.as_str());
+            inside.push('/');
+            let first = below.partition_point(|(path, _)| path.as_str() < inside.as_str());
+            let effects = below[first..]
+                .iter()
+                .take_while(|(path, _)| path.as_str().starts_with(inside.as_str()))
+                .map(|(_, effect)| *effect);
+            let created = created_after(answered.was, effects);
+            let (created, address) = match pass.in_state.record(&answered.dir).await {
+                Ok(Some((_, record))) => (created, record.address),
+                _ => (None, Address::default()),
+            };
+            current
+                .listings
+                .settle_answer(answered.key, address, created);
+            if created != Some(answered.was) {
+                parents.push(answered.dir.parent_path());
+            }
+        }
+        parents
     }
 
     /// [`Self::settle_swapped`] of one directory, `dir`.
@@ -4796,19 +4930,42 @@ impl FuseFilesystem {
         pass: &mut SwapPass<'_, '_, '_>,
         dir: &RelativePath,
     ) -> Result<(), FuseProviderError> {
+        let decides = pass.decides;
         // What the settle reads of each record, copied out: no record is held across a lookup.
         let (found, own, hash) = match pass.in_state.record(dir).await? {
-            Some((node, record)) if record.is_directory() => (
-                FoundDir::of(node, &record, (0, 0)),
-                (record.parent, record.name_hash),
-                record.address.hash,
-            ),
+            Some((node, record)) if record.is_directory() => {
+                if decides {
+                    match current
+                        .listings
+                        .answer(record.parent, node, record.name_hash)
+                    {
+                        Some(Some(was)) => pass.answered.push(Answered {
+                            dir: dir.clone(),
+                            key: (record.parent, node, record.name_hash),
+                            was,
+                        }),
+                        Some(None) if !dir.is_empty() => {
+                            pass.unknown.push(dir.parent_path());
+                        }
+                        _ => {}
+                    }
+                }
+                (
+                    FoundDir::of(node, &record, (0, 0)),
+                    (record.parent, record.name_hash),
+                    record.address.hash,
+                )
+            }
             _ => return Ok(()),
         };
         let wanted_id = match pass.in_revision.record(dir).await? {
-            Some((wanted_id, wanted))
-                if wanted.is_directory() && (found.dirty || wanted.address.hash != hash) =>
-            {
+            Some((wanted_id, wanted)) if wanted.is_directory() => {
+                if decides && wanted.child().is_none() {
+                    pass.emptied.push(dir.clone());
+                }
+                if !(found.dirty || wanted.address.hash != hash) {
+                    return Ok(());
+                }
                 wanted_id
             }
             _ => return Ok(()),
@@ -5001,6 +5158,25 @@ struct SwapPass<'t, 'b, 's> {
     in_before: ChildIndex<'b>,
     in_state: ChildIndex<'s>,
     scratch: ClearScratch,
+    /// The directories settled whose parent's listing records an answer of whether a plain
+    /// instance creates them.
+    answered: Vec<Answered>,
+    /// The directories settled that the revision holds empty.
+    emptied: Vec<RelativePath>,
+    /// Whether the view can leave a row to what lies below it
+    /// ([`crate::filter::Filter::view_leaves_below`]).
+    decides: bool,
+    /// The parents of the directories settled whose answer no listing of that parent records,
+    /// where `decides`.
+    unknown: Vec<RelativePath>,
+}
+
+/// A directory a swap settles, at `dir`, whose answer `was` of whether a plain instance creates
+/// it the listing of its parent records, keyed by parent, node and name hash.
+struct Answered {
+    dir: RelativePath,
+    key: (NodeID, NodeID, u64),
+    was: bool,
 }
 
 /// What [`FuseFilesystem::settle_directories`] made of the directories it visited.
@@ -5407,6 +5583,7 @@ fn committed_kind(stored: &StoredContent) -> InodeKind {
         size: stored.size,
         executable: stored.mode & NodeFileMode::Executable == NodeFileMode::Executable,
         local: false,
+        source: 0,
     }
 }
 

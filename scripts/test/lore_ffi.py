@@ -15,6 +15,7 @@ Run as a script, this module is the driver a test invokes as a subprocess:
     python lore_ffi.py service-stop <library-path>
     python lore_ffi.py service-status <library-path>
     python lore_ffi.py repository-delete <library-path> <repository-path> <repository-url>
+    python lore_ffi.py repository-rename <library-path> <repository-path> <repository-url> <name>
     python lore_ffi.py revision-sync <library-path> <repository-path> <view-file>
     python lore_ffi.py revision-bisect <library-path> <repository-path> <start> <end> <keep-store-alive-seconds>
     python lore_ffi.py file-audit <library-path> <repository-path> <path>
@@ -111,6 +112,7 @@ class LoreGlobalArgs(Structure):
         ("search_nearest", c_uint8),
         ("no_gc", c_uint8),
         ("in_memory", c_uint8),
+        ("no_background_flush", c_uint8),
         ("file_count_limit", c_uint64),
         ("file_size_limit", c_uint64),
         ("compress_task_limit", c_uint64),
@@ -121,10 +123,12 @@ class LoreGlobalArgs(Structure):
         ("identity_token", LoreString),
         ("access_token", LoreString),
         ("stats", c_uint32),
+        ("cancel_token", c_uint32),
         ("event_interval_ms", c_uint64),
         ("auth_mode", c_int),
         ("trust_remote", c_uint8),
         ("fast_flush", c_uint8),
+        ("no_block", c_uint8),
     ]
 
 
@@ -186,6 +190,13 @@ class LoreRepositoryDeleteArgs(Structure):
     """`lore_repository_delete_args_t`."""
 
     _fields_ = [("repository_url", LoreString)]
+
+
+class LoreRepositoryRenameArgs(Structure):
+    """`lore_repository_rename_args_t`. `repository_url` empty renames the
+    repository of the instance at the call's repository path."""
+
+    _fields_ = [("repository_url", LoreString), ("name", LoreString)]
 
 
 class LoreRevisionSyncArgs(Structure):
@@ -340,6 +351,7 @@ MIRRORED_STRUCTS = [
     ("lore_service_stop_args_t", LoreServiceStopArgs),
     ("lore_service_status_args_t", LoreServiceStatusArgs),
     ("lore_repository_delete_args_t", LoreRepositoryDeleteArgs),
+    ("lore_repository_rename_args_t", LoreRepositoryRenameArgs),
     ("lore_revision_sync_args_t", LoreRevisionSyncArgs),
     ("lore_revision_bisect_args_t", LoreRevisionBisectArgs),
     ("lore_trace_location_array_t", LoreTraceLocationArray),
@@ -386,10 +398,10 @@ def header_struct_fields(struct_name: str) -> list[str]:
 def header_enum_value(enum_name: str, enumerator: str) -> int:
     """The value of `enumerator` in `enum_name` as `lore.h` declares it.
 
-    The event tags are not exported as constants and carry no explicit values,
-    so a tag's value is its position in the enum — which moves whenever a tag is
-    added ahead of it. Reading it from the header is what keeps a driver reading
-    the member the library actually wrote.
+    The event tags are not exported as constants, and most carry no explicit
+    value, so a tag's value follows from its position in the enum. Reading it
+    from the header is what keeps a driver reading the member the library
+    actually wrote.
     """
     header = HEADER_PATH.read_text()
     body = re.search(rf"enum {enum_name} \{{(.*?)\n\}}", header, re.S)
@@ -431,6 +443,12 @@ class LoreLibrary:
 
     def __init__(self, library_path: str | Path):
         self._lib = ctypes.CDLL(str(library_path))
+        self._lib.lore_cancel_token_create.restype = c_uint32
+        self._lib.lore_cancel_token_create.argtypes = []
+        self._lib.lore_cancel.restype = None
+        self._lib.lore_cancel.argtypes = [c_uint32]
+        self._lib.lore_cancel_token_destroy.restype = None
+        self._lib.lore_cancel_token_destroy.argtypes = [c_uint32]
         self._lib.lore_auth_user_info.restype = c_int32
         self._lib.lore_auth_user_info.argtypes = [
             POINTER(LoreGlobalArgs),
@@ -465,6 +483,12 @@ class LoreLibrary:
         self._lib.lore_repository_delete.argtypes = [
             POINTER(LoreGlobalArgs),
             POINTER(LoreRepositoryDeleteArgs),
+            LoreEventCallbackConfig,
+        ]
+        self._lib.lore_repository_rename.restype = c_int32
+        self._lib.lore_repository_rename.argtypes = [
+            POINTER(LoreGlobalArgs),
+            POINTER(LoreRepositoryRenameArgs),
             LoreEventCallbackConfig,
         ]
         self._lib.lore_revision_sync.restype = c_int32
@@ -556,16 +580,31 @@ class LoreLibrary:
             LoreEventCallbackConfig(0, None),
         )
 
-    def service_status(self) -> int:
-        """Call `lore_service_status`, returning its FFI code.
+    def service_status(self, cancel_token: int = 0) -> int:
+        """Call `lore_service_status`, carrying `cancel_token`, returning its FFI
+        code.
         `0` whether or not one is running: nothing listening is an answer to
         what was asked rather than a failure to reach anything.
         """
+        globals_args = LoreGlobalArgs()
+        globals_args.cancel_token = cancel_token
         return self._lib.lore_service_status(
-            ctypes.byref(LoreGlobalArgs()),
+            ctypes.byref(globals_args),
             ctypes.byref(LoreServiceStatusArgs()),
             LoreEventCallbackConfig(0, None),
         )
+
+    def cancel_token_create(self) -> int:
+        """Call `lore_cancel_token_create`, returning the token."""
+        return self._lib.lore_cancel_token_create()
+
+    def cancel(self, token: int) -> None:
+        """Call `lore_cancel` with `token`."""
+        self._lib.lore_cancel(token)
+
+    def cancel_token_destroy(self, token: int) -> None:
+        """Call `lore_cancel_token_destroy` with `token`."""
+        self._lib.lore_cancel_token_destroy(token)
 
     def repository_delete(self, repository_path: str, repository_url: str) -> int:
         """Call `lore_repository_delete` for `repository_url`, returning its FFI
@@ -580,6 +619,31 @@ class LoreLibrary:
         args = LoreRepositoryDeleteArgs(LoreString(url_bytes, len(url_bytes)))
 
         return self._lib.lore_repository_delete(
+            ctypes.byref(globals_args),
+            ctypes.byref(args),
+            LoreEventCallbackConfig(0, None),
+        )
+
+    def repository_rename(
+        self, repository_path: str, repository_url: str, name: str
+    ) -> int:
+        """Call `lore_repository_rename` for `repository_url`, empty for the
+        repository of the instance at `repository_path`, returning its FFI
+        code."""
+        # Encoded buffers must outlive the call; keep references on the stack.
+        path_bytes = repository_path.encode()
+        url_bytes = repository_url.encode()
+        name_bytes = name.encode()
+
+        globals_args = LoreGlobalArgs()
+        globals_args.repository_path = LoreString(path_bytes, len(path_bytes))
+
+        args = LoreRepositoryRenameArgs(
+            LoreString(url_bytes, len(url_bytes)),
+            LoreString(name_bytes, len(name_bytes)),
+        )
+
+        return self._lib.lore_repository_rename(
             ctypes.byref(globals_args),
             ctypes.byref(args),
             LoreEventCallbackConfig(0, None),
@@ -750,6 +814,7 @@ USAGE = """usage:
   lore_ffi.py service-status <library-path>
   lore_ffi.py revision-sync <library-path> <repository-path> <view-file>
   lore_ffi.py repository-delete <library-path> <repository-path> <repository-url>
+  lore_ffi.py repository-rename <library-path> <repository-path> <repository-url> <name>
   lore_ffi.py revision-sync <library-path> <repository-path> <view-file>
   lore_ffi.py revision-bisect <library-path> <repository-path> <start> <end> <keep-store-alive-seconds>
   lore_ffi.py file-audit <library-path> <repository-path> <path>
@@ -774,6 +839,16 @@ def main(argv: list[str]) -> int:
         case ["repository-delete", library_path, repository_path, repository_url]:
             return LoreLibrary(library_path).repository_delete(
                 repository_path, repository_url
+            )
+        case [
+            "repository-rename",
+            library_path,
+            repository_path,
+            repository_url,
+            name,
+        ]:
+            return LoreLibrary(library_path).repository_rename(
+                repository_path, repository_url, name
             )
         case ["revision-sync", library_path, repository_path, view]:
             return LoreLibrary(library_path).revision_sync(repository_path, view)

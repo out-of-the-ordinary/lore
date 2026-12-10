@@ -61,7 +61,6 @@ use crate::repository::load_repository_config_from_dot_dir;
 use crate::repository::read_id_from_file;
 use crate::state::State;
 use crate::state::StateError;
-use crate::state::file_modified_time;
 use crate::util::path::RelativePath;
 
 pub const WRITE_DIRECTORY: &str = "write";
@@ -153,8 +152,8 @@ pub struct MountResources {
     internal_state: RwLock<InternalState>,
     /// What the mount last described to SWFS: the tree loaded when it was mounted, then the one
     /// each thaw that applied changes described. Links and layers that differ from it are
-    /// described by their mount paths (ADR-00037), whatever moved them in between, such as a
-    /// commit inside a link, which moves its pin without a thaw.
+    /// described by their mount paths, whatever moved them in between, such as a commit inside a
+    /// link, which moves its pin without a thaw.
     described: RwLock<Option<Arc<ServedTree>>>,
     /// The files SWFS has reported as modified. Fed by the `notify_*` callbacks.
     modified: Arc<ModifiedTree>,
@@ -183,6 +182,9 @@ pub struct MountResources {
     /// The directories a thaw described something in while SWFS had not listed them, as lowercase
     /// paths, until SWFS lists them. See [`Self::list_directories_described_again`].
     described_unlisted: DashSet<String>,
+    /// The create and write times SWFS reported for the files the last thaw named to have SWFS
+    /// drop a change the revision now holds, by lowercase path. See [`Self::keep_times`].
+    kept_times: dashmap::DashMap<String, (u64, u64)>,
     /// Paths below a changed link or layer mount that an operation removed, which the next thaw
     /// describes as holding nothing although the state it loads still serves them: the operation
     /// realizes the change before the state that holds it is stored.
@@ -342,6 +344,7 @@ impl MountResources {
             absent: AbsentPaths::load(repository.clone()).await,
             listed: DashSet::new(),
             described_unlisted: DashSet::new(),
+            kept_times: dashmap::DashMap::new(),
             removed_below_mounts: DashSet::new(),
             repository,
             config: config.clone(),
@@ -465,7 +468,7 @@ impl MountResources {
             .flatten()
             .filter(|staged| Some(*staged) != current_revision);
         if let Some(current_revision) = current_revision {
-            self.modified.observe_revision(current_revision).await;
+            self.modified.observe_revision(current_revision);
         }
         let deserialize = |revision: Option<Hash>, failure: &'static str| async move {
             match revision {
@@ -579,6 +582,10 @@ impl MountResources {
     /// directory that cannot be listed, such as one an earlier thaw described as removed, is left
     /// alone.
     pub async fn list_directories_described_again(&self, written: &DashSet<RelativePathKey>) {
+        // Only a directory an earlier thaw described unlisted is listed.
+        if self.described_unlisted.is_empty() {
+            return;
+        }
         for directory in self.unlisted_directories(written) {
             if !self
                 .described_unlisted
@@ -598,9 +605,6 @@ impl MountResources {
         }
     }
 
-    /// Notes each directory holding one of `written` that SWFS has not listed, which a later thaw
-    /// describing something in it again lists first ([`Self::list_directories_described_again`]).
-    /// Called after a thaw that described `written`.
     /// Notes that the thaw ending the operation describes `path` as holding nothing.
     pub fn note_removed_below_mount(&self, path: RelativePath) {
         self.removed_below_mounts.insert(path.as_str().to_owned());
@@ -618,6 +622,40 @@ impl MountResources {
         taken
     }
 
+    /// Takes the create and write times SWFS reported for each file the thaw about to be made
+    /// names so that SWFS drops a change the revision now holds: a file a commit stored, or one
+    /// the user changed back. Listings give them back from then on, in place of the times the
+    /// thaw before this one kept.
+    ///
+    /// SWFS gives a file the client gives no time the time of the thaw that names it, which
+    /// suits a file whose content the thaw changes, and would make a file the user wrote look
+    /// written again by the commit that stored it. SWFS reads a file's time from the listing
+    /// the thaw brings, not from the thaw's entry, and may ask for that listing later, so the
+    /// times are kept until the next thaw. They are not kept across a remount: SWFS holds the
+    /// time it was given, and a listing that gives none leaves it.
+    pub fn keep_times(&self, times: &dashmap::DashMap<RelativePathKey, (u64, u64)>) {
+        self.kept_times.clear();
+        for entry in times {
+            self.kept_times
+                .insert(entry.key().0.as_lowercase_str().to_owned(), *entry.value());
+        }
+    }
+
+    /// Notes each of `directories` that SWFS has not listed, as [`Self::note_described_unlisted`]
+    /// does for the directories of the written paths. `directories` is every directory holding a
+    /// written path or leading to one.
+    pub fn note_described_unlisted_among(&self, directories: &[String]) {
+        for directory in directories {
+            let lowercase = directory.to_ascii_lowercase();
+            if !self.listed.contains(&lowercase) {
+                self.described_unlisted.insert(lowercase);
+            }
+        }
+    }
+
+    /// Notes each directory holding one of `written` that SWFS has not listed, which a later thaw
+    /// describing something in it again lists first ([`Self::list_directories_described_again`]).
+    /// Called after a thaw that described `written`.
     pub fn note_described_unlisted(&self, written: &DashSet<RelativePathKey>) {
         for directory in self.unlisted_directories(written) {
             self.described_unlisted
@@ -628,25 +666,32 @@ impl MountResources {
     /// The directories holding one of `written` that SWFS has not listed since the mount,
     /// shallowest first, the root as the empty path.
     fn unlisted_directories(&self, written: &DashSet<RelativePathKey>) -> Vec<String> {
-        let mut directories = std::collections::BTreeSet::new();
+        // Each directory is looked at once: one seen before had every directory above it looked
+        // at then, so the walk up from a path ends at it.
+        let mut seen = std::collections::HashSet::new();
+        let mut directories = Vec::new();
         for path in written.iter() {
-            let mut directory = path.0.parent_path();
+            let mut text = path.0.as_str();
             loop {
-                let text = directory.as_str();
+                text = text.rsplit_once('/').map_or("", |(directory, _)| directory);
+                if seen.contains(text) {
+                    break;
+                }
+                seen.insert(text.to_owned());
                 if !self.listed.contains(&text.to_ascii_lowercase()) {
                     let depth = if text.is_empty() {
                         0
                     } else {
                         text.matches('/').count() + 1
                     };
-                    directories.insert((depth, text.to_owned()));
+                    directories.push((depth, text.to_owned()));
                 }
-                if directory.is_empty() {
+                if text.is_empty() {
                     break;
                 }
-                directory = directory.parent_path();
             }
         }
+        directories.sort_unstable();
         directories
             .into_iter()
             .map(|(_, directory)| directory)
@@ -777,8 +822,8 @@ impl MountResources {
             .await
             .forward::<SwfsWorkError>("Reading immutable store into buffer")?;
         }
-        let mtime = file_modified_time(repository, &node_path.0).await;
-        let file_info = FileInfo::from_node_and_mtime(&file_node, mtime);
+        // SWFS is given no time for a file, so the one recorded for it is not looked up.
+        let file_info = FileInfo::from_node_and_mtime(&file_node, 0);
         Ok((read_size, file_info))
     }
 
@@ -819,14 +864,16 @@ impl MountResources {
                 continue;
             }
             let file_info = child.served.file_info(&child_path).await;
-            files.push(
-                SwfsFile::new(
-                    CString::new(child.name).internal("Making CString from file name")?,
-                    &file_info,
-                    None,
-                )
-                .forward::<SwfsWorkError>("Constructing file info")?,
-            );
+            let mut file = SwfsFile::new(
+                CString::new(child.name).internal("Making CString from file name")?,
+                &file_info,
+                None,
+            )
+            .forward::<SwfsWorkError>("Constructing file info")?;
+            if let Some(times) = self.kept_times.get(child_path.as_lowercase_str()) {
+                file.set_times(times.0, times.1);
+            }
+            files.push(file);
         }
         let listed = node_path.0.as_str().to_ascii_lowercase();
         self.described_unlisted.remove(&listed);
@@ -890,6 +937,7 @@ pub mod test_util {
                 absent: AbsentPaths::load(repository.clone()).await,
                 listed: DashSet::new(),
                 described_unlisted: DashSet::new(),
+                kept_times: dashmap::DashMap::new(),
                 removed_below_mounts: DashSet::new(),
                 repository,
                 config: RepositoryConfig::default(),

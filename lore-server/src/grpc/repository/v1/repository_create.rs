@@ -23,7 +23,6 @@ use tracing::info;
 use tracing::warn;
 
 use super::record::build_repository;
-use super::repository_get::repository_load_id;
 use super::repository_get::repository_load_name;
 use crate::authnz::repository_registry::RepositoryRegistry;
 use crate::grpc::FilterSlowDownExt;
@@ -36,6 +35,9 @@ use crate::grpc::forwarded_requests::ForwardedRequests;
 use crate::grpc::get_is_service_account;
 use crate::grpc::get_user_id;
 use crate::grpc::get_write_token;
+use crate::grpc::handlers::repository_create::bind_created_name;
+use crate::grpc::handlers::repository_create::existing_repository_metadata;
+use crate::grpc::handlers::repository_create::store_created_metadata;
 use crate::grpc::hook_error_to_status;
 use crate::grpc::none_or_status;
 use crate::grpc::requested_repository_id;
@@ -229,6 +231,21 @@ fn validate_create_input(
     Ok(())
 }
 
+/// Refuses a `name` that [`repository::is_valid_name`] rejects, or that parses as the ID of a
+/// repository other than `id`, since a lookup by name resolves such a name as that ID.
+pub(super) fn check_name(name: &str, id: RepositoryId) -> Result<(), Status> {
+    if !repository::is_valid_name(name) {
+        return Err(Status::invalid_argument("Invalid repository name"));
+    }
+    if let Ok(name_id) = Context::from_str(name)
+        && !name_id.is_zero()
+        && RepositoryId::from(name_id) != id
+    {
+        return Err(Status::invalid_argument("Invalid repository name"));
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn repository_create_inner(
     repository: Arc<RepositoryContext>,
@@ -242,52 +259,10 @@ async fn repository_create_inner(
     authorization: Option<String>,
 ) -> Result<(RepositoryMetadata, lore_storage::Hash), Status> {
     validate_create_input(name, description, default_branch_name, creator)?;
+    check_name(name, repository.id)?;
 
-    if !repository::is_valid_name(name) {
-        return Err(Status::invalid_argument("Invalid repository name"));
-    }
-
-    if let Ok(name_id) = Context::from_str(name)
-        && !name_id.is_zero()
-        && RepositoryId::from(name_id) != repository.id
-    {
-        return Err(Status::invalid_argument("Invalid repository name"));
-    }
-
-    if let Ok((metadata, metadata_hash)) =
-        repository_load_id(repository.clone(), repository.id, None, None)
-            .await
-            .filter_slow_down()?
-    {
-        return if metadata.name == name {
-            info!(
-                "Repository {} already exist with name {}, early out create successful",
-                repository.id, metadata.name
-            );
-
-            if repository_load_name(repository.clone(), name, None, None)
-                .await
-                .filter_slow_down()?
-                .is_err()
-            {
-                info!(
-                    "Recreating repository name {} -> ID {} mapping",
-                    name, repository.id
-                );
-                // no filter_slow_down()? usage here: the create has already
-                // succeeded, so this mapping repair must not fail it.
-                let _ = repository::store_name_to_id(repository.clone(), name, repository.id)
-                    .await
-                    .inspect_err(|err| info!("Recreate name -> ID mapping failed: {err}"));
-            }
-
-            Ok((metadata, metadata_hash))
-        } else {
-            Err(Status::already_exists(format!(
-                "Repository {} already exist with name {} which does not match {}",
-                repository.id, metadata.name, name
-            )))
-        };
+    if let Some(held) = existing_repository_metadata(repository.clone(), name).await? {
+        return Ok(held);
     }
     // Name-collision guard: its absent path lets the create below rebind the
     // name, so an unreadable answer must not be read as absence.
@@ -355,25 +330,11 @@ async fn repository_create_inner(
         }
     }
 
-    repository::metadata_store_hash(repository.clone(), metadata_hash)
-        .await
-        .filter_slow_down()?
-        .warn_map_err(|err| {
-            Status::internal(format!(
-                "Failed to store metadata hash for {name}/{}: {err}",
-                repository.id
-            ))
-        })?;
+    let (metadata, metadata_hash) = store_created_metadata(repository.clone(), name, metadata_hash)
+        .await?
+        .unwrap_or((metadata, metadata_hash));
 
-    repository::store_name_to_id(repository.clone(), name, repository.id)
-        .await
-        .filter_slow_down()?
-        .warn_map_err(|err| {
-            Status::internal(format!(
-                "Failed to store name to ID lookup for {name} -> {}: {err}",
-                repository.id
-            ))
-        })?;
+    bind_created_name(repository.clone(), name).await?;
 
     info!("Created repository {} with ID {}", name, repository.id);
 

@@ -6,13 +6,15 @@
 //! The helpers connect to the server, commit through the handle, read at the remote through the
 //! handle, collect the events of a call, and run work in a client execution or on the server's
 //! stores. They create branches, read their latests and metadata, write metadata blobs and archive
-//! branches at each location, publish revisions on the server, register instances, and register
-//! storage handles over the fixture's local stores. They have a mutable store take another
-//! writer's metadata once it answers a load, the server's included. They give a revision graph
-//! call its global arguments, its arguments and its revision identifier, make the calls of the
-//! read verbs, the branch metadata verbs and the branch sync, and pick a call's records, its
-//! location complete events and their order, and its synced events, out of its events.
+//! branches at each location, publish revisions on the server, clone the repository into an
+//! instance, register instances, and register storage handles over the fixture's local stores. They
+//! have a mutable store take another writer's metadata once it answers a load, the server's
+//! included. They give a revision graph call its global arguments, its arguments and its revision
+//! identifier, make the calls of the read verbs, the branch metadata verbs and the branch sync, and
+//! pick a call's records, its location complete events and their order, and its synced events, out
+//! of its events.
 
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
@@ -20,6 +22,7 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
 use async_trait::async_trait;
+use lore::repository::LoreRepositoryCloneArgs;
 use lore::revision_graph::LoreRevisionIdentifier;
 use lore::revision_graph::RevisionGraphError;
 use lore::revision_graph::branch_archive::LoreRevisionGraphBranchArchiveArgs;
@@ -80,6 +83,7 @@ use lore_base::types::Context;
 use lore_base::types::Hash;
 use lore_base::types::Partition;
 use lore_base::types::RepositoryId;
+use lore_base::types::ScopeId;
 use lore_revision::branch;
 use lore_revision::branch::BranchLatestStatus;
 use lore_revision::branch::push::MountPolicy;
@@ -488,6 +492,24 @@ pub(crate) async fn events_of<F: Future<Output = i32>>(
     events
 }
 
+/// Clones the fixture repository into `dir` with `args`.
+pub(crate) async fn clone_into(f: &Fixture, dir: &Path, args: LoreRepositoryCloneArgs) {
+    events_of("cloning the repository", |callback| {
+        lore::repository::clone(
+            LoreGlobalArgs {
+                repository_path: dir.into(),
+                ..graph_globals()
+            },
+            LoreRepositoryCloneArgs {
+                repository_url: LoreString::from(format!("{}/{}", f.url, f.repository).as_str()),
+                ..args
+            },
+            callback,
+        )
+    })
+    .await;
+}
+
 /// The identifier of the latest revision of `branch`.
 pub(crate) fn latest(branch: BranchId) -> LoreRevisionIdentifier {
     LoreRevisionIdentifier {
@@ -643,6 +665,18 @@ pub(crate) async fn create_branch(
     name: &str,
     from: LoreRevisionIdentifier,
 ) -> (i32, Vec<LoreEvent>) {
+    create_branch_in_scope(f, store, globals, name, from, ScopeId::default()).await
+}
+
+/// [`create_branch`] naming `scope`, zero for none.
+pub(crate) async fn create_branch_in_scope(
+    f: &Fixture,
+    store: LoreStore,
+    globals: LoreGlobalArgs,
+    name: &str,
+    from: LoreRevisionIdentifier,
+    scope: ScopeId,
+) -> (i32, Vec<LoreEvent>) {
     let args = LoreRevisionGraphBranchCreateArgs {
         id: 1,
         store,
@@ -650,6 +684,7 @@ pub(crate) async fn create_branch(
         name: LoreString::from(name),
         category: LoreString::default(),
         from,
+        scope,
     };
     status_and_events_of(|callback| branch_create(globals, args, callback)).await
 }
@@ -1091,6 +1126,7 @@ pub(crate) async fn create_local_branch_as(
             creator,
             lore_revision::util::time::timestamp(),
             stack,
+            None,
             branch_point,
             BranchLatestStatus::Divergent,
             Context::default(),

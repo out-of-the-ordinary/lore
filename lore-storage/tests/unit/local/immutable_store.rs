@@ -64,6 +64,131 @@ fn write_bucket_file(path: &Path, version: u32) {
     std::fs::write(path, bytes).unwrap();
 }
 
+/// A store reopened from disk under `dir`, holding one payload written before it was flushed and
+/// closed, with that payload's address.
+async fn a_reopened_store_holding(
+    dir: &Path,
+    partition: Partition,
+    payload: &[u8],
+) -> (Arc<LocalImmutableStore>, Address) {
+    let settings = || ImmutableStoreSettings {
+        flush_delay_seconds: 3600,
+        ..client_settings()
+    };
+    let address = {
+        let store = LocalImmutableStore::new(Some(dir.to_path_buf()), settings())
+            .await
+            .expect("store opens");
+        let address = put_payload(&store, partition, Context::default(), payload, false).await;
+        let dyn_store: Arc<dyn lore_storage::immutable_store::ImmutableStore> = store.clone();
+        dyn_store
+            .flush(FlushOptions::default())
+            .await
+            .expect("the flush");
+        address
+    };
+    let store = LocalImmutableStore::new(Some(dir.to_path_buf()), settings())
+        .await
+        .expect("store reopens");
+    (store, address)
+}
+
+/// A read from a store reopened from disk loads the payload's bucket, an index load, at top
+/// priority on the syscall pool, both under no scope and inside a high-priority one, as a large
+/// file's write is. The payload's own read takes a read's high priority.
+#[tokio::test]
+async fn a_bucket_load_queues_at_top_priority_under_any_scope() {
+    use lore_io::pool::scope::Priority;
+    use lore_storage::immutable_store::ImmutableStore;
+
+    for scoped in [false, true] {
+        let dir = lore_base::test_util::TempDir::new("is_index_priority_");
+        let partition = Partition::from([9u8; 16]);
+        let payload = b"a payload read back through its bucket".to_vec();
+        let (store, address) = a_reopened_store_holding(dir.path(), partition, &payload).await;
+        let before = lore_io::pool::queued_on_this_thread();
+
+        let read = store.clone().get(partition, address);
+        let read = if scoped {
+            lore_io::high_priority(read).await
+        } else {
+            read.await
+        };
+
+        let (_fragment, read) = read
+            .and_then(lore_storage::store_types::StoreGetData::into_payload)
+            .expect("the payload reads back");
+        assert_eq!(read.as_ref(), payload.as_slice());
+        let reads = lore_io::pool::queued_on_this_thread().since(before).reads;
+        assert!(
+            reads[Priority::Top.index()] >= 1,
+            "scoped {scoped}: the bucket load queued no read at top"
+        );
+        assert!(
+            reads[Priority::High.index()] >= 1,
+            "scoped {scoped}: the payload read queued no read at high"
+        );
+        assert_eq!(
+            reads[Priority::Normal.index()],
+            0,
+            "scoped {scoped}: a read at normal"
+        );
+    }
+}
+
+/// A payload fetched from the remote and stored locally inside a top-priority scope, as a block
+/// load stores the block it fetched, is written at top priority.
+#[tokio::test]
+async fn a_fetch_stored_inside_a_top_priority_scope_writes_at_top() {
+    use lore_io::pool::scope::Priority;
+
+    let dir = lore_base::test_util::TempDir::new("is_fetch_store_priority_");
+    let store: Arc<dyn lore_storage::immutable_store::ImmutableStore> =
+        LocalImmutableStore::new(Some(dir.path().to_path_buf()), client_settings())
+            .await
+            .expect("store opens");
+    let partition = Partition::from([7u8; 16]);
+    let content = Bytes::from_static(b"a revision state block the remote serves");
+    let fragment = Fragment {
+        flags: FragmentFlags::PayloadRevisionState.bits(),
+        size_payload: content.len() as u32,
+        size_content: content.len() as u64,
+    };
+    let address = Address {
+        hash: hash::hash_slice(&content),
+        context: Context::default(),
+    };
+    lore_storage::test_util::serve_remote(address, fragment, content.clone());
+    let session = crate::store_fixture::stand_in_session();
+    let before = lore_io::pool::queued_on_this_thread();
+
+    let (_fragment, read) = lore_io::top_priority(lore_storage::read::load_fragment(
+        store.clone(),
+        partition,
+        address,
+        lore_storage::options::ReadOptions::default(),
+        session,
+    ))
+    .await
+    .expect("the fetch");
+
+    assert_eq!(read, content);
+    assert!(
+        store
+            .clone()
+            .get(partition, address)
+            .await
+            .is_ok_and(|found| found.into_payload().is_ok()),
+        "the fetch was stored"
+    );
+    let writes = lore_io::pool::queued_on_this_thread().since(before).writes;
+    assert!(
+        writes[Priority::Top.index()] >= 1,
+        "the store's write queued no write at top"
+    );
+    assert_eq!(writes[Priority::Normal.index()], 0, "a write at normal");
+}
+
 /// A bucket larger than [`BUCKET_HEAD_READ`] does not fit the head the composite open
 /// returns, so it is loaded by scattering one vectored read straight into the chunk
 /// allocations of both `GrowVec`s. Entry contents are distinct per index, so a scatter that
@@ -10297,7 +10422,7 @@ mod evict {
     }
 
     /// Polls until the bucket's file holds no entry, failing after `within`.
-    async fn wait_until_written(
+    pub(super) async fn wait_until_written(
         store: &LocalImmutableStore,
         (group_index, bucket_index): (usize, usize),
         within: Duration,
@@ -10624,7 +10749,88 @@ mod flush_delayed {
     use super::evict::entries_on_disk;
     use super::evict::store_with_written;
     use super::evict::two_groups;
+    use super::evict::wait_until_written;
     use super::*;
+
+    /// Evicts both groups' fragments from a deferring store with `max_parallel_background_flushes`
+    /// set to `cap`, then runs the first group's delayed flush with that group's flush lock held,
+    /// so that it is admitted and cannot finish, and starts the second group's. Returns the store,
+    /// the second group's bucket, the held lock and the two flushes.
+    async fn second_flush_behind_a_stuck_first(
+        dir: &lore_base::test_util::TempDir,
+        cap: Option<std::num::NonZeroUsize>,
+    ) -> (
+        Arc<LocalImmutableStore>,
+        (usize, usize),
+        tokio::sync::OwnedMutexGuard<()>,
+        [tokio::task::JoinHandle<()>; 2],
+    ) {
+        let settings = ImmutableStoreSettings {
+            max_parallel_background_flushes: cap,
+            ..background_settings(true)
+        };
+        let (store, written) = store_with_written(dir, settings, &two_groups()).await;
+        assert_eq!(store.clone().evict(1, false, None).await.unwrap(), 2);
+        let [(first_group, _), second] = written[..] else {
+            panic!("two groups were written");
+        };
+        let stuck = store.group[first_group]
+            .flush_lock
+            .clone()
+            .lock_owned()
+            .await;
+
+        let first = lore_base::lore_spawn!(ImmutableStoreGroup::flush_delayed(
+            Arc::downgrade(&store),
+            first_group,
+            Duration::ZERO
+        ));
+        // The first flush runs until it waits on the held lock, admitted by then.
+        tokio::task::yield_now().await;
+        let second_flush = lore_base::lore_spawn!(ImmutableStoreGroup::flush_delayed(
+            Arc::downgrade(&store),
+            second.0,
+            Duration::ZERO
+        ));
+        (store, second, stuck, [first, second_flush])
+    }
+
+    /// **A store capped at one delayed group flush in flight starts the next group's flush only
+    /// once the running one ends.**
+    #[tokio::test]
+    async fn a_cap_of_one_holds_the_next_group_until_the_running_flush_ends() {
+        let dir = lore_base::test_util::TempDir::new("is_flush_cap_one_");
+        let (store, second, stuck, flushes) =
+            second_flush_behind_a_stuck_first(&dir, std::num::NonZeroUsize::new(1)).await;
+
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(
+            entries_on_disk(&store, second.0, second.1).await,
+            1,
+            "the second group waits behind the first"
+        );
+
+        drop(stuck);
+        wait_until_written(&store, second, Duration::from_secs(10)).await;
+        for flush in flushes {
+            flush.await.expect("the delayed flush runs to its end");
+        }
+    }
+
+    /// **A store with no cap runs every due group's delayed flush at once**, so one held up does
+    /// not hold up another.
+    #[tokio::test]
+    async fn no_cap_lets_the_next_group_flush_past_a_running_one() {
+        let dir = lore_base::test_util::TempDir::new("is_flush_no_cap_");
+        let (store, second, stuck, flushes) = second_flush_behind_a_stuck_first(&dir, None).await;
+
+        wait_until_written(&store, second, Duration::from_secs(10)).await;
+
+        drop(stuck);
+        for flush in flushes {
+            flush.await.expect("the delayed flush runs to its end");
+        }
+    }
 
     /// **When a store defers eviction writes, the delayed flush completes a fan-out waiting for its
     /// commit** by writing the whole group, then releases the store.
@@ -10841,4 +11047,248 @@ async fn put_is_refused_at_twice_max_size() {
     tokio::time::sleep(Duration::from_millis(1100)).await;
     let refused = try_put_payload(&store, partition, context, &[8u8; 64], false, false).await;
     assert!(refused.is_err(), "a store at twice max_size must refuse");
+}
+
+mod background_flush_hold {
+    use lore_storage::immutable_store::ImmutableStore;
+
+    use super::evict::background_settings;
+    use super::evict::entries_on_disk;
+    use super::evict::store_with_written;
+    use super::evict::two_groups;
+    use super::*;
+
+    /// Settings of a client store: no background flush of durable entries, the full bucket
+    /// layout, and no delay before a delayed flush.
+    fn client_store_settings() -> ImmutableStoreSettings {
+        ImmutableStoreSettings {
+            flush_background: false,
+            flush_delay_seconds: 0,
+            ..background_settings(false)
+        }
+    }
+
+    /// Whether every one of `written` holds `entries` entries on disk.
+    async fn all_on_disk(
+        store: &LocalImmutableStore,
+        written: &[(usize, usize)],
+        entries: usize,
+    ) -> bool {
+        for &(group_index, bucket_index) in written {
+            if entries_on_disk(store, group_index, bucket_index).await != entries {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// **An eviction pass on a held store writes nothing, and the store's explicit flush writes
+    /// what it evicted.** The unwritten buckets keep the flock until then.
+    #[tokio::test]
+    async fn a_held_stores_eviction_waits_for_its_explicit_flush() {
+        let dir = lore_base::test_util::TempDir::new("is_hold_evict_");
+        let (store, written) =
+            store_with_written(&dir, client_store_settings(), &two_groups()).await;
+        let lock = store.lock.clone().expect("a disk-backed store has a lock");
+        let hold = store.clone().hold_background_flush();
+        assert!(hold.is_some(), "a disk-backed store takes a hold");
+
+        assert_eq!(store.clone().evict(1, false, None).await.unwrap(), 2);
+
+        assert!(
+            all_on_disk(&store, &written, 1).await,
+            "the pass wrote no bucket"
+        );
+        for &(group_index, _) in &written {
+            assert!(
+                !store.group[group_index]
+                    .scheduled
+                    .load(atomic::Ordering::Relaxed),
+                "group {group_index} has no delayed flush due"
+            );
+        }
+        assert!(lock.is_held(), "the unwritten buckets keep the flock");
+
+        store.clone().flush(FlushOptions::default()).await.unwrap();
+
+        assert!(
+            all_on_disk(&store, &written, 0).await,
+            "the explicit flush wrote the eviction"
+        );
+        assert!(!lock.is_held(), "and let the store go");
+        drop(hold);
+    }
+
+    /// **A held store schedules no delayed flush for a change, and a delayed flush already due
+    /// writes nothing while the hold lasts.**
+    #[tokio::test]
+    async fn a_held_store_schedules_no_delayed_flush_and_one_already_due_writes_nothing() {
+        let dir = lore_base::test_util::TempDir::new("is_hold_delayed_");
+        let settings = ImmutableStoreSettings {
+            flush_delay_seconds: 0,
+            ..background_settings(false)
+        };
+        let (store, written) = store_with_written(&dir, settings, &two_groups()).await;
+        let (group_index, bucket_index) = written[0];
+        let group = &store.group[group_index];
+        let _hold = store.clone().hold_background_flush();
+
+        let changed = put_payload(
+            &store,
+            Partition::from([0x45u8; 16]),
+            Context::default(),
+            b"a change made under a hold",
+            false,
+        )
+        .await;
+        assert!(
+            !store.group[changed.hash.data()[0] as usize]
+                .scheduled
+                .load(atomic::Ordering::Relaxed),
+            "the change scheduled no delayed flush"
+        );
+
+        assert!(store.clone().evict(1, false, None).await.unwrap() > 0);
+        group.scheduled.store(true, atomic::Ordering::Relaxed);
+        ImmutableStoreGroup::flush_delayed(Arc::downgrade(&store), group_index, Duration::ZERO)
+            .await;
+
+        assert_eq!(
+            entries_on_disk(&store, group_index, bucket_index).await,
+            1,
+            "the delayed flush wrote nothing"
+        );
+        assert!(
+            group.needs_flush(bucket_index),
+            "and left the bucket flagged"
+        );
+        assert!(
+            !group.scheduled.load(atomic::Ordering::Relaxed),
+            "with no delayed flush due"
+        );
+    }
+
+    /// **Holds on one store count: the store's background writes wait for the last to drop, which
+    /// schedules the delayed flush of each group the holds left flagged.**
+    #[tokio::test]
+    async fn the_last_hold_to_drop_schedules_the_writes_the_holds_held_back() {
+        let dir = lore_base::test_util::TempDir::new("is_hold_last_");
+        let (store, written) =
+            store_with_written(&dir, client_store_settings(), &two_groups()).await;
+        let lock = store.lock.clone().expect("a disk-backed store has a lock");
+        let first = store.clone().hold_background_flush();
+        let second = store.clone().hold_background_flush();
+        assert_eq!(store.clone().evict(1, false, None).await.unwrap(), 2);
+
+        drop(first);
+        tokio::task::yield_now().await;
+        assert!(
+            all_on_disk(&store, &written, 1).await,
+            "a hold left keeps the writes back"
+        );
+        assert_eq!(store.clone().evict(1, false, None).await.unwrap(), 0);
+        assert!(
+            all_on_disk(&store, &written, 1).await,
+            "including those of a later pass"
+        );
+
+        drop(second);
+
+        wait_for(
+            async || all_on_disk(&store, &written, 0).await,
+            "the delayed flushes write the eviction",
+        )
+        .await;
+        wait_for(async || !lock.is_held(), "and let the store go").await;
+    }
+
+    /// **A flush that fails under a hold leaves the evicted buckets flagged, and the hold's drop
+    /// schedules their write again.**
+    #[tokio::test]
+    async fn a_hold_dropped_after_a_failed_flush_schedules_the_writes_again() {
+        let dir = lore_base::test_util::TempDir::new("is_hold_failed_");
+        let (store, written) =
+            store_with_written(&dir, client_store_settings(), &two_groups()).await;
+        let lock = store.lock.clone().expect("a disk-backed store has a lock");
+        let hold = store.clone().hold_background_flush();
+        assert_eq!(store.clone().evict(1, false, None).await.unwrap(), 2);
+        let (group_index, bucket_index) = written[0];
+        block_bucket_file(&store, group_index, bucket_index);
+
+        assert!(
+            store.clone().flush(FlushOptions::default()).await.is_err(),
+            "the blocked bucket cannot be written"
+        );
+        assert!(
+            store.group[group_index].needs_flush(bucket_index),
+            "the bucket stays flagged"
+        );
+        assert!(lock.is_held(), "and keeps the store claimed");
+
+        let root = store.path.clone().expect("a disk-backed store has a path");
+        std::fs::remove_dir_all(format_bucket_path(&root, group_index, bucket_index))
+            .expect("the bucket file's place is freed");
+        drop(hold);
+
+        wait_for(
+            async || all_on_disk(&store, &written, 0).await,
+            "the delayed flush writes the bucket the flush failed to",
+        )
+        .await;
+        wait_for(async || !lock.is_held(), "and lets the store go").await;
+    }
+
+    /// **A change made without a hold, while another caller holds the store, waits for that hold,
+    /// and the hold's drop schedules its write.**
+    #[tokio::test]
+    async fn a_change_made_without_a_hold_waits_for_the_hold_on_its_store() {
+        let dir = lore_base::test_util::TempDir::new("is_hold_other_");
+        let store = LocalImmutableStore::new(Some(dir.to_path_buf()), client_store_settings())
+            .await
+            .unwrap();
+        let hold = store.clone().hold_background_flush();
+
+        let address = put_payload(
+            &store,
+            Partition::from([0x46u8; 16]),
+            Context::default(),
+            b"a change another caller makes",
+            false,
+        )
+        .await;
+        let group_index = address.hash.data()[0] as usize;
+        let group = &store.group[group_index];
+        let bucket_index = lore_storage::local::fan_out::bucket_index_for(
+            &address.hash,
+            group.bucket_count.load(atomic::Ordering::Relaxed),
+        );
+        let root = store.path.clone().expect("a disk-backed store has a path");
+        let bucket_file = format_bucket_path(&root, group_index, bucket_index);
+        assert!(
+            !group.scheduled.load(atomic::Ordering::Relaxed),
+            "the change scheduled no delayed flush"
+        );
+        tokio::task::yield_now().await;
+        assert!(!bucket_file.exists(), "nothing wrote the change");
+
+        drop(hold);
+
+        wait_for(
+            async || {
+                bucket_file.exists()
+                    && entries_on_disk(&store, group_index, bucket_index).await == 1
+            },
+            "the delayed flush the hold's drop scheduled writes the change",
+        )
+        .await;
+    }
+
+    /// **A store with nothing on disk takes no hold.**
+    #[tokio::test]
+    async fn an_in_memory_store_takes_no_hold() {
+        let store = LocalImmutableStore::new(None, client_store_settings())
+            .await
+            .unwrap();
+        assert!(store.hold_background_flush().is_none());
+    }
 }

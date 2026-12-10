@@ -23,6 +23,7 @@ use lore_revision::fs::swfs::filesystem::SwfsFilesystem;
 use lore_revision::fs::swfs::mount_resources::MountResources;
 use lore_revision::fs::swfs::mount_resources::SwfsExecutionToken;
 use lore_revision::fs::swfs::paths::MountPath;
+use lore_revision::global::SwfsSettings;
 use lore_revision::global::external_dir::create_external_dir;
 use lore_revision::global::external_dir::resolve::resolve;
 use lore_revision::instance::InstanceId;
@@ -69,13 +70,13 @@ async fn mount_at(
     )
     .await
     .expect("premount resources");
-    SwfsInterface::mount(resources).expect("mount")
+    SwfsInterface::mount(resources, &SwfsSettings::default()).expect("mount")
 }
 
 /// Held by each test for as long as it mounts, so this binary's tests, which run in parallel,
-/// mount one at a time: the driver has eight mount slots, shared by every process on the machine,
-/// and refuses a ninth mount (error 1450), parking the process that asked. Mounts by other
-/// processes still count against the slots.
+/// mount one at a time: the driver has 256 mount slots, shared by every process on the machine,
+/// and refuses one more (error 1450), parking the process that asked. Mounts by other processes
+/// still count against the slots.
 static MOUNTING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// What a test mounts with: a global data directory of its own, so no test touches the real one,

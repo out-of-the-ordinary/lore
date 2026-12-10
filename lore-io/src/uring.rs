@@ -500,6 +500,15 @@ impl UringDriver {
         PsyncDriver.open(options, path).await
     }
 
+    /// Opens to read only, as [`PsyncDriver::open_to_read`] does.
+    pub(crate) async fn open_to_read(
+        &self,
+        options: std::fs::OpenOptions,
+        path: PathBuf,
+    ) -> std::io::Result<File> {
+        PsyncDriver.open_to_read(options, path).await
+    }
+
     pub(crate) async fn open_read_head(
         &self,
         options: std::fs::OpenOptions,
@@ -531,7 +540,10 @@ impl UringDriver {
         data: Bytes,
         durable: bool,
     ) -> std::io::Result<std::fs::Metadata> {
-        PsyncDriver.write_file_bytes(path, data, durable).await
+        PsyncDriver
+            .write_file_bytes(path, data, durable, false)
+            .await
+            .map(|(metadata, _)| metadata)
     }
 
     pub(crate) async fn metadata(&self, path: PathBuf) -> std::io::Result<std::fs::Metadata> {

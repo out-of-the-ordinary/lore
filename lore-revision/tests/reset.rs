@@ -943,13 +943,13 @@ mod tests {
         .await;
     }
 
-    /// A reset of a working tree that lacks directories the view keeps creates each of them,
-    /// whatever it holds, and a chain of them in one call: `bin`, which holds only a file the view
-    /// excludes, and `c` with `c/d`, which holds only an excluded file, in one create each once
-    /// their entries are walked, and `foo` with `foo/bar` by the write of the file in it. A forced
-    /// reset, which writes every file, creates each chain by the write of the file in it.
+    /// A reset of a working tree that lacks directories the view keeps creates a chain of them
+    /// with the file written in it, as `foo` with `foo/bar`, and creates none holding only what
+    /// the view excludes: `bin`, which holds only an excluded file, and `c` with `c/d`. A chain
+    /// the revision holds empty, `e/f`, costs one create. A forced reset, which writes every file,
+    /// creates each chain by the write of the file in it.
     #[tokio::test]
-    async fn a_reset_creates_each_missing_chain_of_kept_directories_in_one_call() {
+    async fn a_reset_creates_each_missing_chain_of_directories_in_one_call() {
         with_fixture(async |fixture| {
             for (directory, file) in [
                 ("bin", "bin/y.bat"),
@@ -959,17 +959,28 @@ mod tests {
                 test_directory_create(&fixture.path.join(directory));
                 test_file_write(&fixture.path.join(file), b"x");
             }
+            test_directory_create(&fixture.path.join("e/f"));
             test_commit_tree(&fixture, "Initial").await;
-            for (force, expected, excluded) in [(false, 2, None), (true, 0, Some(&b"x"[..]))] {
-                for top in ["bin", "c", "foo"] {
-                    std::fs::remove_dir_all(fixture.path.join(top)).expect("Remove failed");
+            for (force, excluded) in [(false, None), (true, Some(&b"x"[..]))] {
+                for top in ["bin", "c", "e", "foo"] {
+                    let top = fixture.path.join(top);
+                    if top.exists() {
+                        std::fs::remove_dir_all(top).expect("Remove failed");
+                    }
                 }
 
                 let creates = reset_counting_creates(&fixture, &["*.bat"], force).await;
 
-                assert_eq!(creates, expected, "forced {force}");
-                assert!(fixture.path.join("bin").is_dir(), "bin is missing");
-                assert!(fixture.path.join("c/d").is_dir(), "c/d is missing");
+                assert_eq!(creates, 1, "forced {force}");
+                assert_eq!(
+                    (
+                        fixture.path.join("bin").is_dir(),
+                        fixture.path.join("c/d").is_dir(),
+                        fixture.path.join("e/f").is_dir(),
+                    ),
+                    (force, force, true),
+                    "forced {force}"
+                );
                 assert_working_files(
                     &fixture,
                     &[
@@ -3543,5 +3554,92 @@ mod tests {
             }))
             .await
             .expect("Test task failed");
+    }
+
+    /// Commits `Dir` holding `a.txt`, `b.txt` and `c.txt`, then renames it in the working tree to
+    /// `dir` and creates `Dir` beside it holding `b.txt` of other content and `untracked.txt`.
+    /// Resets the instance, purging where `purge` says, and answers the working tree it leaves.
+    /// `None` on a file system that folds case, which holds no two spellings side by side.
+    async fn reset_over_two_spellings_of_a_directory(
+        fixture: &TestRepository,
+        purge: bool,
+    ) -> Option<BTreeMap<String, Option<Vec<u8>>>> {
+        if case_insensitive(&fixture.path) {
+            return None;
+        }
+        let path = |relative: &str| fixture.path.join(relative);
+        std::fs::create_dir_all(path("Dir")).expect("Failed to create the directory");
+        for name in ["a.txt", "b.txt", "c.txt"] {
+            test_file_write(&path(&format!("Dir/{name}")), name.as_bytes());
+        }
+        test_commit_tree(fixture, "Initial").await;
+        std::fs::rename(path("Dir"), path("dir")).expect("Failed to respell the directory");
+        std::fs::create_dir_all(path("Dir")).expect("Failed to create the directory");
+        test_file_write(&path("Dir/b.txt"), b"local b");
+        test_file_write(&path("Dir/untracked.txt"), b"untracked");
+
+        reset_paths(
+            fixture,
+            &[""],
+            ResetOptions {
+                purge,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("The reset succeeds");
+        Some(working_tree(&fixture.path))
+    }
+
+    /// The working tree holding the files of [`reset_over_two_spellings_of_a_directory`]'s
+    /// revision under its spelling `Dir`, with their committed content, and `extra` beside them.
+    fn the_revision_beside(extra: &[(&str, Option<&[u8]>)]) -> BTreeMap<String, Option<Vec<u8>>> {
+        let mut expected = BTreeMap::from([("Dir".to_string(), None)]);
+        for name in ["a.txt", "b.txt", "c.txt"] {
+            expected.insert(format!("Dir/{name}"), Some(name.as_bytes().to_vec()));
+        }
+        for (path, content) in extra {
+            expected.insert((*path).to_string(), content.map(<[u8]>::to_vec));
+        }
+        expected
+    }
+
+    /// A purging reset of a tracked directory the working tree holds under the revision's
+    /// spelling and under another, `dir`, which the revision tracks nothing under, restores every
+    /// file of the revision under its spelling and removes `dir` and the untracked file, as it
+    /// removes any untracked entry ([`reset_over_two_spellings_of_a_directory`]).
+    #[tokio::test]
+    async fn a_purging_reset_over_two_spellings_of_a_directory_removes_the_other_spelling() {
+        with_fixture(async |fixture| {
+            let Some(after) = reset_over_two_spellings_of_a_directory(&fixture, true).await else {
+                return;
+            };
+            assert_eq!(after, the_revision_beside(&[]));
+        })
+        .await;
+    }
+
+    /// A reset, not purging, of a tracked directory the working tree holds under the revision's
+    /// spelling and under another, `dir`, restores every file of the revision under its spelling,
+    /// keeps the untracked file there, and leaves `dir`, which the revision tracks nothing under,
+    /// as the untracked content it is ([`reset_over_two_spellings_of_a_directory`]).
+    #[tokio::test]
+    async fn a_plain_reset_over_two_spellings_of_a_directory_leaves_the_other_spelling() {
+        with_fixture(async |fixture| {
+            let Some(after) = reset_over_two_spellings_of_a_directory(&fixture, false).await else {
+                return;
+            };
+            assert_eq!(
+                after,
+                the_revision_beside(&[
+                    ("Dir/untracked.txt", Some(b"untracked")),
+                    ("dir", None),
+                    ("dir/a.txt", Some(b"a.txt")),
+                    ("dir/b.txt", Some(b"b.txt")),
+                    ("dir/c.txt", Some(b"c.txt")),
+                ])
+            );
+        })
+        .await;
     }
 }

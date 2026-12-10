@@ -605,6 +605,23 @@ pub async fn test_status_events_at(
     paths: Option<Vec<lore_revision::util::path::RelativePath>>,
     scan: bool,
 ) -> Vec<(String, lore_revision::interface::LoreFileAction, bool)> {
+    test_status_events_with(
+        repository,
+        paths,
+        scan,
+        lore_revision::interface::LoreGlobalArgs::default(),
+    )
+    .await
+}
+
+/// [`test_status_events_at`] run with `globals`, such as those of a dry run.
+#[allow(dead_code)]
+pub async fn test_status_events_with(
+    repository: std::sync::Arc<lore_revision::repository::RepositoryContext>,
+    paths: Option<Vec<lore_revision::util::path::RelativePath>>,
+    scan: bool,
+    globals: lore_revision::interface::LoreGlobalArgs,
+) -> Vec<(String, lore_revision::interface::LoreFileAction, bool)> {
     let files = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let captured = files.clone();
     let callback: lore_revision::interface::LoreEventCallback = Some(Box::new(move |event| {
@@ -618,7 +635,7 @@ pub async fn test_status_events_at(
     }));
     let execution = std::sync::Arc::new(
         lore_revision::interface::ExecutionContext::new_client_with_user_id(
-            lore_revision::interface::LoreGlobalArgs::default(),
+            globals,
             lore_revision::relay::EventDispatcher::new(callback),
             "test-user".to_string(),
         ),
@@ -771,8 +788,36 @@ pub fn test_execution_with(
 /// event it sent. Routes the log of the process to the execution of the logging task, holding
 /// [`LOG_CAPTURE`] until every event has been recorded and the log callback is cleared again.
 #[allow(dead_code)]
-pub async fn recorded<F: std::future::Future>(
+pub fn recorded<F: std::future::Future>(
     globals: lore_revision::interface::LoreGlobalArgs,
+    body: F,
+) -> impl std::future::Future<Output = (F::Output, Vec<lore_revision::interface::LoreEvent>)> {
+    recorded_as(globals, None, body)
+}
+
+/// [`recorded`] with the default global arguments, in a call whose global data directory is
+/// `global`, so the test doesn't touch the real one.
+#[allow(dead_code)]
+pub fn recorded_in<F: std::future::Future>(
+    global: &std::path::Path,
+    body: F,
+) -> impl std::future::Future<Output = (F::Output, Vec<lore_revision::interface::LoreEvent>)> + use<F>
+{
+    let environment = lore_base::env::CallEnvironment {
+        values: [Some(global.display().to_string()), None, None],
+    };
+    recorded_as(
+        lore_revision::interface::LoreGlobalArgs::default(),
+        Some(environment),
+        body,
+    )
+}
+
+/// [`recorded`], in a call with `environment` where one is given.
+#[allow(dead_code)]
+async fn recorded_as<F: std::future::Future>(
+    globals: lore_revision::interface::LoreGlobalArgs,
+    environment: Option<lore_base::env::CallEnvironment>,
     body: F,
 ) -> (F::Output, Vec<lore_revision::interface::LoreEvent>) {
     fn log_to_context(level: lore_base::log::LoreLogLevel, _: &str, message: &str) {
@@ -788,20 +833,22 @@ pub async fn recorded<F: std::future::Future>(
     lore_base::log::set_log_callback(Some(log_to_context));
     let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let recording = events.clone();
-    let execution = std::sync::Arc::new(
-        lore_revision::interface::ExecutionContext::new_client_with_user_id(
-            globals,
-            lore_revision::relay::EventDispatcher::new(Some(Box::new(
-                move |event: &lore_revision::interface::LoreEvent| {
-                    recording
-                        .lock()
-                        .expect("Failed to record an event")
-                        .push(event.clone());
-                },
-            ))),
-            "test-user".to_string(),
-        ),
+    let execution = lore_revision::interface::ExecutionContext::new_client_with_user_id(
+        globals,
+        lore_revision::relay::EventDispatcher::new(Some(Box::new(
+            move |event: &lore_revision::interface::LoreEvent| {
+                recording
+                    .lock()
+                    .expect("Failed to record an event")
+                    .push(event.clone());
+            },
+        ))),
+        "test-user".to_string(),
     );
+    let execution = std::sync::Arc::new(match environment {
+        Some(environment) => execution.with_environment(environment),
+        None => execution,
+    });
     let output = lore_base::runtime::LORE_CONTEXT
         .scope(execution.clone(), body)
         .await;
@@ -917,6 +964,23 @@ pub fn in_execution<F: std::future::Future<Output = ()> + Send + 'static>(
 /// A repository opened as the command line opens it, so a status run finds its branch and
 /// reads `ignore` as the `.loreignore` it holds, with `files` and one more file committed.
 /// The write token it holds is what lets a scan persist a node it creates.
+/// Drops the fragment at `hash` from `repository`'s store, so a read of it goes to the remote.
+#[allow(dead_code)]
+pub async fn drop_fragment(
+    repository: &lore_revision::repository::RepositoryContext,
+    hash: lore_base::types::Hash,
+) {
+    repository
+        .immutable_store()
+        .obliterate(
+            repository.id,
+            lore_base::types::Address::zero_context_hash(hash),
+            std::sync::Arc::default(),
+        )
+        .await
+        .expect("dropping the fragment");
+}
+
 #[allow(dead_code)]
 pub async fn committed_repository(
     ignore: &str,
@@ -998,6 +1062,7 @@ pub async fn create_branch_on_instance(
         name.to_string(),
         id,
         category.to_string(),
+        None,
         force,
     )
     .await
@@ -1051,6 +1116,64 @@ pub async fn stage_paths(
         stage.await
     }
     .expect("Stage failed");
+}
+
+/// Gives the file at `path` in `repository`'s staged revision the bits `bits` in place of those of
+/// `mask` in its mode, staged as a modify of the file, as Lore writes the bits of a mode the
+/// working tree doesn't hold. Starts the staged revision from the current one where nothing is
+/// staged.
+#[allow(dead_code)]
+pub async fn stage_mode_bits(
+    repository: &std::sync::Arc<lore_revision::repository::RepositoryContext>,
+    token: &lore_revision::repository::RepositoryWriteToken,
+    path: &str,
+    mask: u16,
+    bits: u16,
+) {
+    use lore_revision::node::Node;
+    use lore_revision::node::NodeBlock;
+    use lore_revision::node::NodeFlags;
+    use lore_revision::state::Mark;
+    use lore_revision::state::State;
+
+    let (current, staged, _) = State::deserialize_current_and_staged(repository.clone())
+        .await
+        .expect("Failed to read the current and staged revisions");
+    let staged = staged.unwrap_or_else(|| {
+        current.reparent_onto(current.revision());
+        current
+    });
+    let node = staged
+        .find_node_link(repository.clone(), path)
+        .await
+        .expect("Failed to find the file")
+        .node;
+    let block = staged
+        .block(repository.clone(), NodeBlock::index(node))
+        .await
+        .expect("Failed to read the file's block");
+    let held = block.node(Node::index(node));
+    let changed =
+        staged.node_change_in_place(&block, node, (held.parent, held.name_hash), |held| {
+            held.set_mode((held.mode & !mask) | bits);
+            true
+        });
+    assert!(changed, "Failed to give {path} the bits");
+    staged
+        .node_mark(
+            repository,
+            node,
+            Mark::staged(NodeFlags::StagedModify, true),
+        )
+        .await
+        .expect("Failed to stage the bits");
+    let signature = staged
+        .serialize(repository.clone(), token)
+        .await
+        .expect("Failed to store the staged revision");
+    lore_revision::instance::store_staged_anchor(repository, signature)
+        .await
+        .expect("Failed to store the staged anchor");
 }
 
 /// A repository holding `committed` and, committed after them, the rule `ignore` in its
@@ -1469,6 +1592,85 @@ pub mod in_memory {
         let state = State::new();
         for name in names {
             add(&state, linked.clone(), ROOT_NODE, file(name), name).await;
+        }
+        commit(&linked, &state, Hash::default(), branch_id()).await
+    }
+
+    /// What [`linked_revision_storing`] places at a path.
+    pub enum Linked<'a> {
+        /// A file holding these bytes, which the store holds.
+        File(&'a [u8]),
+        /// A link to the root of the revision of the repository.
+        Link(RepositoryId, Hash),
+    }
+
+    /// A revision of the repository `link_repository` holding each of `entries` at its path, with
+    /// the directories leading to it. The store holds each file's content, so a read finds it, and
+    /// the revision's link list holds each link.
+    pub async fn linked_revision_storing(
+        repository: &Arc<RepositoryContext>,
+        link_repository: RepositoryId,
+        entries: &[(&str, Linked<'_>)],
+    ) -> Hash {
+        let linked = repository.to_link_context(link_repository).await;
+        let state = State::new();
+        for (path, entry) in entries {
+            let (directories, name) = path.rsplit_once('/').unwrap_or(("", path));
+            let mut parent = ROOT_NODE;
+            for step in directories.split('/').filter(|step| !step.is_empty()) {
+                parent = match state
+                    .find_subnode(linked.clone(), parent, hash_string(step))
+                    .await
+                {
+                    Ok(found) => found,
+                    Err(_) => add(&state, linked.clone(), parent, directory(step), step).await,
+                };
+            }
+            let node = match entry {
+                Linked::File(content) => {
+                    let address = Address {
+                        hash: lore_storage::hash::hash_slice(content),
+                        context: Context::from(link_repository),
+                    };
+                    linked
+                        .immutable_store()
+                        .put(
+                            linked.id,
+                            address,
+                            lore_storage::Fragment {
+                                flags:
+                                    lore_storage::fragment_flags::FragmentFlags::PayloadStoredLocal
+                                        .bits(),
+                                size_payload: content.len() as u32,
+                                size_content: content.len() as u64,
+                            },
+                            Some(bytes::Bytes::copy_from_slice(content)),
+                            false,
+                        )
+                        .await
+                        .expect("storing the file's content must succeed");
+                    Node {
+                        size: content.len() as u64,
+                        address,
+                        ..file(name)
+                    }
+                }
+                Linked::Link(nested, pin) => link_node(name, *nested, *pin),
+            };
+            let node_id = add(&state, linked.clone(), parent, node, name).await;
+            if let Linked::Link(nested, pin) = entry {
+                state
+                    .link_add(
+                        linked.clone(),
+                        *nested,
+                        BranchId::default(),
+                        *pin,
+                        node_id,
+                        lore_revision::link::LinkFlags::NoFlags,
+                    )
+                    .await
+                    .expect("registering the link must succeed");
+            }
         }
         commit(&linked, &state, Hash::default(), branch_id()).await
     }

@@ -17,7 +17,6 @@ use crate::branch::merge;
 use crate::branch::merge::MergeType;
 use crate::change::NodeChange;
 use crate::errors::*;
-use crate::event::EventError;
 use crate::event::LoreEvent;
 use crate::filter;
 use crate::filter::FilterInstance;
@@ -32,7 +31,6 @@ use crate::fs::hold;
 use crate::fs::realize::realize_state;
 use crate::history;
 use crate::interface::LoreBranchLocation;
-use crate::interface::LoreError;
 use crate::interface::LoreFileAction;
 use crate::interface::LoreString;
 use crate::layer;
@@ -192,16 +190,6 @@ pub enum SyncError {
     MissingIdentity,
 }
 
-impl EventError for SyncError {
-    fn translated(&self) -> LoreError {
-        LoreError::Internal
-    }
-
-    fn inner(&self) -> String {
-        self.to_string()
-    }
-}
-
 impl From<FsError> for SyncError {
     fn from(value: FsError) -> Self {
         Err::<(), _>(value)
@@ -231,7 +219,9 @@ pub struct LoreRevisionSyncFileEventData {
 pub struct SyncOptions {
     /// Optional revision specifier to sync to
     pub revision: Option<String>,
-    /// Keep local changes
+    /// Keep local changes: a change that would replace local work is left undone and the local
+    /// work kept as it is. A move or a rename in case alone that meets local work leaves the
+    /// entries it moves under their old path, while the tree spells them as the revision does.
     pub forward_changes: bool,
     /// Reset local modified files to match incoming revision
     pub reset: bool,
@@ -382,6 +372,70 @@ struct SyncBranchLatest {
     target: BranchId,
     /// The branch the instance is on, which `remote_latest` was read for.
     anchor: BranchId,
+}
+
+/// Advances the local latest of the branch each link of `synced_to`, the remote's revision a sync
+/// carried the working tree to on `branch` from `synced_from`, resolves to onto the revision the
+/// link pins, where the sync moved the pin and the local latest is on the new pin's history
+/// ([`branch::advance_latest`]), so a commit through the link replaces the pin. The links of each
+/// revision a moved link pins are followed the same way against the revision it pinned before, to
+/// [`state::MAX_LINK_DEPTH`] links deep, the outermost reaching a branch first.
+///
+/// Reads only what the instance holds, through contexts that never connect
+/// ([`RepositoryContext::to_local_link_context`]), so a linked repository whose revisions are not
+/// held here, refused ones included, keeps its latest, as does one whose latest cannot be advanced.
+/// A latest left behind its pin is replaced by the next commit through the link instead. Boxed by
+/// its caller, as it walks every link.
+#[lore_macro::test_pub]
+async fn advance_link_latests(
+    repository: &Arc<RepositoryContext>,
+    synced_from: Arc<State>,
+    synced_to: Arc<State>,
+    branch: BranchId,
+) {
+    let mut reached = std::collections::HashSet::new();
+    let mut level = vec![(repository.clone(), Some(synced_from), synced_to, branch)];
+    for _ in 0..state::MAX_LINK_DEPTH {
+        let mut next = Vec::new();
+        for (holder, previous, state, holder_branch) in level {
+            let Ok(links) = state.link_list(holder.clone()).await else {
+                continue;
+            };
+            let previous = match previous {
+                Some(previous) => previous.link_list(holder.clone()).await.unwrap_or_default(),
+                None => Vec::new(),
+            };
+            for link in links {
+                let earlier = previous
+                    .iter()
+                    .find(|row| row.repository == link.repository && row.branch == link.branch);
+                if earlier.is_some_and(|row| row.signature == link.signature) {
+                    continue;
+                }
+                let branch = link.resolve_branch(holder_branch);
+                if !reached.insert((link.repository, branch)) {
+                    continue;
+                }
+                let linked = holder.to_local_link_context(link.repository);
+                let pin = link.signature;
+                if let Ok(latest) = branch::load_latest_local(linked.clone(), branch).await
+                    && latest != pin
+                    && let Err(err) = branch::advance_latest(&linked, branch, latest, pin).await
+                {
+                    lore_debug!("Not advancing the latest of linked branch {branch}: {err}");
+                }
+                let Ok(pinned) = State::deserialize(linked.clone(), pin).await else {
+                    continue;
+                };
+                let pinned_before = match earlier {
+                    Some(row) => State::deserialize(linked.clone(), row.signature).await.ok(),
+                    None => None,
+                };
+                next.push((linked, pinned_before, pinned, branch));
+            }
+        }
+        level = next;
+    }
 }
 
 /// Whether the remote can answer for the history line of the branch being synced: it holds the
@@ -561,14 +615,6 @@ pub(crate) async fn sync(
 ) -> Result<(), SyncError> {
     if repository.file_system().holds_state() && !options.root_files.is_empty() {
         return Err(hold::refused("restrict a sync to a dependency set").into());
-    }
-    if !options.root_files.is_empty() && !repository.file_system().supports_dependency_sync() {
-        return Err(InvalidArguments {
-            reason: "A sync restricted to a dependency set (--root-file) is not supported on an \
-                     SWFS-backed instance"
-                .into(),
-        }
-        .into());
     }
     let repository_current = repository.clone();
     let (repository, view_file) = match sync_load_view(&options).await? {
@@ -989,6 +1035,7 @@ pub(crate) async fn sync(
     let cache_repository = repository.clone();
     let cache_state = state_target.clone();
     let state_synced = state_target.clone();
+    let state_synced_from = state_current.clone();
     with_operation::<_, SyncError, _>(repository_current.file_system(), async |operation| {
         let cache_task = lore_spawn!(async move {
             // Ignore errors during caching
@@ -1080,6 +1127,13 @@ pub(crate) async fn sync(
             // any local history when going backwards
             if location == LoreBranchLocation::Remote {
                 sync_store_branch_latest(repository.clone(), target_branch, revision).await?;
+                Box::pin(advance_link_latests(
+                    &repository,
+                    state_synced_from.clone(),
+                    state_synced.clone(),
+                    target_branch,
+                ))
+                .await;
             }
         }
 
@@ -1560,6 +1614,7 @@ pub async fn realize_changes(
             dry_run,
             merge_current.map(crate::fs::realize::MergeCurrent::new),
             Some(&crate::fs::realize::EmptiedDirectories::Excluded),
+            false,
             stats,
         )
         .await

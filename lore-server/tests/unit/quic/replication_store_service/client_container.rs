@@ -125,12 +125,10 @@ fn make_config() -> ClientContainerConfig {
 
 mod integration {
     use std::net::SocketAddr;
-    use std::net::UdpSocket;
     use std::sync::Arc;
 
     use lore_base::lore_spawn;
     use lore_base::runtime::LORE_CONTEXT;
-    use lore_server::quic::quinn::QuinnConfigBuilder;
     use lore_server::quic::quinn::QuinnServer;
     use lore_server::quic::tests::TestHandlerFactory;
     use lore_server::quic::tests::server_certs;
@@ -139,6 +137,7 @@ mod integration {
     use lore_transport::quic::client::CertificateSettings;
 
     use super::*;
+    use crate::quic::config_on_loopback_socket;
     use crate::store::test_support::test_store_create;
 
     /// The default initial window is ~12 KB (10 × 1,200-byte datagrams).
@@ -150,14 +149,11 @@ mod integration {
         immutable_store: Arc<dyn ImmutableStore>,
         mutable_store: Arc<dyn MutableStore>,
     ) -> (SocketAddr, QuinnServer) {
-        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
-        let server_addr = socket.local_addr().unwrap();
-        drop(socket);
+        let (builder, server_addr) = config_on_loopback_socket();
 
         let (cert_path, key_path, _ca) = server_certs().expect("Bad server cert paths");
         let server = QuinnServer::start(
-            QuinnConfigBuilder::new()
-                .address(server_addr)
+            builder
                 .cert_file(cert_path)
                 .pkey_file(key_path)
                 .stream_handler_factory(Box::new(TestHandlerFactory::new(
@@ -480,6 +476,77 @@ mod regenerate_client {
         );
     }
 
+    #[tokio::test]
+    async fn only_one_of_two_concurrent_regenerations_replaces_the_client() {
+        let (tx, rx) = mpsc::channel(2);
+        let factory = Arc::new(CapturingFactory {
+            rx: rx.into(),
+            captured_cwnd: Arc::new(Mutex::new(Vec::new())),
+        });
+        tx.send(Ok(MockClient::new()))
+            .await
+            .expect("send the initial client");
+        tx.send(Ok(MockClient::new()))
+            .await
+            .expect("send the replacement");
+        let container = ClientContainer::new(factory, make_config())
+            .await
+            .expect("factory create");
+
+        let (first, second) = tokio::join!(
+            container.regenerate_client(0, GenerateClientReason::ConnectionFailed),
+            container.regenerate_client(0, GenerateClientReason::ConnectionFailed),
+        );
+
+        let mut outcomes = [
+            first.expect("first regeneration"),
+            second.expect("second regeneration"),
+        ];
+        outcomes.sort();
+        assert_eq!(outcomes, [false, true]);
+        assert_eq!(container.epoch(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_regeneration_after_a_connection_failure_retries_until_it_connects() {
+        let (tx, rx) = mpsc::channel(15);
+        let factory = Arc::new(CapturingFactory {
+            rx: rx.into(),
+            captured_cwnd: Arc::new(Mutex::new(Vec::new())),
+        });
+        tx.send(Ok(MockClient::new()))
+            .await
+            .expect("send the initial client");
+        let config = ClientContainerConfig {
+            regenerate_retry_policy: RetryPolicy::builder()
+                .with_initial_backoff_millis(50)
+                .with_max_backoff_millis(1_000)
+                .with_limit(300)
+                .build(),
+            ..make_config()
+        };
+        let container = ClientContainer::new(factory, config)
+            .await
+            .expect("factory create");
+        for _ in 1..10 {
+            tx.send(Err(ProtocolError::internal("test-error")))
+                .await
+                .expect("send error");
+        }
+
+        let regen = container.regenerate_client(0, GenerateClientReason::ConnectionFailed);
+        tokio::pin!(regen);
+        tokio::select! {
+            _ = &mut regen => panic!("regeneration should still be retrying"),
+            () = tokio::time::sleep(Duration::from_millis(100)) => {},
+        }
+        assert!(!container.is_healthy());
+
+        tx.send(Ok(MockClient::new())).await.expect("send success");
+        assert!(regen.await.expect("regeneration should connect"));
+        assert!(container.is_healthy());
+    }
+
     /// A regeneration swaps the new client in without waiting for requests on the old one. Those
     /// requests finish on the old client, which stays open until the last of them ends, while
     /// requests issued after the swap go to the new client.
@@ -727,10 +794,9 @@ mod lease {
         let (_, _, first) = container.lease(RequestKind::Get, None);
         let (_, _, second) = container.lease(RequestKind::Get, None);
         let (_, _, put) = container.lease(RequestKind::Put, None);
-        assert_eq!(container.inflight(RequestKind::Get), 2);
-        assert_eq!(container.inflight(RequestKind::Put), 1);
-        assert_eq!(container.inflight(RequestKind::Query), 0);
-        assert_eq!(container.inflight_total(), 3);
+        assert_eq!(container.inflight_with_total(RequestKind::Get), (2, 3));
+        assert_eq!(container.inflight_with_total(RequestKind::Put), (1, 3));
+        assert_eq!(container.inflight_with_total(RequestKind::Query), (0, 3));
         drop(put);
 
         drop(first);

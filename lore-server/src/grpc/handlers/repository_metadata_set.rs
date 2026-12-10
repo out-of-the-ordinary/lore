@@ -11,7 +11,6 @@ use lore_proto::RepositoryMetadataSetRequest;
 use lore_proto::RepositoryMetadataSetResponse;
 use lore_revision::metadata::Metadata;
 use lore_revision::metadata::MetadataType;
-use lore_revision::metadata::repository::READ_ONLY_KEYS;
 use lore_revision::repository;
 use lore_revision::repository::RepositoryContext;
 use lore_revision::state::no_link_traversal;
@@ -30,6 +29,9 @@ use crate::grpc::get_user_id;
 use crate::grpc::get_verified_token;
 use crate::grpc::get_write_token;
 use crate::grpc::no_repository_access_status;
+use crate::grpc::read_proposed_metadata;
+use crate::grpc::repository_metadata::authorize_unmergeable;
+use crate::grpc::repository_metadata::validate_read_only_fields;
 use crate::grpc::warn_error_to_status;
 use crate::util::setup_execution;
 
@@ -52,32 +54,6 @@ pub fn label_only_change(current: &Metadata, proposed: &Metadata) -> bool {
         entries
     }
     unlabeled(current.raw_entries()) == unlabeled(proposed)
-}
-
-/// Validate that read-only fields have not been changed between the current and proposed
-/// metadata blobs.
-fn validate_read_only_fields(current: &Metadata, proposed: &Metadata) -> Result<(), Status> {
-    for key in READ_ONLY_KEYS {
-        let current_value = current.get_typed(key);
-        let proposed_value = proposed.get_typed(key);
-
-        match (current_value, proposed_value) {
-            (Ok((current_bytes, current_type)), Ok((proposed_bytes, proposed_type))) => {
-                if current_type != proposed_type || current_bytes != proposed_bytes {
-                    return Err(Status::invalid_argument(format!(
-                        "cannot modify read-only key '{key}'"
-                    )));
-                }
-            }
-            (Ok(_), Err(_)) => {
-                return Err(Status::invalid_argument(format!(
-                    "cannot remove read-only key '{key}'"
-                )));
-            }
-            (Err(_), Ok(_) | Err(_)) => {}
-        }
-    }
-    Ok(())
 }
 
 /// Validate that all Address-typed values in the proposed metadata blob reference existing
@@ -113,6 +89,8 @@ async fn validate_binary_blobs(
     Ok(())
 }
 
+/// `RepositoryService.RepositoryMetadataSet` handler: the compare-and-swap of the repository
+/// metadata pointer, validated and authorized as the `lore.repository.v1` handler's is.
 #[tracing::instrument(name = "RepositoryMetadataSet::handle", skip_all)]
 pub async fn handler(
     request: Request<RepositoryMetadataSetRequest>,
@@ -174,24 +152,22 @@ pub async fn handler(
                 Metadata::new()
             };
 
-            let proposed_metadata = Metadata::deserialize(repository.clone(), new_hash)
-                .await
-                .filter_slow_down()?
-                .map_err(|err| {
-                    warn_error_to_status(&err, |err| {
-                        Status::invalid_argument(format!(
-                            "failed to deserialize proposed metadata: {err}"
-                        ))
-                    })
-                })?;
+            let proposed_metadata = read_proposed_metadata(repository.clone(), new_hash).await?;
 
             // A `label` grant without `write` may only change `label/` keys
             if !write && !label_only_change(&current_metadata, &proposed_metadata) {
                 return Err(no_repository_access_status());
             }
 
-            // Validate read-only fields are unchanged
             validate_read_only_fields(&current_metadata, &proposed_metadata)?;
+            authorize_unmergeable(
+                &authorizer,
+                &extensions,
+                repository_id.into(),
+                &current_metadata,
+                &proposed_metadata,
+            )
+            .await?;
 
             // Validate binary blob references exist
             validate_binary_blobs(repository.clone(), &proposed_metadata).await?;

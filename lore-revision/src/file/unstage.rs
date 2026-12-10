@@ -13,7 +13,6 @@ use serde::Serialize;
 
 use crate::errors::*;
 use crate::event;
-use crate::event::EventError;
 use crate::file::stage::route_layer_paths;
 use crate::filter::Filter;
 use crate::filter::FilterMode;
@@ -22,7 +21,6 @@ use crate::fs::filesystem_provider::InstanceOperation;
 use crate::fs::filesystem_provider::InstanceOperationImpl;
 use crate::fs::filesystem_provider::with_operation;
 use crate::interface::LoreArray;
-use crate::interface::LoreError;
 use crate::interface::LoreFileAction;
 use crate::interface::LoreString;
 use crate::layer;
@@ -46,6 +44,7 @@ use crate::repository::RepositoryWriteToken;
 use crate::repository::is_reserved_node_name;
 use crate::state;
 use crate::state::Clear;
+use crate::state::FoundNode;
 use crate::state::LinkPin;
 use crate::state::Mark;
 use crate::state::NodeMapping;
@@ -169,21 +168,6 @@ pub enum UnstageError {
     SharedStoreNotFound,
     TokenNotFound,
     MissingIdentity,
-}
-
-impl EventError for UnstageError {
-    fn translated(&self) -> LoreError {
-        match self {
-            UnstageError::InvalidArguments(_) | UnstageError::InvalidPath(_) => {
-                LoreError::InvalidArguments
-            }
-            _ => LoreError::Internal,
-        }
-    }
-
-    fn inner(&self) -> String {
-        self.to_string()
-    }
 }
 
 #[derive(Default)]
@@ -353,7 +337,6 @@ async fn unstage_parent(
         process_link_unstage_updates(
             repository.clone(),
             token,
-            state_current.clone(),
             state_staged.clone(),
             link_tracker.clone(),
         )
@@ -462,7 +445,6 @@ async fn unstage_from_layer(
     process_link_unstage_updates(
         layer_state.repository.clone(),
         token,
-        layer_state.state_current.clone(),
         layer_state.state_staged.clone(),
         link_tracker,
     )
@@ -798,29 +780,28 @@ async fn resolve_unstage_target(
     node_path: &RelativePath,
     link_tracker: &Arc<LinkTracker>,
 ) -> Result<Option<UnstageTarget>, UnstageError> {
-    let node_link = match state_staged
-        .find_node_link(repository.clone(), node_path.as_str())
+    let found = match state_staged
+        .locate_node(repository.clone(), node_path.as_str())
         .await
     {
-        Ok(node_link) => node_link,
+        Ok(found) => found,
         Err(err) if err.is_node_not_found() => return Ok(None),
         Err(err) => return Err(err).forward::<UnstageError>("Failed to find subnode"),
     };
 
-    if node_link.repository == repository.id {
+    if let Some(node_id) = found.own_node() {
         return Ok(Some(UnstageTarget {
             repository,
             state_current,
             state_staged,
-            node_id: node_link.node,
+            node_id,
         }));
     }
 
     lore_debug!(
-        "Transition into linked repository: from {} to {}, node={}",
+        "Transition into linked repository: from {} to {}",
         repository.id,
-        node_link.repository,
-        node_link.node
+        found.identity().repository,
     );
 
     let chain = crate::link::resolve_tracked_link_chain(
@@ -845,14 +826,14 @@ async fn resolve_unstage_target(
     .forward::<UnstageError>("Failed to deserialize revision state")?;
 
     let node_id = state_staged
-        .find_relative_node_link(
+        .locate_node_below(
             repository.clone(),
             chain.innermost.node,
             chain.remainder_path.as_str(),
         )
         .await
-        .forward::<UnstageError>("Failed to find node in linked repository")?
-        .node;
+        .and_then(FoundNode::into_own_node)
+        .forward::<UnstageError>("Failed to find node in linked repository")?;
 
     Ok(Some(UnstageTarget {
         repository,
@@ -1309,9 +1290,11 @@ async fn unstage_node(
             });
         }
 
-        // After clearing Staged, re-check filesystem: clear Dirty if file matches current
-        // revision. If still differs, preserve Dirty.
+        // With Staged cleared, a file that matches the current revision is clean, so its dirty
+        // flags go too. A moved file keeps them whatever its content: clearing them drops the
+        // move action, and the next commit would then take the move the caller unstaged.
         if node.is_dirty()
+            && !node.is_dirty_move()
             && node.is_file()
             && let Ok(info) = operation.file_info(&node_path).await
             && info.is_file()
@@ -1377,7 +1360,9 @@ async fn unstage_node(
                 link_metadata.revision,
             )
             .await
-            .forward::<UnstageError>("Failed to unstage link nodes")?;
+            .forward_with::<UnstageError, _>(|| {
+                format!("Failed to fetch the link at {node_path}")
+            })?;
 
         if was_staged_delete
             && !link_committed(
@@ -1675,20 +1660,12 @@ async fn unstage_replacement(
 async fn process_link_unstage_updates(
     repository: Arc<RepositoryContext>,
     token: &RepositoryWriteToken,
-    state_current: Arc<State>,
     state_staged: Arc<State>,
     link_tracker: Arc<LinkTracker>,
 ) -> Result<(), UnstageError> {
-    link::drain_link_tracker(
-        repository,
-        token,
-        state_current,
-        state_staged,
-        &link_tracker,
-        false,
-    )
-    .await
-    .forward::<UnstageError>("Failed to unstage link nodes")
+    link::drain_link_tracker(repository, token, state_staged, &link_tracker, false)
+        .await
+        .forward::<UnstageError>("Failed to unstage link nodes")
 }
 
 /// Puts the pin and the mounted node of `current`, the current revision's link, back on `node`, the
@@ -1792,7 +1769,7 @@ fn demote_subnodes_to_dirty<'a>(
             let next_child_sibling = child_node.sibling();
 
             let Some(child_name) = child_block
-                .node_name_ref_or_skip(child_node_index, child_node_id)
+                .node_name_ref_or_skip(child_node_id)
                 .forward::<UnstageError>("Failed to read node name")?
             else {
                 child_node_iter = next_child_sibling;

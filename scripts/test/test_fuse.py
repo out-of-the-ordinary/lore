@@ -3,8 +3,8 @@
 """FUSE instances served by the background service: clone, read, sync, a clone
 that starts the service, a service stop that meets a busy mount, a forced stop after a
 replacement service remounted, two service starts racing one that is mounting, the
-relayed staged-link and latest-list listings, an interactive commit through the mount,
-and a diff after a sync."""
+relayed staged-link and latest-list listings, a listing of the shared stores outside the
+service, an interactive commit through the mount, and a diff after a sync."""
 
 import contextlib
 import errno
@@ -21,13 +21,20 @@ from time import monotonic, sleep
 
 import pytest
 from error_types import MountsBusyError, RepositoryAlreadyExistsError, RevisionNotFound
-from lore_parsers import parse_status_json
+from lore_parsers import assert_instance_listed, parse_status_json
 from service_util import (
     LORE_NO_SERVICE_MESSAGE,
     LORE_SERVICE_CLAIM_REFUSED_MESSAGE,
     LORE_SERVICE_ENVIRONMENT,
     LORE_SERVICE_SOCKET_VAR,
     SERVICE_UNAVAILABLE,
+)
+from test_utils import (
+    commit_and_push_files,
+    shared_stores_listed_outside_the_service,
+    store_listing,
+    view_file,
+    working_tree_files,
 )
 
 from lore import Lore, external_root
@@ -184,11 +191,7 @@ def test_reset_through_fuse_puts_back_the_spelling_the_revision_holds(
 def store_holding(repo: Lore, instance: Lore) -> str | None:
     """The path of the shared store whose registry lists `instance`, read through
     `repo`, an ordinary clone, or `None` where none lists it."""
-    wanted = os.path.realpath(instance.path)
-    for store, entry in repo.shared_store_list(include_instances=True).entries.items():
-        if any(os.path.realpath(path) == wanted for _, path in entry.instances or []):
-            return store
-    return None
+    return store_listing(repo.shared_store_list(include_instances=True), instance)
 
 
 @pytest.mark.smoke
@@ -213,6 +216,23 @@ def test_fuse_clone_uses_a_shared_store_unasked(
     assert store is not None and os.path.realpath(store).startswith(base + os.sep), (
         f"the store under {base} lists the clone, not {store}"
     )
+
+
+@pytest.mark.smoke
+def test_shared_store_list_outside_the_service_lists_a_mounted_clone(
+    new_lore_repo, fuse_mounts
+):
+    """A listing of the shared stores with their instances, run outside the
+    service with relaying off, lists a mounted virtual clone, whose store the
+    service holds for as long as it serves the clone, rather than waiting for
+    the store until the service stops."""
+    repo: Lore = new_lore_repo()
+    repo.write_commit_push("initial", {"readme.txt": b"listed beside the service\n"})
+    fuse = fuse_clone(repo, fuse_mounts)
+
+    stores, output = shared_stores_listed_outside_the_service(repo)
+
+    assert store_listing(stores, fuse) is not None, output
 
 
 @pytest.mark.smoke
@@ -1070,6 +1090,46 @@ def test_instance_delete_unmounts_and_removes_a_fuse_instance(
 
 
 @pytest.mark.smoke
+def test_instance_list_reports_a_fuse_instance_beside_an_ordinary_one(
+    new_lore_repo, fuse_mounts
+):
+    """The service lists a FUSE instance as mounted, and the line of an ordinary
+    instance over the same store ends at its revision. Once the service has
+    stopped, a command in its own process still lists the FUSE instance, not
+    stale, with an unknown mount state: only a service holds the mounts.
+
+    The service is stopped before that listing: while it serves the mount it holds
+    the shared store, and a command in another process waits for it. The stop
+    detaches the mount and keeps its mount point. The FUSE instance's path still
+    exists, so its registration isn't listed as stale. An instance that
+    `Lore.clone` returns shares its origin's environment, so the ordinary instance
+    gets an environment of its own, which keeps its commands in their own
+    process."""
+    repo: Lore = new_lore_repo(environment_vars=LORE_SERVICE_ENVIRONMENT.copy())
+    repo.write_commit_push("initial", {"readme.txt": b"hello\n"})
+    fuse = fuse_clone(repo, fuse_mounts)
+    ordinary: Lore = repo.clone(use_shared_store=True)
+
+    text = fuse.repository_instance_list()
+    relayed = fuse.repository_instance_list(json=True)
+    assert_instance_listed(text, relayed, fuse.path, "fuse", "mounted")
+    assert_instance_listed(text, relayed, ordinary.path, "none", "notMounted")
+
+    repo.service_stop()
+    assert not is_mounted(fuse.path), "the stopped service detaches the mount"
+    assert os.path.isdir(fuse.path), "the mount point outlives the mount"
+    ordinary.environment_vars = {
+        **ordinary.environment_vars,
+        "LORE_USE_SERVICE": "0",
+    }
+    text = ordinary.repository_instance_list()
+    in_process = ordinary.repository_instance_list(json=True)
+    entry = assert_instance_listed(text, in_process, fuse.path, "fuse", "unknown")
+    assert entry["stale"] == 0, entry
+    assert_instance_listed(text, in_process, ordinary.path, "none", "notMounted")
+
+
+@pytest.mark.smoke
 def test_forced_create_and_clone_refuse_to_replace_a_fuse_instance(
     new_lore_repo, fuse_mounts, global_dir_name
 ):
@@ -1354,6 +1414,112 @@ def test_a_move_by_rename_mounts_fuse_instances_again_from_the_new_root(
     assert not target.exists()
 
 
+# The example view: `a/b` named, `a/c/file.txt` named, `.bat` files below `a`
+# kept, and `a/d` holding only `some.thing`, which the view excludes.
+EXAMPLE_VIEW = ["**", "!/a/**/*.bat", "!/a/b/", "!/a/c/file.txt"]
+EXAMPLE_FILES = [
+    "a/b/x.txt",
+    "a/c/file.txt",
+    "a/c/other.txt",
+    "a/d/some.thing",
+    "a/e/f/deep.bat",
+    "top.txt",
+]
+
+
+@pytest.mark.smoke
+def test_a_fuse_instance_lists_the_directories_a_plain_instance_creates_under_a_view(
+    new_lore_repo, fuse_mounts, scratch_dir
+):
+    """Under `**`, `!/a/**/*.bat`, `!/a/b/` and `!/a/c/file.txt`, a FUSE instance freshly
+    mounted lists the directories and files a plain instance of the same revision and view
+    holds: `a/b`, `a/c` and the directories holding a `.bat`, and no `a/d`."""
+    repo: Lore = new_lore_repo(environment_vars=LORE_SERVICE_ENVIRONMENT.copy())
+    commit_and_push_files(repo, EXAMPLE_FILES)
+    view = view_file(scratch_dir, "example", EXAMPLE_VIEW)
+    plain: Lore = repo.clone(view=view)
+
+    fuse = repo.clone(view=view, vfs="fuse", use_shared_store=True)
+    fuse_mounts.append(fuse.path)
+
+    held = working_tree_files(plain, directories=True)
+    assert "a/d" not in held
+    assert working_tree_files(fuse, directories=True) == held
+
+
+def example_fuse_instance(
+    new_lore_repo, fuse_mounts, scratch_dir
+) -> tuple[Lore, Lore, str]:
+    """A repository holding `EXAMPLE_FILES`, a FUSE instance of it under `EXAMPLE_VIEW`
+    listed once whole, and the view's file."""
+    repo: Lore = new_lore_repo(environment_vars=LORE_SERVICE_ENVIRONMENT.copy())
+    commit_and_push_files(repo, EXAMPLE_FILES)
+    view = view_file(scratch_dir, "example", EXAMPLE_VIEW)
+    fuse = repo.clone(view=view, vfs="fuse", use_shared_store=True)
+    fuse_mounts.append(fuse.path)
+    assert "a/d" not in working_tree_files(fuse, directories=True)
+    return repo, fuse, view
+
+
+@pytest.mark.smoke
+def test_a_fuse_instance_lists_what_a_freshly_cloned_instance_holds_after_a_sync_under_a_view(
+    new_lore_repo, fuse_mounts, scratch_dir
+):
+    """After a sync that gives `a/d` a kept `.bat` two levels down and takes `a/e`'s only
+    one, a FUSE instance listed before the sync lists what an instance freshly cloned at
+    the new revision with the same view holds: `a/d` and no `a/e`."""
+    repo, fuse, view = example_fuse_instance(new_lore_repo, fuse_mounts, scratch_dir)
+    repo.write_files({"a/d/g/h/new.bat": "a/d/g/h/new.bat"})
+    os.remove(os.path.join(repo.path, "a", "e", "f", "deep.bat"))
+    repo.stage(scan=True)
+    repo.commit()
+    repo.push()
+
+    fuse.sync()
+
+    held = working_tree_files(repo.clone(view=view), directories=True)
+    assert "a/d" in held and "a/e" not in held
+    assert working_tree_files(fuse, directories=True) == held
+
+
+@pytest.mark.smoke
+def test_a_fuse_instance_lists_what_a_plain_instance_holds_after_a_view_change(
+    new_lore_repo, fuse_mounts, scratch_dir
+):
+    """After a sync to a view that keeps `.thing` files below `a` in place of `.bat` ones, a
+    FUSE instance listed under the example view lists what a plain instance cloned with
+    the new view holds: `a/d`, and neither `a/c` nor `a/e`."""
+    repo, fuse, _ = example_fuse_instance(new_lore_repo, fuse_mounts, scratch_dir)
+    view = view_file(scratch_dir, "things", ["**", "!/a/**/*.thing", "!/a/b/"])
+
+    fuse.sync(view=view)
+
+    held = working_tree_files(repo.clone(view=view), directories=True)
+    assert "a/d" in held and "a/c" not in held and "a/e" not in held
+    assert working_tree_files(fuse, directories=True) == held
+
+
+@pytest.mark.smoke
+def test_a_directory_a_fuse_instance_leaves_out_of_its_listing_is_still_found(
+    new_lore_repo, fuse_mounts, scratch_dir
+):
+    """`a/d`, which the example view leaves out of the listing of `a`, is still found by
+    name: it stats as a directory, lists nothing, and takes `mkdir -p` below it, which
+    makes it hold a local change and so be listed."""
+    _, fuse, _ = example_fuse_instance(new_lore_repo, fuse_mounts, scratch_dir)
+    a = os.path.join(fuse.path, "a")
+    d = os.path.join(a, "d")
+
+    assert "d" not in os.listdir(a)
+    assert stat.S_ISDIR(os.stat(d).st_mode)
+    assert os.listdir(d) == []
+
+    os.makedirs(os.path.join(d, "out", "deeper"))
+
+    assert os.path.isdir(os.path.join(d, "out", "deeper"))
+    assert "d" in os.listdir(a)
+
+
 def status_of(instance: Lore) -> dict[str, bool]:
     """The paths `lore status` reports of `instance`, each with whether it is staged."""
     return {
@@ -1379,11 +1545,24 @@ def linking_repositories(new_lore_repo, link_path: str) -> tuple[Lore, Lore, str
     return parent, linked, base
 
 
-def assert_read_only_and_empty(path: str) -> None:
-    """The directory at `path` lists nothing, carries no write bit, and refuses a file: the
-    kernel refuses it by the mode, and the mount, which answers `EROFS`, a caller the mode does
-    not stop."""
-    assert listing(path) == []
+# What the linked repository of `linking_repositories` holds, by path.
+LINKED = {"linked.txt": "linked content\n", "sub/deep.txt": "deep\n"}
+
+
+def assert_read_only_serving(path: str, files: dict[str, str]) -> None:
+    """The directory at `path` serves `files`, by path below it, and nothing else, with no write
+    bit on it or anything below it, and refuses a new file: the kernel refuses it by the mode,
+    and the mount, which answers `EROFS`, a caller the mode does not stop."""
+    served = {}
+    for directory, directories, names in os.walk(path):
+        for name in [*directories, *names]:
+            mode = os.stat(os.path.join(directory, name)).st_mode
+            assert mode & 0o222 == 0, f"{name}: {oct(mode)}"
+        for name in names:
+            served[os.path.relpath(os.path.join(directory, name), path)] = Path(
+                directory, name
+            ).read_text()
+    assert served == files
     mode = os.stat(path).st_mode
     assert stat.S_ISDIR(mode) and mode & 0o222 == 0, oct(mode)
     with pytest.raises(OSError) as refused:
@@ -1395,9 +1574,9 @@ def assert_read_only_and_empty(path: str) -> None:
 def test_a_commit_after_a_sync_brings_a_link_leaves_the_linked_repository_whole(
     new_lore_repo, fuse_mounts
 ):
-    """A sync bringing a link serves it as an empty, read-only directory, and a commit after it
-    commits only the parent's own change: the linked repository keeps its files and the link
-    its pin."""
+    """A sync bringing a link serves it read-only with the content of the revision it pins, and
+    a commit after it commits only the parent's own change: the linked repository keeps its
+    files and the link its pin."""
     parent, linked, base = linking_repositories(new_lore_repo, "vendor/lib")
     pin = linked.branch_info().local_latest
     fuse = parent.clone(vfs="fuse", use_shared_store=True, revision=base)
@@ -1405,7 +1584,7 @@ def test_a_commit_after_a_sync_brings_a_link_leaves_the_linked_repository_whole(
 
     fuse.sync()
     assert listing(fuse.path) == ["README.txt", "vendor"]
-    assert_read_only_and_empty(os.path.join(fuse.path, "vendor", "lib"))
+    assert_read_only_serving(os.path.join(fuse.path, "vendor", "lib"), LINKED)
     fuse.write_files({"README.txt": "edited\n"})
     fuse.stage(scan=True)
     assert status_of(fuse) == {"README.txt": True}
@@ -1424,17 +1603,17 @@ def test_a_commit_after_a_sync_brings_a_link_leaves_the_linked_repository_whole(
 
 
 @pytest.mark.smoke
-def test_a_link_at_the_root_is_served_as_an_empty_read_only_directory(
+def test_a_link_at_the_root_is_served_read_only_with_the_content_it_pins(
     new_lore_repo, fuse_mounts
 ):
-    """A FUSE instance of a revision holding a link at its root lists the link as an empty,
-    read-only directory beside the root's files, and takes writes beside it."""
+    """A FUSE instance of a revision holding a link at its root serves the link read-only with
+    the content of the revision it pins, beside the root's files, and takes writes beside it."""
     parent, _, _ = linking_repositories(new_lore_repo, "lib")
     fuse = fuse_clone(parent, fuse_mounts)
 
     assert listing(fuse.path) == ["README.txt", "lib"]
     assert cat(os.path.join(fuse.path, "README.txt")) == b"baseline\n"
-    assert_read_only_and_empty(os.path.join(fuse.path, "lib"))
+    assert_read_only_serving(os.path.join(fuse.path, "lib"), LINKED)
     fuse.write_files({"new.txt": "new\n"})
     assert status_of(fuse) == {"new.txt": False}
 
@@ -1442,24 +1621,41 @@ def test_a_link_at_the_root_is_served_as_an_empty_read_only_directory(
 @pytest.mark.smoke
 @pytest.mark.parametrize("force", [False, True], ids=["checked", "forced"])
 def test_link_update_and_remove_on_a_fuse_instance_commit_and_push(
-    new_lore_repo, fuse_mounts, force
+    new_lore_repo, fuse_mounts, lore_service_runner, force
 ):
-    """`lore link update` moving a link's pin and `lore link remove` work on a FUSE instance,
-    writing nothing through the mount, and what they commit and push is what an ordinary clone
-    then holds."""
+    """`lore link update` moving a link's pin and `lore link remove` on a FUSE instance change
+    what the mount serves at once, and a remount before their commit serves what they staged.
+    Each commit leaves status clean, and what they push is what an ordinary clone then holds."""
     parent, linked, _ = linking_repositories(new_lore_repo, "vendor/lib")
     fuse = fuse_clone(parent, fuse_mounts)
+    lib = os.path.join(fuse.path, "vendor", "lib")
+    assert_read_only_serving(lib, LINKED)
     linked.write_commit_push("Linked two", {"two.txt": "two\n"})
 
+    def remount() -> None:
+        killed = lore_service_runner.service_processes[None]
+        killed.kill()
+        killed.wait()
+        fuse.status()
+
     fuse.link_update("vendor/lib")
+    moved = {**LINKED, "two.txt": "two\n"}
+    assert_read_only_serving(lib, moved)
+    remount()
+    assert_read_only_serving(lib, moved)
     fuse.commit("Move the pin")
+    assert status_of(fuse) == {}
     fuse.push()
     check: Lore = parent.clone()
     check.sync()
     assert check.read_files()["vendor/lib/two.txt"] == "two\n"
 
     fuse.link_remove("vendor/lib", force=force)
+    assert listing(os.path.join(fuse.path, "vendor")) == []
+    remount()
+    assert listing(os.path.join(fuse.path, "vendor")) == []
     fuse.commit("Remove the link")
+    assert status_of(fuse) == {}
     fuse.push()
     check.sync()
     assert check.read_files() == {"README.txt": "baseline\n"}
