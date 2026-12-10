@@ -142,9 +142,7 @@ async fn code_for(policy: Option<Arc<ClientPolicy>>, user_agent: Option<&str>) -
             .insert(USER_AGENT, ua.parse().unwrap());
     }
     let response = service.call(request).await.unwrap();
-    Status::from_header_map(response.headers())
-        .map(|s| s.code())
-        .unwrap_or(Code::Ok)
+    Status::from_header_map(response.headers()).map_or(Code::Ok, |s| s.code())
 }
 
 mod layer {
