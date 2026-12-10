@@ -36,15 +36,15 @@ use crate::grpc::warn_error_to_status;
 use crate::util::setup_execution;
 
 /// Whether `proposed` changes nothing but `label/` entries, the only change a `label` grant
-/// permits. Compares the raw entries, not `walk`, because readers take the first entry for a
-/// key and fail on an unknown tag: `proposed` must have no repeated key and no unknown tag, and
-/// its non-`label/` entries must equal `current`'s byte for byte, in order.
+/// permits. Compares the raw entries, not `walk`, because readers fail on an unknown tag:
+/// `proposed` must have no unknown tag, and its non-`label/` entries must equal `current`'s byte
+/// for byte, in order. Repeated keys are not checked here: `read_proposed_metadata` refuses them
+/// before the handlers call this.
 pub fn label_only_change(current: &Metadata, proposed: &Metadata) -> bool {
     let proposed = proposed.raw_entries();
-    let mut keys = std::collections::HashSet::new();
     if !proposed
         .iter()
-        .all(|(key, _, tag)| MetadataType::try_from(*tag).is_ok() && keys.insert(*key))
+        .all(|(_, _, tag)| MetadataType::try_from(*tag).is_ok())
     {
         return false;
     }

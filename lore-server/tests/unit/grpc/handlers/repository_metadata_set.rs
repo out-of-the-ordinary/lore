@@ -221,8 +221,86 @@ async fn write_token_still_sets_any_key() {
     );
 }
 
+/// The serialized bytes of a metadata blob with exactly these (key, value, raw tag) entries, in
+/// order, however malformed: no setter can express a repeated key or an unknown tag.
+fn raw_blob(entries: &[(&str, &str, u32)]) -> bytes::Bytes {
+    let mut raw = Vec::new();
+    raw.extend_from_slice(&0x6D657461u32.to_ne_bytes());
+    raw.extend_from_slice(&1u32.to_ne_bytes());
+    for (key, value, tag) in entries {
+        raw.extend_from_slice(&(key.len() as u32).to_ne_bytes());
+        raw.extend_from_slice(&(value.len() as u32).to_ne_bytes());
+        raw.extend_from_slice(&tag.to_ne_bytes());
+        raw.extend_from_slice(key.as_bytes());
+        raw.extend_from_slice(value.as_bytes());
+    }
+    bytes::Bytes::from(raw)
+}
+
+/// Sets a repository metadata blob of exactly `entries`, from nothing, as `authorizer` allows.
+async fn set_raw(
+    authorizer: Arc<dyn RepositoryAuthorizer>,
+    entries: &[(&str, &str, u32)],
+) -> Result<bool, Status> {
+    let (immutable, mutable, execution) = test_store_create().await.unwrap();
+    LORE_CONTEXT
+        .scope(execution, async move {
+            let repo_ctx = Arc::new(RepositoryContext::new_server_context(
+                immutable.clone(),
+                mutable.clone(),
+                Context::from(REPOSITORY_ID).into(),
+                allow_all_repositories(),
+            ));
+            let address = lore_revision::immutable::write_with_tracker(
+                repo_ctx.clone(),
+                Context::default(),
+                raw_blob(entries),
+                lore_revision::immutable::write_options_from_repository(repo_ctx)
+                    .with_local_cache_priority(),
+                None,
+            )
+            .await
+            .unwrap();
+            let request = Request::new(RepositoryMetadataSetRequest {
+                repository_id: REPOSITORY_ID.to_vec().into(),
+                expected_hash: vec![0u8; 32].into(),
+                new_hash: address.hash.into(),
+            });
+            handler(request, authorizer, immutable, mutable)
+                .await
+                .map(|response| response.into_inner().success)
+        })
+        .await
+}
+
+#[tokio::test]
+async fn label_token_refused_for_duplicate_label_keys() {
+    let err = set_raw(
+        Arc::new(LabelOnlyAuthorizer),
+        &[
+            (
+                "label/x",
+                "1",
+                lore_revision::metadata::MetadataType::String as u32,
+            ),
+            (
+                "label/x",
+                "2",
+                lore_revision::metadata::MetadataType::String as u32,
+            ),
+        ],
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.code(), Code::InvalidArgument);
+    assert!(
+        err.message().contains("more than once"),
+        "{}",
+        err.message()
+    );
+}
+
 mod label_only_change {
-    use bytes::Bytes;
     use lore_revision::metadata::Metadata;
 
     use super::*;
@@ -241,20 +319,11 @@ mod label_only_change {
                     Context::from(REPOSITORY_ID).into(),
                     allow_all_repositories(),
                 ));
-                let mut raw = Vec::new();
-                raw.extend_from_slice(&0x6D657461u32.to_ne_bytes());
-                raw.extend_from_slice(&1u32.to_ne_bytes());
-                for (key, value, tag) in entries {
-                    raw.extend_from_slice(&(key.len() as u32).to_ne_bytes());
-                    raw.extend_from_slice(&(value.len() as u32).to_ne_bytes());
-                    raw.extend_from_slice(&tag.to_ne_bytes());
-                    raw.extend_from_slice(key.as_bytes());
-                    raw.extend_from_slice(value.as_bytes());
-                }
+                let raw = raw_blob(entries);
                 let address = lore_revision::immutable::write_with_tracker(
                     repo.clone(),
                     Context::default(),
-                    Bytes::from(raw),
+                    raw,
                     lore_revision::immutable::write_options_from_repository(repo.clone())
                         .with_local_cache_priority(),
                     None,
@@ -287,24 +356,9 @@ mod label_only_change {
     }
 
     #[tokio::test]
-    async fn duplicate_keys_are_refused() {
-        let current = blob(&[("name", "a", STRING)]).await;
-        // A reader takes the first `name`, so the diff must not take the last.
-        let proposed = blob(&[("name", "b", STRING), ("name", "a", STRING)]).await;
-        assert!(!label_only_change(&current, &proposed));
-        let proposed = blob(&[
-            ("name", "a", STRING),
-            ("label/x", "1", STRING),
-            ("label/x", "2", STRING),
-        ])
-        .await;
-        assert!(!label_only_change(&current, &proposed));
-    }
-
-    #[tokio::test]
     async fn unknown_tag_is_refused() {
         let current = blob(&[("name", "a", STRING)]).await;
-        let proposed = blob(&[("name", "x", 99), ("name", "a", STRING)]).await;
+        let proposed = blob(&[("name", "x", 99)]).await;
         assert!(!label_only_change(&current, &proposed));
         let proposed = blob(&[("name", "a", STRING), ("label/x", "1", 99)]).await;
         assert!(!label_only_change(&current, &proposed));
