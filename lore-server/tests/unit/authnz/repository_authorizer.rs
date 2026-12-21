@@ -15,6 +15,10 @@ use lore_server::settings::AuthSettings;
 use tonic::Code;
 use tonic::Status;
 
+mod fixture;
+
+pub(crate) use fixture::*;
+
 fn response(entries: Vec<ResourcePermission>) -> CheckUserPermissionResponse {
     CheckUserPermissionResponse {
         allowed_resource_permission: entries,
@@ -804,22 +808,6 @@ fn label_is_a_distinct_action_outside_allow_all() {
     assert!(!write.permits(Action::Label));
 }
 
-/// Answers every check with the error it was built with, and enumerates
-/// nothing.
-pub struct RefusingAuthorizer(pub Status);
-
-#[async_trait]
-impl RepositoryAuthorizer for RefusingAuthorizer {
-    async fn check_repository_access(
-        &self,
-        _token: Option<&VerifiedToken<'_>>,
-        _repository_id: RepositoryId,
-        _action: Action,
-    ) -> Result<(), Status> {
-        Err(self.0.clone())
-    }
-}
-
 mod failed_checks {
     use super::*;
 
@@ -911,9 +899,7 @@ mod failed_checks {
             raw: "identity.jwt",
             claims: &claims,
         };
-        let unused = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let auth_url = format!("http://{}", unused.local_addr().unwrap());
-        drop(unused);
+        let auth_url = lore_base::test_util::closed_port_url("http");
         let err = AuthClientAuthorizer::new(crate::util::test_support::auth_channel(&auth_url))
             .check_repository_access(Some(&token), Context::default().into(), Action::Read)
             .await

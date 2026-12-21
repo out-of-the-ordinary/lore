@@ -190,6 +190,12 @@ pub struct RevisionCommitArgs {
     /// Skip the pre-commit hook
     #[clap(long)]
     pub no_verify: bool,
+    /// Set this metadata on each revision the commit creates, over what the commit writes, as a
+    /// string. In a commit of the whole instance, a `--link-message` or `--layer-message` replaces
+    /// `message` on its revision. Repeatable. The value starts after the first `=`.
+    /// The key `branch` is refused.
+    #[clap(long = "metadata", value_name = "KEY=VALUE", value_parser = util::parse_metadata_entry)]
+    pub metadata: Vec<(String, String)>,
 }
 
 #[derive(Args)]
@@ -212,7 +218,10 @@ pub struct RevisionSyncArgs {
     #[clap(value_name = "revision")]
     revision: Option<String>,
 
-    /// Fast forward any local changes if syncing to a local revision
+    /// Keep local changes: where the revision changes, deletes or moves a file that is modified,
+    /// added or deleted locally, leave the local file as it is and apply the rest of the
+    /// revision. Without it such a sync is refused. Cannot be combined with `--force`, which
+    /// overwrites local changes
     #[clap(long, action)]
     forward_changes: bool,
 
@@ -1208,6 +1217,8 @@ pub fn handle_revision_commit(globals: LoreGlobalArgs, args: &RevisionCommitArgs
         return code;
     }
 
+    let (metadata_keys, metadata_values, metadata_formats) =
+        util::metadata_entry_arrays(&args.metadata);
     let commit_args = LoreRevisionCommitArgs {
         message: LoreString::from(&args.message),
         link: LoreString::from(args.link.as_deref().unwrap_or("")),
@@ -1216,6 +1227,9 @@ pub fn handle_revision_commit(globals: LoreGlobalArgs, args: &RevisionCommitArgs
         layer: LoreString::from(args.layer.as_deref().unwrap_or("")),
         layer_paths: LoreArray::from_vec(layer_paths),
         layer_messages: LoreArray::from_vec(layer_msgs),
+        metadata_keys,
+        metadata_values,
+        metadata_formats,
     };
 
     let commit_entry_data: Arc<Mutex<Vec<RevisionEntryData>>> =
@@ -1538,6 +1552,17 @@ pub fn handle_sync_event(event: &LoreEvent, progress_bar: &ProgressBar, debug: b
 }
 
 pub fn handle_revision_sync(globals: LoreGlobalArgs, args: &RevisionSyncArgs) -> u8 {
+    // `--force` is a global argument, which clap checks no conflict against where it is given
+    // ahead of the command.
+    if args.forward_changes && globals.force != 0 {
+        let error = clap::Error::raw(
+            clap::error::ErrorKind::ArgumentConflict,
+            "the argument '--forward-changes' cannot be used with '--force'\n",
+        );
+        let _ = error.print();
+        return error.exit_code() as u8;
+    }
+
     let debug = progress_debug();
 
     let sync_args = LoreRevisionSyncArgs {

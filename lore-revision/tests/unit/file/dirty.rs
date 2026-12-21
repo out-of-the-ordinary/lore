@@ -29,6 +29,7 @@ use crate::dirty_move_fixture::children_named;
 use crate::dirty_move_fixture::committed;
 use crate::dirty_move_fixture::dirtied;
 use crate::dirty_move_fixture::dirty_moved;
+use crate::dirty_move_fixture::folded_children;
 use crate::dirty_move_fixture::holds as fixture_holds;
 use crate::dirty_move_fixture::linked_node;
 use crate::dirty_move_fixture::made_directory;
@@ -51,6 +52,7 @@ use crate::helper::TestRepository;
 use crate::helper::default_repository_creation_args;
 use crate::helper::mount_intermediate_at;
 use crate::helper::next_tree;
+use crate::helper::store_as_staged;
 use crate::helper::test_commit;
 use crate::helper::test_file_write;
 
@@ -182,7 +184,9 @@ async fn a_tracked_layer_path_the_ignore_file_names_is_looked_up_below_the_sourc
                     .file_system()
                     .begin_operation()
                     .await
-                    .expect("beginning an operation"),
+                    .expect("beginning an operation")
+                    .read_operation()
+                    .clone(),
                 repository.clone(),
                 state.clone(),
                 state,
@@ -613,7 +617,9 @@ async fn walk_root(repository: &Arc<RepositoryContext>, state: &Arc<State>) -> A
             .file_system()
             .begin_operation()
             .await
-            .expect("beginning an operation"),
+            .expect("beginning an operation")
+            .read_operation()
+            .clone(),
         repository.clone(),
         state.clone(),
         state.clone(),
@@ -1038,7 +1044,9 @@ async fn a_directory_held_as_a_link_is_walked(count: usize) {
                 .file_system()
                 .begin_operation()
                 .await
-                .expect("beginning an operation"),
+                .expect("beginning an operation")
+                .read_operation()
+                .clone(),
             repository.clone(),
             current,
             staged.clone(),
@@ -1091,7 +1099,9 @@ async fn a_walk_holds_its_current_state_as_the_base_of_its_staged_tree() {
                 .file_system()
                 .begin_operation()
                 .await
-                .expect("beginning an operation"),
+                .expect("beginning an operation")
+                .read_operation()
+                .clone(),
             instance.repository.clone(),
             current.clone(),
             staged.clone(),
@@ -1412,7 +1422,9 @@ async fn checked(instance: &TestRepository, paths: &[&str]) -> Arc<State> {
     staged(instance, signature).await
 }
 
-/// Records the time the working tree's `path` holds, as a sync records the files it writes.
+/// Records the time the working tree's `path` holds, as a sync records the files it writes,
+/// however recently it was written: a commit leaves a file written in the tick of the filesystem
+/// clock it reads as it begins with no record.
 async fn recorded(instance: &TestRepository, path: &str) {
     let mtime = lore_revision::util::fs::file_mtime(
         &std::fs::metadata(instance.path.join(path)).expect("the file's metadata"),
@@ -1734,7 +1746,7 @@ async fn checking_records_of_a_directory_clears_a_matching_mark_beside_a_kept_on
 /// A directory whose last N children, in the order it holds them, are marked dirty behind N clean
 /// ones, all matching their records, is checked in a few steps through its children per child at
 /// most, where reading its children again for each cleared file reads the N clean ones each time,
-/// N² steps, and has every mark in it cleared, its own with them.
+/// N² steps, and leaves no child marked, nor itself.
 #[tokio::test]
 async fn checking_records_of_a_wide_directory_steps_through_each_child_a_few_times_at_most() {
     with_instance(|instance| async move {
@@ -1774,7 +1786,7 @@ async fn checking_records_of_a_wide_directory_steps_through_each_child_a_few_tim
         )
         .await
         .expect("the dirty marks");
-        for path in &marked {
+        for path in &files {
             recorded(&instance, path).await;
         }
 
@@ -1783,7 +1795,7 @@ async fn checking_records_of_a_wide_directory_steps_through_each_child_a_few_tim
         let steps = steps_on_this_thread() - before;
         assert!(steps < 12 * N as u64, "the check took {steps} steps");
         let staged = stored_staged(&instance).await;
-        for path in marked.iter().map(String::as_str).chain(["d"]) {
+        for path in files.iter().map(String::as_str).chain(["d"]) {
             let node = node_at(&instance, &staged, path).await;
             assert!(!node.is_dirty(), "{path}: flags {:#x}", node.flags);
         }
@@ -1792,9 +1804,10 @@ async fn checking_records_of_a_wide_directory_steps_through_each_child_a_few_tim
 }
 
 /// A directory whose last N subdirectories, in the order it holds them, each hold one file marked
-/// dirty that matches its record, behind N subdirectories holding nothing marked, is checked in a
-/// few steps through its children per child at most, where each subdirectory clearing the marks
-/// above it reads the N unmarked ones each time, N² steps, and has every mark in it cleared.
+/// dirty, behind N subdirectories each holding one file not marked, every file matching its
+/// record, is checked in a few steps through its children per child at most, where each
+/// subdirectory clearing the marks above it reads the N unmarked ones each time, N² steps, and
+/// leaves no file marked, nor a subdirectory that held a marked one, nor itself.
 #[tokio::test]
 async fn checking_records_of_a_directory_of_directories_steps_through_each_child_a_few_times_at_most()
  {
@@ -1839,7 +1852,7 @@ async fn checking_records_of_a_directory_of_directories_steps_through_each_child
         )
         .await
         .expect("the dirty marks");
-        for path in &marked {
+        for path in &files {
             recorded(&instance, path).await;
         }
 
@@ -1848,7 +1861,7 @@ async fn checking_records_of_a_directory_of_directories_steps_through_each_child
         let steps = steps_on_this_thread() - before;
         assert!(steps < 24 * N as u64, "the check took {steps} steps");
         let staged = stored_staged(&instance).await;
-        for path in marked
+        for path in files
             .iter()
             .chain(&subdirectories)
             .map(String::as_str)
@@ -2109,6 +2122,7 @@ async fn a_check_clearing_the_last_mark_below_a_link_carrying_a_merge_keeps_its_
                 lore_revision::lore::BranchId::default(),
                 merging,
                 |_| true,
+                None,
             )
             .await
             .expect("the link pinned to the merge");
@@ -2160,4 +2174,107 @@ async fn a_check_clearing_the_last_mark_below_a_link_carrying_a_merge_keeps_its_
         })
         .await;
     }
+}
+
+/// A copy marked dirty onto a name the directory holds, in its own spelling or another, fails as
+/// invalid arguments and adds no node; onto a name the directory holds as deleted, it is added
+/// under the copy's spelling, marked copied, beside the deleted node.
+#[tokio::test]
+async fn a_dirty_copy_onto_a_held_name_in_any_spelling_fails() {
+    for destination in ["readme", "README", "Readme"] {
+        with_instance(|instance| async move {
+            committed(&instance, &["a.txt", "readme"]).await;
+            let copied = dirty_copy(
+                instance.repository.clone(),
+                instance.path.join("a.txt").to_string_lossy().into_owned(),
+                instance
+                    .path
+                    .join(destination)
+                    .to_string_lossy()
+                    .into_owned(),
+            )
+            .await;
+            match copied {
+                Err(error) => assert!(error.is_invalid_arguments(), "{destination}: {error}"),
+                Ok(_) => panic!("{destination}: the copy succeeded"),
+            }
+            let tree = next_tree(&instance.repository).await;
+            let held = folded_children(&instance, &tree, "readme").await;
+            assert_eq!(held.len(), 1, "{destination}");
+        })
+        .await;
+    }
+    with_instance(|instance| async move {
+        committed(&instance, &["a.txt", "readme"]).await;
+        removed(&instance, "readme");
+        dirtied(&instance, "readme").await;
+        dirty_copy(
+            instance.repository.clone(),
+            instance.path.join("a.txt").to_string_lossy().into_owned(),
+            instance.path.join("README").to_string_lossy().into_owned(),
+        )
+        .await
+        .expect("a copy onto a deleted name");
+        let held =
+            folded_children(&instance, &*next_tree(&instance.repository).await, "readme").await;
+        assert_eq!(held.len(), 2, "{held:?}");
+        assert!(
+            held.iter()
+                .any(|(name, node)| name == "readme" && node.is_deleted()),
+            "{held:?}"
+        );
+        assert!(
+            held.iter()
+                .any(|(name, node)| name == "README" && !node.is_deleted() && node.is_dirty_copy()),
+            "{held:?}"
+        );
+        written(&instance, &["README"]);
+        stage_path(&instance, "").await;
+    })
+    .await;
+}
+
+/// A copy marked dirty onto a name the directory holds live, behind a node of the name marked
+/// deleted that comes first in the directory's chain, fails as invalid arguments and adds no node.
+#[tokio::test]
+async fn a_dirty_copy_onto_a_name_held_live_behind_a_deleted_node_fails() {
+    with_instance(|instance| async move {
+        committed(&instance, &["a.txt", "README"]).await;
+        let tree = next_tree(&instance.repository).await;
+        tree.node_add(
+            instance.repository.clone(),
+            ROOT_NODE,
+            Node {
+                flags: (NodeFlags::File | NodeFlags::DirtyDelete).bits(),
+                name_hash: hash_string("readme"),
+                ..Default::default()
+            },
+            "readme",
+        )
+        .await
+        .expect("adding the deleted node");
+        store_as_staged(&instance.repository, &tree).await;
+        let held =
+            folded_children(&instance, &*next_tree(&instance.repository).await, "readme").await;
+        assert!(held[0].1.is_deleted(), "{held:?}");
+        assert!(!held[1].1.is_deleted(), "{held:?}");
+
+        let copied = dirty_copy(
+            instance.repository.clone(),
+            instance.path.join("a.txt").to_string_lossy().into_owned(),
+            instance.path.join("Readme").to_string_lossy().into_owned(),
+        )
+        .await;
+        match copied {
+            Err(error) => assert!(error.is_invalid_arguments(), "{error}"),
+            Ok(_) => panic!("the copy succeeded"),
+        }
+        assert_eq!(
+            folded_children(&instance, &*next_tree(&instance.repository).await, "readme")
+                .await
+                .len(),
+            2
+        );
+    })
+    .await;
 }

@@ -71,7 +71,67 @@ struct Contents {
     /// Bytes reserved, including the ranges of writes still in flight.
     size: usize,
     /// The bytes of a packfile held in memory, which has no file.
-    buffer: Vec<u8>,
+    memory: MemorySegments,
+}
+
+/// The bytes of a packfile held in memory, in segments that never move, so that a write copies
+/// its payload once. A write fills the last segment and puts the rest in a new segment the size of
+/// all the segments before it together, capped at what the packfile takes before its size limit,
+/// and never smaller than the rest. The segments then reserve less than twice the bytes they hold,
+/// and less than the size limit and one payload together.
+#[derive(Default)]
+struct MemorySegments {
+    segments: Vec<MemorySegment>,
+}
+
+/// A segment of [`MemorySegments`], and the packfile offset of its first byte.
+struct MemorySegment {
+    start: usize,
+    bytes: Vec<u8>,
+}
+
+impl MemorySegments {
+    /// Append `payload` after the bytes the segments hold. A new segment opens only once every
+    /// segment is full, so the segments before it reserve as many bytes as its start offset.
+    fn append(&mut self, payload: &[u8]) {
+        let mut rest = payload;
+        let mut start = 0;
+        if let Some(last) = self.segments.last_mut() {
+            let (fits, beyond) =
+                rest.split_at(rest.len().min(last.bytes.capacity() - last.bytes.len()));
+            last.bytes.extend_from_slice(fits);
+            rest = beyond;
+            start = last.start + last.bytes.len();
+        }
+        if rest.is_empty() {
+            return;
+        }
+        let room = usize::try_from(size_limit())
+            .unwrap_or(usize::MAX)
+            .saturating_sub(start);
+        let mut bytes = Vec::with_capacity(start.min(room).max(rest.len()));
+        bytes.extend_from_slice(rest);
+        self.segments.push(MemorySegment { start, bytes });
+    }
+
+    /// The `size` bytes at `offset`, as the parts of the segments that hold them, in order, or
+    /// `None` where the segments do not hold them all.
+    fn get(&self, offset: usize, size: usize) -> Option<impl Iterator<Item = &[u8]>> {
+        let end = offset.checked_add(size)?;
+        let last = self.segments.last()?;
+        if end > last.start + last.bytes.len() {
+            return None;
+        }
+        let first = self
+            .segments
+            .partition_point(|segment| segment.start <= offset)
+            .checked_sub(1)?;
+        Some(self.segments[first..].iter().map_while(move |segment| {
+            let from = offset.saturating_sub(segment.start);
+            let to = end.checked_sub(segment.start)?.min(segment.bytes.len());
+            (from < to).then(|| &segment.bytes[from..to])
+        }))
+    }
 }
 
 /// The packfiles of a packstore, and the anchor of the store directory's lock they keep alive
@@ -108,7 +168,7 @@ impl PackFile {
             syncing: Mutex::default(),
             contents: RwLock::new(Contents {
                 size,
-                buffer: vec![],
+                memory: MemorySegments::default(),
             }),
         }
     }
@@ -429,29 +489,75 @@ impl PackStore {
     /// existing file is opened as it is, never truncated, since an entry may point into it. A
     /// packfile is the store's own, and is open only while this process holds the store's flock:
     /// on Windows nothing outside this process may write it while it is open, where the driver
-    /// shares the files it opens by default.
-    async fn open_packfile(path: &Path, id: u32) -> Result<PackFile, PackfileError> {
-        #[cfg(feature = "test-util")]
-        if crate::test_util::take_packfile_open_failure() {
-            return Err(PackfileError::internal("packfile open failed as asked"));
-        }
+    /// shares the files it opens by default. An open that fails transiently, as on Windows while
+    /// another handle such as a virus scanner's holds the file without sharing writes, is logged and
+    /// tried again at once, then with the backoff and limit of [`crate::fs_util::retry_transient`].
+    /// The retry is a cold path and is boxed, so that an open that succeeds at once allocates
+    /// nothing for it. Not an `async fn`, which would hold `path` beside the packfile's own path.
+    #[allow(clippy::manual_async_fn)]
+    fn open_packfile(
+        path: &Path,
+        id: u32,
+    ) -> impl Future<Output = Result<PackFile, PackfileError>> + use<> {
         let file_path = path.join(id.to_string());
-        let file_options = OpenOptions::new().read(true).write(true).create(true);
-        #[cfg(target_family = "windows")]
-        let file_options =
-            file_options.share_mode(windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ);
-        let file = IoDriver::global()
-            .open(file_path.as_path(), &file_options)
-            .await
-            .internal_with(|| format!("Failed opening packstore file {}", file_path.display()))?;
-        let size = file
-            .metadata()
-            .await
-            .internal_with(|| {
-                format!("Failed reading packstore file size {}", file_path.display())
-            })?
-            .len();
-        Ok(PackFile::new(id, Some(file), size as usize))
+        async move {
+            let file_options = OpenOptions::new().read(true).write(true).create(true);
+            #[cfg(target_family = "windows")]
+            let file_options =
+                file_options.share_mode(windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ);
+            let mut opened = Self::open_packfile_once(&file_path, &file_options).await;
+            if let Err(err) = &opened
+                && crate::fs_util::is_transient(err)
+            {
+                lore_base::lore_warn!(
+                    "Opening packstore file {} failed transiently, trying again: {err}",
+                    file_path.display()
+                );
+                #[cfg(feature = "test-util")]
+                crate::test_util::packfile_open_failed_transiently();
+                opened = Box::pin(crate::fs_util::retry_transient(|| {
+                    Self::open_packfile_once(&file_path, &file_options)
+                }))
+                .await;
+            }
+            let file = opened.internal_with(|| {
+                format!("Failed opening packstore file {}", file_path.display())
+            })?;
+            let size = file
+                .metadata()
+                .await
+                .internal_with(|| {
+                    format!("Failed reading packstore file size {}", file_path.display())
+                })?
+                .len();
+            Ok(PackFile::new(id, Some(file), size as usize))
+        }
+    }
+
+    /// One attempt at opening the packfile at `path` with `options`, which fails in test builds
+    /// as [`crate::test_util::fail_packfile_opens_transiently`] and
+    /// [`crate::test_util::fail_packfile_opens`] ask. Not an `async fn`, so that the attempt is the
+    /// driver's open future alone outside test builds.
+    fn open_packfile_once<'a>(
+        path: &'a Path,
+        options: &'a OpenOptions,
+    ) -> impl Future<Output = std::io::Result<IoFile>> + 'a {
+        #[cfg(feature = "test-util")]
+        {
+            let failure = if crate::test_util::take_transient_packfile_open_failure() {
+                Some(std::io::Error::from(std::io::ErrorKind::Interrupted))
+            } else if crate::test_util::take_packfile_open_failure() {
+                Some(std::io::Error::other("packfile open failed as asked"))
+            } else {
+                None
+            };
+            match failure {
+                Some(err) => futures::future::Either::Left(std::future::ready(Err(err))),
+                None => futures::future::Either::Right(IoDriver::global().open(path, options)),
+            }
+        }
+        #[cfg(not(feature = "test-util"))]
+        IoDriver::global().open(path, options)
     }
 
     /// Take packfile `id` off the writeable list, as when it is full or a sync of it failed, which
@@ -713,7 +819,7 @@ impl PackStore {
         *packfile.sync_failed.get_mut() = synced.is_err();
         packfile.dirty.store(false, Ordering::Release);
         let contents = packfile.contents.get_mut();
-        contents.buffer.clear();
+        contents.memory = MemorySegments::default();
         contents.size = 0;
         synced.internal("Failed syncing truncated packstore file")?;
         Ok(())
@@ -799,15 +905,15 @@ impl PackStore {
         }
 
         let contents = packfile.contents.read().await;
-        if (offset + size) > contents.buffer.len() {
+        let Some(parts) = contents.memory.get(offset, size) else {
             return Err(PackfileError::internal(
                 "Failed reading from packstore buffer, boundary violation",
             ));
-        }
+        };
 
-        Ok(Bytes::copy_from_slice(
-            &contents.buffer[offset..(offset + size)],
-        ))
+        let mut bytes = Vec::with_capacity(size);
+        parts.for_each(|part| bytes.extend_from_slice(part));
+        Ok(Bytes::from(bytes))
     }
 
     /// As [`load`](Self::load), reading into `dst` instead of allocating a buffer.
@@ -850,22 +956,23 @@ impl PackStore {
         }
 
         let contents = packfile.contents.read().await;
-        let Some(stored) = offset
-            .checked_add(size)
-            .and_then(|end| contents.buffer.get(offset..end))
-        else {
+        let Some(parts) = contents.memory.get(offset, size) else {
             return Err(PackfileError::internal(
                 "Failed reading from packstore buffer, boundary violation",
             ));
         };
-        let Some(target) = dst.as_mut_slice().get_mut(..size) else {
+        let Some(mut target) = dst.as_mut_slice().get_mut(..size) else {
             return Err(PackfileError::internal(
                 "Destination buffer is smaller than the payload to read",
             ));
         };
 
         // An in-memory packstore holds the bytes already, so this copy is unavoidable.
-        target.copy_from_slice(stored);
+        for part in parts {
+            let (copied, remaining) = std::mem::take(&mut target).split_at_mut(part.len());
+            copied.copy_from_slice(part);
+            target = remaining;
+        }
         Ok(())
     }
 
@@ -917,10 +1024,7 @@ impl PackStore {
             let full = contents.size as u64 >= size_limit();
 
             if packfile.file.is_none() {
-                if (contents.buffer.len() + size) > contents.buffer.capacity() {
-                    contents.buffer.reserve(4 * 1024 * 1024);
-                }
-                contents.buffer.extend_from_slice(&payload[..size]);
+                contents.memory.append(&payload);
                 packfile.dirty.store(true, Ordering::Release);
                 drop(contents);
                 drop(packfiles);
@@ -1155,6 +1259,19 @@ pub mod test_util {
         /// or waits for it.
         pub fn list_change_pending(&self) -> bool {
             self.packfile.try_read().is_err()
+        }
+
+        /// The bytes the packfiles held in memory hold, and the bytes their segments reserve.
+        pub async fn memory_held_and_reserved(&self) -> (usize, usize) {
+            let mut held = 0;
+            let mut reserved = 0;
+            for packfile in self.packfile.read().await.iter() {
+                for segment in &packfile.contents.read().await.memory.segments {
+                    held += segment.bytes.len();
+                    reserved += segment.bytes.capacity();
+                }
+            }
+            (held, reserved)
         }
     }
 }

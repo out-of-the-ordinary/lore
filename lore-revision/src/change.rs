@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
 
+use std::sync::Arc;
+
 use bitflags::bitflags;
 use lore_error_set::prelude::*;
 
@@ -11,7 +13,9 @@ use crate::lore::Address;
 use crate::lore::Context;
 use crate::lore::RepositoryId;
 use crate::node::*;
+use crate::repository::RepositoryContext;
 use crate::state::NodeMapping;
+use crate::state::State;
 use crate::state::StateError;
 use crate::util::path::RelativePath;
 
@@ -102,8 +106,7 @@ bitflags! {
         // placing directories, see `DiffFlags::PlacesDirectories`.
         const KeptBeside = 0b1000000000000;
         // The change of a link node whose pin or source differs, noted by a walk under
-        // `DiffFlags::NotesLinkNodes` beside the changes it reports below the link, for a caller
-        // that replaces the link node whole. No change carrying it is reported.
+        // `DiffFlags::NotesLinkNodes` beside the changes it reports below the link.
         const LinkNode = 0b10000000000000;
         // The `from` side's node is in the target revision of the three-way diff that reported
         // the change, rather than in its base.
@@ -207,12 +210,27 @@ pub struct NodeChangeState {
 impl NodeChangeState {
     /// The side a change does not have, standing at `path` and holding nothing there: an add has
     /// no `from` and a delete no `to`. `path` is the change's own, which is not this side's own
-    /// path where it is derived from an ancestor.
+    /// path where it is derived from an ancestor. It keeps `self`'s repository and state, so the
+    /// absent side carries the repository of the present side's tree, which
+    /// [`NodeChange::belongs_to`] relies on.
     pub fn invalid(&self, path: RelativePath) -> Self {
+        Self::absent(
+            self.mapping.repository.clone(),
+            self.mapping.state.clone(),
+            path,
+        )
+    }
+
+    /// [`Self::invalid`] in the tree of `state` of `repository`.
+    pub fn absent(
+        repository: Arc<RepositoryContext>,
+        state: Arc<State>,
+        path: RelativePath,
+    ) -> Self {
         NodeChangeState {
             mapping: NodeMapping {
-                repository: self.mapping.repository.clone(),
-                state: self.mapping.state.clone(),
+                repository,
+                state,
                 path,
                 node: INVALID_NODE,
             },
@@ -265,6 +283,23 @@ impl NodeChangeState {
     /// repository it mounts rather than a file identity.
     pub fn is_link(&self) -> bool {
         self.flags.contains(NodeFlags::Link)
+    }
+
+    /// True when this side is a link node following its parent's branch. An unresolvable link
+    /// reference falls back to pinned.
+    pub async fn is_tracking_link(&self) -> bool {
+        if !self.is_link() {
+            return false;
+        }
+        self.mapping
+            .state
+            .link_find(
+                self.mapping.repository.clone(),
+                self.address.context.into(),
+                self.mapping.node,
+            )
+            .await
+            .is_ok_and(|link_reference| link_reference.is_tracking())
     }
 
     /// Whether this side holds a directory, rather than another node or none.
@@ -346,6 +381,12 @@ impl NodeChange {
         }
     }
 
+    /// Whether both sides of the change lie in the tree of `repository`, rather than below a link
+    /// it mounts.
+    pub fn belongs_to(&self, repository: RepositoryId) -> bool {
+        self.from.mapping.repository.id == repository && self.to.mapping.repository.id == repository
+    }
+
     /// The identity a move is keyed on, or zero where the change has none to
     /// offer. A link node's context is shared by every mount of the repository
     /// it names, so it identifies no single node.
@@ -371,21 +412,8 @@ impl NodeChange {
     }
 
     /// True when the resolved side is a link node following its parent's branch.
-    /// An unresolvable link reference falls back to pinned.
     pub async fn is_tracking_link(&self) -> bool {
-        let side = self.resolved_side();
-        if !side.is_link() {
-            return false;
-        }
-        side.mapping
-            .state
-            .link_find(
-                side.mapping.repository.clone(),
-                side.address.context.into(),
-                side.mapping.node,
-            )
-            .await
-            .is_ok_and(|link_reference| link_reference.is_tracking())
+        self.resolved_side().is_tracking_link().await
     }
 
     pub fn reverse(&mut self) {

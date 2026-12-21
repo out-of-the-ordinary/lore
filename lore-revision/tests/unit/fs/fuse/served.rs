@@ -128,14 +128,7 @@ async fn load_allocates_nothing_once_its_thread_has_loaded() {
     let cell = ServedCell::new(test_served().await);
     drop(cell.load());
 
-    lore_base::allocator::set_allocation_counting(true);
-    struct Restore;
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            lore_base::allocator::set_allocation_counting(false);
-        }
-    }
-    let _restore = Restore;
+    let _counting = lore_base::allocator::count_allocations();
 
     let before = lore_base::allocator::thread_allocation_count();
     let _ = std::hint::black_box(cell.load());
@@ -192,7 +185,7 @@ fn time_loads(cell: &ServedCell, threads: usize, publishing: bool) -> f64 {
 
 /// What a load costs as more threads load at once, with and without publishes beside them.
 ///
-/// `cargo test -p lore-revision --release --test unit -- --ignored --nocapture --test-threads=1
+/// `cargo test -p lore-revision --release --test unit_fuse -- --ignored --nocapture --test-threads=1
 /// fs::fuse::served::bench_served_load`
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "benchmark"]

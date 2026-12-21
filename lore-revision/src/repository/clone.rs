@@ -25,7 +25,6 @@ use tokio::sync::Semaphore;
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 use tokio::time;
-use tokio_util::task::AbortOnDropHandle;
 
 use super::RepositoryAccess;
 use super::RepositoryContext;
@@ -47,11 +46,13 @@ use crate::fs::filesystem_provider::InstanceOperationImpl;
 use crate::fs::filesystem_provider::match_node_executable;
 use crate::fs::filesystem_provider::set_file_to_node;
 use crate::fs::hold;
+use crate::fs::swfs::served_tree::layer_mount;
 use crate::hash::hash_string_bytes;
 use crate::instance::InstanceId;
 use crate::interface::LoreArray;
 use crate::interface::LoreString;
 use crate::layer;
+use crate::layer::Layer;
 use crate::lore::Hash;
 use crate::lore::RepositoryId;
 use crate::lore::execution_context;
@@ -74,6 +75,10 @@ use crate::repository::VfsType;
 use crate::repository::prefetch;
 use crate::repository::prefetch::TreePrefetch;
 use crate::revision;
+use crate::runtime::CancellationCheck;
+use crate::runtime::check_cancelled;
+use crate::runtime::no_cancel;
+use crate::runtime::unless_cancelled;
 use crate::state;
 use crate::state::FileModification;
 use crate::state::State;
@@ -468,6 +473,9 @@ struct BlockDiscoverInner {
     stopped: AtomicBool,
     /// The error that stopped the walk, the first one.
     error: parking_lot::Mutex<Option<CloneError>>,
+    /// The walks of the trees links and layers mount below this one, which stop when it does
+    /// ([`BlockDiscoverDispatcher::below`]).
+    below: parking_lot::Mutex<Vec<std::sync::Weak<BlockDiscoverInner>>>,
 }
 
 impl BlockDiscoverInner {
@@ -492,6 +500,11 @@ impl BlockDiscoverInner {
             }
             *stopped_with = error;
         }
+        for below in std::mem::take(&mut *self.below.lock()) {
+            if let Some(below) = below.upgrade() {
+                below.stop(None);
+            }
+        }
         self.close();
     }
 }
@@ -500,21 +513,46 @@ impl BlockDiscoverInner {
 enum Walk {
     /// A dependency clone's: the walk discovers the files its root files depend on.
     Dependency(DependencySink),
-    /// A tree warm-up's: the walk loads the blocks it reaches and discovers nothing. It follows
-    /// every node's sibling link, and reads and filters the names of directories alone, as they
-    /// decide what it enters.
+    /// A tree warm-up's: the walk loads the blocks it reaches. It follows every node's sibling
+    /// link, and reads and filters the names of directories, as they decide what it enters, and
+    /// of files where it hands them on ([`WarmUp::files`]).
     Warm(Arc<WarmUp>),
 }
 
-/// Where a dependency clone's discovery walk sends the files it reaches.
+/// Where a dependency clone's discovery walk sends the files it reaches, and the cancellation of
+/// the call it serves, which it checks before each item and each dependency it follows.
 struct DependencySink {
     operation: Arc<InstanceOperationImpl>,
     stats: Arc<CloneStats>,
     file_tx: mpsc::Sender<CloneWorkItem>,
     context: Arc<DependencyDiscoverContext>,
+    cancellation: CancellationCheck,
 }
 
-/// Block loads a warm-up walk keeps in flight.
+/// The view's verdicts at a link mount, asked about as a directory, and at its parent, as a clone
+/// walk stepped them.
+#[derive(Clone, Copy)]
+struct MountStates {
+    parent: FilterStates,
+    mount: FilterStates,
+}
+
+impl MountStates {
+    /// Whether the clone creates the mount at `path`, whose linked tree's root is `root`, for
+    /// itself, as it creates a directory ([`filter::Filter::creates_child_directory`]): the view
+    /// keeps it, and the linked tree is empty or the view names it. Any other mount is created
+    /// only as the parent of what the clone writes below it.
+    fn creates(self, repository: &RepositoryContext, path: &RelativePath, root: &Node) -> bool {
+        repository.filter.creates_child_directory(
+            self.parent,
+            self.mount,
+            path,
+            root.child().is_none(),
+        )
+    }
+}
+
+/// Loads a warm-up walk keeps in flight: of node blocks, and of the trees links and layers mount.
 const WARM_BLOCK_LOADS: usize = 64;
 
 /// A tree warm-up's walk: how deep it enters, its loads in flight, when it stops, and what it
@@ -522,7 +560,7 @@ const WARM_BLOCK_LOADS: usize = 64;
 struct WarmUp {
     /// Levels below the walk's root it enters directories at.
     levels: u32,
-    /// Holds the block loads in flight to [`WARM_BLOCK_LOADS`].
+    /// Holds the loads in flight to [`WARM_BLOCK_LOADS`].
     loads: Semaphore,
     /// Answers whether the warm-up is to stop ([`BlockDiscoverDispatcher::stopped`]).
     stop: prefetch::StopWhen,
@@ -530,6 +568,33 @@ struct WarmUp {
     blocks: AtomicU64,
     /// Directories the view keeps.
     directories: AtomicU64,
+    /// Where the walk hands each file the view keeps and each part of the tree it fails to walk,
+    /// if anywhere. The walk waits while the receiver is full and shuts down once it is gone. A
+    /// walk that hands files on enters the links it reaches and the layers it is given, and goes
+    /// on past a failure; one that does not enters none, and its first failure stops it.
+    files: Option<mpsc::Sender<Walked>>,
+}
+
+/// What a tree warm-up hands on as it walks.
+pub enum Walked {
+    File(WalkedFile),
+    /// A part of the tree the walk could not read: the link or layer at `path`, whose tree it
+    /// could not load, or the directory at `path`, the root's being empty, some of whose entries
+    /// it could not read, in the walked tree or in one a link or layer mounts. The walk goes on
+    /// with the rest.
+    Failed {
+        path: RelativePath,
+        error: CloneError,
+    },
+}
+
+/// A file a tree warm-up walked.
+pub struct WalkedFile {
+    /// The repository that holds the file: the walked one, or the one a link mounts.
+    pub repository: Arc<RepositoryContext>,
+    pub path: RelativePath,
+    /// The address of the file's content.
+    pub address: lore_base::types::Address,
 }
 
 /// Shuts a warm-up walk down when its caller stops waiting for it
@@ -561,6 +626,7 @@ impl BlockDiscoverDispatcher {
             done: Notify::new(),
             stopped: AtomicBool::new(false),
             error: parking_lot::Mutex::new(None),
+            below: parking_lot::Mutex::new(Vec::new()),
         });
         Self {
             inner,
@@ -568,6 +634,23 @@ impl BlockDiscoverDispatcher {
             state,
             walk,
         }
+    }
+
+    /// A walk of `state`, a tree a link or layer mounts in the tree `parent` walks, which stops
+    /// when `parent` does.
+    fn below(
+        parent: &Self,
+        repository: Arc<RepositoryContext>,
+        state: Arc<State>,
+        walk: Walk,
+    ) -> Self {
+        let walk = Self::new(repository, state, walk);
+        parent.inner.below.lock().push(Arc::downgrade(&walk.inner));
+        // Read after the walk is listed: a parent that stopped before then did not stop it.
+        if parent.is_shutdown() {
+            walk.inner.stop(None);
+        }
+        walk
     }
 
     fn dispatch(self: &Arc<Self>, item: BlockDiscoverItem) {
@@ -640,6 +723,48 @@ impl BlockDiscoverDispatcher {
         }
     }
 
+    /// Where the walk hands on what it fails to walk, if it goes on past a failure.
+    fn failures(&self) -> Option<&mpsc::Sender<Walked>> {
+        match &self.walk {
+            Walk::Warm(warm) => warm.files.as_ref(),
+            Walk::Dependency(_) => None,
+        }
+    }
+
+    /// Hands `error` on to `failures` as the failure of the part of the tree at `path`, and
+    /// shuts the walk down where the receiver is gone.
+    async fn hand_on_failure(
+        &self,
+        failures: &mpsc::Sender<Walked>,
+        path: RelativePath,
+        error: CloneError,
+    ) {
+        // The slot first, so the wait for one holds no item.
+        match failures.reserve().await {
+            Ok(slot) => slot.send(Walked::Failed { path, error }),
+            Err(_) => self.shut_down(),
+        }
+    }
+
+    /// Hands the file at `path`, with its content at `address`, on to `files`, and shuts the
+    /// walk down where the receiver is gone.
+    async fn hand_on_file(
+        &self,
+        files: &mpsc::Sender<Walked>,
+        path: RelativePath,
+        address: lore_base::types::Address,
+    ) {
+        // The slot first, so the wait for one holds no item.
+        match files.reserve().await {
+            Ok(slot) => slot.send(Walked::File(WalkedFile {
+                repository: self.repository.clone(),
+                path,
+                address,
+            })),
+            Err(_) => self.shut_down(),
+        }
+    }
+
     /// Whether a warm-up's `stop` answers true, shutting the walk down where it does.
     fn stopped(&self) -> bool {
         let stopped = matches!(&self.walk, Walk::Warm(warm) if (warm.stop)());
@@ -699,7 +824,12 @@ async fn block_discover_task(
         match loaded.forward::<CloneError>("Failed to deserialize revision state node block") {
             Ok(block) => block,
             Err(error) => {
-                dispatcher.set_error(error);
+                let Some(failures) = dispatcher.failures() else {
+                    dispatcher.set_error(error);
+                    return;
+                };
+                // Boxed: a failure is rare, and its future would widen every task's.
+                Box::pin(fail_block_items(&dispatcher, &queue, failures, error)).await;
                 return;
             }
         };
@@ -711,10 +841,40 @@ async fn block_discover_task(
         let Some(item) = next_block_item(&dispatcher, &queue).await else {
             return;
         };
-        if let Err(err) = process_block_item(&dispatcher, &block, block_index, item).await {
-            dispatcher.set_error(err);
-            return;
+        if let Err(failed) = process_block_item(&dispatcher, &block, block_index, item).await {
+            let ItemFailed { error, path } = *failed;
+            let (Some(failures), Some(path)) = (dispatcher.failures(), path) else {
+                dispatcher.set_error(error);
+                return;
+            };
+            // Boxed: a failure is rare, and its future would widen every task's.
+            Box::pin(dispatcher.hand_on_failure(failures, path, error)).await;
+            dispatcher.item_complete();
         }
+    }
+}
+
+/// Why the walk of one item failed, with the item's path to name the failure by: the directory
+/// a warm-up's item walks the entries of. A dependency walk hands no failure on, and gives none.
+/// Boxed where it is returned: a failure is rare, and it would widen every answer.
+struct ItemFailed {
+    error: CloneError,
+    path: Option<RelativePath>,
+}
+
+/// Hands on, as failed with `error`, each directory with entries in a block the walk could not
+/// load, so that the walk goes on past it.
+async fn fail_block_items(
+    dispatcher: &BlockDiscoverDispatcher,
+    queue: &BlockQueue,
+    failures: &mpsc::Sender<Walked>,
+    error: CloneError,
+) {
+    while let Some(item) = next_block_item(dispatcher, queue).await {
+        dispatcher
+            .hand_on_failure(failures, item.repository_path, error.clone())
+            .await;
+        dispatcher.item_complete();
     }
 }
 
@@ -739,17 +899,30 @@ async fn next_block_item(
 /// walk as [`process_block_item_dependency`] does, and an item of a warm-up by dispatching each
 /// directory the view keeps fewer than its levels below the root. A chain that leaves the block is
 /// dispatched to the task of the block it continues in.
+///
+/// # Errors
+///
+/// [`ItemFailed`]: the item's own path comes back with the error, so that no item's path is
+/// copied to name a failure that rarely comes.
 async fn process_block_item(
     dispatcher: &Arc<BlockDiscoverDispatcher>,
     block: &Arc<NodeBlock>,
     block_index: usize,
     item: BlockDiscoverItem,
-) -> Result<(), CloneError> {
+) -> Result<(), Box<ItemFailed>> {
     let warm = match &dispatcher.walk {
         Walk::Dependency(sink) => {
-            return process_block_item_dependency(dispatcher, sink, block, item).await;
+            return process_block_item_dependency(dispatcher, sink, block, item)
+                .await
+                .map_err(|error| Box::new(ItemFailed { error, path: None }));
         }
         Walk::Warm(warm) => warm,
+    };
+    let failed = |error: CloneError, path: RelativePath| {
+        Box::new(ItemFailed {
+            error,
+            path: Some(path),
+        })
     };
 
     let mut current_node_id = item.node_id;
@@ -760,39 +933,63 @@ async fn process_block_item(
         let node_index = Node::index(current_node_id);
         let node = block.node(node_index);
 
-        node.walk_step(current_node_id, expected_parent, &mut cycle)
-            .forward::<CloneError>("invalid node hierarchy in revision state")?;
-
-        if node.is_directory()
-            && let Some(node_name) = block
-                .node_name_ref_or_skip(current_node_id)
-                .forward::<CloneError>("Failed to deserialize node name")?
+        if let Err(error) = node
+            .walk_step(current_node_id, expected_parent, &mut cycle)
+            .forward::<CloneError>("invalid node hierarchy in revision state")
         {
-            let node_name = node_name.freeze();
-            if node_name.is_empty() {
-                return Err(CloneError::internal("Failed to deserialize node name"));
+            return Err(failed(error, item.repository_path));
+        }
+        let node_name = if node.is_directory() || warm.files.is_some() {
+            match block
+                .node_name_ref_or_skip(current_node_id)
+                .forward::<CloneError>("Failed to deserialize node name")
+            {
+                Ok(node_name) => node_name,
+                Err(error) => return Err(failed(error, item.repository_path)),
             }
+        } else {
+            None
+        };
 
-            let node_path = item.repository_path.join(&node_name);
+        if let Some(node_name) = node_name {
+            // The name lives no longer than the path takes to build, so no wait below holds it.
+            let node_path = {
+                if node_name.is_empty() {
+                    let error = CloneError::internal("Failed to deserialize node name");
+                    return Err(failed(error, item.repository_path));
+                }
+                item.repository_path.join(&*node_name)
+            };
 
-            let (node_states, excluded) = dispatcher.repository.filter.child_emit_excludes(
-                item.states,
-                &node_path,
-                true,
-                FilterMode::View,
-            );
+            let filter = &dispatcher.repository.filter;
+            let is_directory = node.is_directory_or_link();
+            // A walk that hands files on runs under its caller's call, which takes no event for
+            // each path the view leaves out.
+            let (node_states, excluded) = if warm.files.is_some() {
+                filter.child_excludes_tree(item.states, &node_path, is_directory, FilterMode::View)
+            } else {
+                filter.child_emit_excludes(item.states, &node_path, is_directory, FilterMode::View)
+            };
             if !excluded {
-                warm.directories.fetch_add(1, Ordering::Relaxed);
-                if item.depth < warm.levels
-                    && let Some(first_child) = node.child()
-                {
-                    dispatcher.dispatch(BlockDiscoverItem::children(
-                        first_child,
-                        current_node_id,
-                        node_path,
-                        node_states,
-                        item.depth,
-                    ));
+                if node.is_link() {
+                    warm_enter_link(dispatcher, warm, node, node_path);
+                } else if node.is_directory() {
+                    warm.directories.fetch_add(1, Ordering::Relaxed);
+                    if item.depth < warm.levels
+                        && let Some(first_child) = node.child()
+                    {
+                        dispatcher.dispatch(BlockDiscoverItem::children(
+                            first_child,
+                            current_node_id,
+                            node_path,
+                            node_states,
+                            item.depth,
+                        ));
+                    }
+                } else if let Some(files) = &warm.files {
+                    dispatcher
+                        .hand_on_file(files, node_path, node.address)
+                        .await;
                 }
             }
         }
@@ -825,13 +1022,15 @@ async fn process_block_item(
 /// Processes `item` of a dependency walk: hands its file on to be written, and follows its
 /// dependencies. The loads of its dependency data and of each dependency's path take the syscall
 /// pool's top priority, as the walk's block loads do ([`block_discover_task`]); the parent
-/// directories it creates take a write's default.
+/// directories it creates take a write's default. Fails with `Cancelled` where the call the walk
+/// serves is cancelled, checked before the item and before each dependency it follows.
 async fn process_block_item_dependency(
     dispatcher: &Arc<BlockDiscoverDispatcher>,
     clone: &DependencySink,
     block: &Arc<NodeBlock>,
     item: BlockDiscoverItem,
 ) -> Result<(), CloneError> {
+    clone.cancellation.check()?;
     let dep_ctx = &clone.context;
     let node_index = Node::index(item.node_id);
     let node = block.node(node_index);
@@ -886,6 +1085,7 @@ async fn process_block_item_dependency(
                 continue;
             }
 
+            clone.cancellation.check()?;
             // Dedup across all concurrent workers
             if !dep_ctx.visited.insert(entry.node) {
                 continue;
@@ -970,6 +1170,23 @@ pub struct VirtualLayer {
     pub state: Arc<State>,
 }
 
+/// Clones the repository at `repository_url` as `identity` into a new instance at `path`, at
+/// `revision` or the latest revision of the default branch, under the view at `view` and with
+/// `layer` where given.
+///
+/// A cancel of the call is taken before the forced removal of an earlier Lore directory, before
+/// each read from the remote ahead of creating the instance, while it waits for the connect to the
+/// remote and for the remote's repository service, while it waits for the path's write access or,
+/// opening the instance, for its stores, before it resolves and loads the revision, before it
+/// opens its session with the remote, in the walk of the files, and once the files are written.
+/// Cancelled, it returns through the path a failure takes: it leaves no instance, a registered
+/// instance with no current revision, or an instance whose anchor names the cloned branch and
+/// revision and whose working tree holds whole, kept and absent files, and each file of several
+/// fragments whose write the cancel stopped at full size and part written, with no modified-time
+/// record. Creating the instance and the records that end the call take no cancel: creating the
+/// instance is a fixed number of writes, and the shared store where it is used for the first time,
+/// and the records grow with the files written and, over a shared store, with the lost
+/// registrations it removes.
 #[allow(clippy::too_many_arguments)]
 pub async fn clone(
     repository_url: &str,
@@ -1024,6 +1241,7 @@ pub async fn clone(
                     ),
                 }));
             }
+            check_cancelled()?;
             lore_io::IoDriver::global()
                 .remove_dir_all(existing_dot_dir.as_path())
                 .await
@@ -1040,6 +1258,7 @@ pub async fn clone(
     let mut repository_path_guard = RepositoryCloneGuard::new(path, call.dry_run());
     let mut dot_directory_guard = RepositoryCloneGuard::new(&existing_dot_dir, call.dry_run());
 
+    check_cancelled()?;
     // Resolve the repository name
     let repository_data = repository::resolve_by_name(&remote_url, &name, identity)
         .await
@@ -1048,9 +1267,12 @@ pub async fn clone(
     // Spin up connection to actual repository
     // TODO(mjansson): Make use of the initial connection for repository resolve
     // and "upgrade" it to an authorized connection with revision client
-    let remote = protocol::connect(remote_url.as_str(), identity, repository_data.id)
-        .await
-        .forward_with::<CloneError, _>(|| format!("Failed to connect to remote {remote_url}"))?;
+    let remote =
+        protocol::connect_unless_cancelled(remote_url.as_str(), identity, repository_data.id)
+            .await
+            .forward_with::<CloneError, _>(|| {
+                format!("Failed to connect to remote {remote_url}")
+            })?;
 
     let resolved_identity = if !identity.is_empty() {
         Some(identity.to_string())
@@ -1079,7 +1301,12 @@ pub async fn clone(
         .forward::<CloneError>("Error validating repository config")?;
     let is_fuse = repository_config.vfs_type() == VfsType::Fuse;
 
-    let repository_metadata = {
+    check_cancelled()?;
+    let repository::RepositoryMetadata {
+        default_branch: default_branch_id,
+        default_branch_name,
+        ..
+    } = {
         // Dummy repository context just to be able to load the repository
         // metadata from the remote
         // TODO(mjansson): Clean up this connect flow
@@ -1111,11 +1338,9 @@ pub async fn clone(
     // `load_and_connect_with_token`, filter-view rebuild). Refcounted sharing
     // keeps the per-path write mutex held end-to-end without re-acquiring it
     // — a re-acquire attempt would deadlock, since the guard is non-reentrant.
-    let write_token = RepositoryWriteToken::acquire(path).await;
+    let write_token = unless_cancelled(RepositoryWriteToken::acquire(path)).await?;
 
     let repository_id = repository_data.id;
-    let default_branch_id = repository_metadata.default_branch;
-    let default_branch_name = repository_metadata.default_branch_name.clone();
     let no_tracking = options.no_tracking;
     let access = if no_tracking {
         RepositoryAccess::NoStore
@@ -1139,6 +1364,10 @@ pub async fn clone(
     };
 
     let local_init_fut = async move {
+        if let Err(cancelled) = check_cancelled() {
+            return (None, Err(cancelled.into()));
+        }
+        let creating = no_cancel();
         let created = match repository::create_local(
             path,
             &write_token,
@@ -1154,6 +1383,7 @@ pub async fn clone(
             Ok(repository) => repository,
             Err(error) => return (None, Err(error)),
         };
+        drop(creating);
         let instance_id = created.instance_id;
         lore_debug!("Initialized repository on disk in {}", path.display());
 
@@ -1192,13 +1422,13 @@ pub async fn clone(
     let result = clone_into(
         repository,
         remote,
-        repository_metadata,
+        default_branch_id,
         prefetch_result,
         path,
         revision,
         view,
         layer,
-        options,
+        Arc::new(options),
         &mut repository_path_guard,
         &mut dot_directory_guard,
     )
@@ -1257,16 +1487,17 @@ async fn abandon_failed_fuse_clone(
     }
 }
 
-/// Returns `result`, the outcome of a clone of the instance `repository`, once a clone that failed
-/// has written what it held back ([`RepositoryContext::flush_held_back_after_failure`]), so that a
-/// clone writes it before it returns on every way out once its instance is open. A clone that
-/// succeeds has written it in its own flush.
+/// Returns `result`, the outcome of cloning into the instance `repository`, once what cloning held
+/// back is written where it failed ([`RepositoryContext::flush_held_back_after_failure`]), in a
+/// stretch that takes no cancel, so that cloning writes it before it returns on every way out once
+/// its instance is open. Cloning that succeeds has written it in its own flush.
 #[lore_macro::test_pub]
 async fn clone_writing_held_back(
     repository: &RepositoryContext,
     result: Result<(), CloneError>,
 ) -> Result<(), CloneError> {
     if result.is_err() {
+        let _finishing = no_cancel();
         repository
             .flush_held_back_after_failure(execution_context().globals().flush_options())
             .await;
@@ -1276,8 +1507,11 @@ async fn clone_writing_held_back(
 
 /// Completes [`clone`] once the repository exists locally: returns the error of
 /// `prefetched_branch`, the fetch of the branch that ran beside the open of `repository`, where it
-/// failed, and otherwise applies the view, resolves the revision and layer, records the branch and
-/// materializes the tree.
+/// failed, and otherwise applies the view, resolves the revision and layer
+/// ([`resolve_cloned_revision`]), records the branch and materializes the tree. Over a shared
+/// store, it removes the store's lost instance registrations meanwhile
+/// ([`crate::instance::remove_lost_instances`]), in a task it waits for before it returns, however
+/// cloning ends.
 ///
 /// Sends the clone end event only for a clone that succeeded. A failure to materialize the tree
 /// is reported ahead of a failure to record the branch or to finish the operation. A clone whose
@@ -1291,13 +1525,13 @@ async fn clone_writing_held_back(
 async fn clone_into(
     repository: Arc<RepositoryContext>,
     remote: Arc<lore_transport::Connection>,
-    repository_metadata: repository::RepositoryMetadata,
+    default_branch: crate::lore::BranchId,
     prefetched_branch: Result<Option<branch::BranchStatus>, CloneError>,
     path: &Path,
     revision: Option<String>,
     view: Option<&Path>,
     layer: Option<CloneLayer>,
-    options: CloneOptions,
+    options: Arc<CloneOptions>,
     repository_path_guard: &mut RepositoryCloneGuard,
     dot_directory_guard: &mut RepositoryCloneGuard,
 ) -> Result<(), CloneError> {
@@ -1343,120 +1577,36 @@ async fn clone_into(
 
     apply_clone_settings(&repository, &options);
 
-    // Prune stale instances in the background when using a shared store.
-    // AbortOnDropHandle ensures the task is cancelled if clone fails early.
-    let prune_task = if options
+    // A stale registration stays: its instance may be one this machine doesn't see.
+    let pruning = options
         .shared_store_options
         .as_ref()
         .and_then(|o| o.use_shared_store)
         .unwrap_or(false)
-    {
-        let prune_repo = repository.clone();
-        Some(AbortOnDropHandle::new(lore_spawn!(async move {
-            let _ = crate::instance::instance_prune(prune_repo).await;
-        })))
-    } else {
-        None
-    };
-
-    // A revision names the branch to clone, and the default branch is cloned
-    // where no revision was given.
-    let (revision, branch_id) = if let Some(revision) = revision {
-        let resolved =
-            revision::resolve_in_branch(repository.clone(), revision, call.search_location())
-                .await
-                .forward::<CloneError>("Invalid revision signature")?;
-        (resolved.revision, resolved.branch)
-    } else {
-        (Hash::default(), repository_metadata.default_branch)
-    };
-
-    let branch = if let Some(branch) = prefetched_branch {
-        branch
-    } else {
-        branch::load_remote(remote.clone(), repository.id, branch_id)
-            .await
-            .forward::<CloneError>("Failed to load repository state from remote")?
-    };
-
-    let mut revision = if revision.is_zero() {
-        if branch.latest.is_zero() {
-            if branch_id != repository_metadata.default_branch {
-                return Err(CloneError::internal(
-                    "Cloned an empty repository without revisions - did you try to clone a non-existing branch?",
-                ));
-            }
-            lore_warn!("Cloned an empty repository without revisions - did you forget to push?");
+        .then(|| lore_spawn!(crate::instance::remove_lost_instances(repository.clone())));
+    let resolved = resolve_cloned_revision(
+        &repository,
+        &remote,
+        default_branch,
+        prefetched_branch,
+        revision,
+        layer.as_ref(),
+        &options,
+    )
+    .await;
+    let ClonedRevision {
+        revision,
+        branch_id,
+        branch,
+        state,
+        metadata,
+    } = match resolved {
+        Ok(resolved) => resolved,
+        Err(err) => {
+            join_pruning(pruning).await;
+            return Err(err);
         }
-        branch.latest
-    } else {
-        revision
     };
-
-    // Resolve layers
-    if let Some(layer) = layer {
-        // Try resolving using repository service
-        let repository_id = {
-            let repository_service = remote
-                .repository()
-                .await
-                .forward::<CloneError>("Failed to resolve given layer repository")?;
-            let response = repository_service
-                .query(None, Some(layer.repository.as_str()))
-                .await
-                .forward::<CloneError>("Failed to resolve given layer repository")?;
-            response.id
-        };
-        lore_info!(
-            "Resolved layer repository: {} -> {}",
-            layer.repository,
-            repository_id
-        );
-
-        lore_info!("Resolving layer revisions");
-        let layer_repository = repository.to_layer_context(repository_id).await;
-        let layer_latest = layer::latest_revision(layer_repository.clone(), branch_id)
-            .await
-            .forward::<CloneError>("Failed to get layer latest revision")?;
-        let state_target = state::State::deserialize(repository.clone(), revision)
-            .await
-            .forward::<CloneError>("Failed to load revision state")?;
-        let (layer_revision, main_revision) = layer::find_revision_match(
-            repository.clone(),
-            layer_repository.clone(),
-            branch_id,
-            state_target.clone(),
-            layer_latest,
-            layer.metadata.as_deref(),
-        )
-        .await
-        .forward::<CloneError>("Unable to find a matching revision for layer")?;
-
-        lore_debug!(
-            "Layer {layer:?} found revision {layer_revision} matching main revision {main_revision}"
-        );
-        if main_revision != revision {
-            revision = main_revision;
-            lore_info!(
-                "Using main repository revision {revision} to match layer metadata {}",
-                layer.metadata.as_deref().unwrap_or_default()
-            );
-        }
-    }
-    refuse_on_held_state(&repository, &options, revision)?;
-
-    let (state, metadata) = tokio::try_join!(
-        async {
-            State::deserialize(repository.clone(), revision)
-                .await
-                .forward::<CloneError>("Failed to load revision state")
-        },
-        async {
-            metadata::Metadata::deserialize(repository.clone(), branch.metadata)
-                .await
-                .forward::<CloneError>("Failed to load repository state from remote")
-        }
-    )?;
 
     let branch_name = branch::name(&metadata).unwrap_or_default().to_string();
 
@@ -1487,20 +1637,7 @@ async fn clone_into(
     let operation = match begun {
         Ok(operation) => operation,
         Err(err) => {
-            match store_task.await {
-                Ok(Ok(())) => {}
-                Ok(Err(stored)) => {
-                    lore_warn!("Failed to store the cloned branch {branch_id}: {stored}");
-                }
-                Err(joined) => {
-                    lore_warn!("The task storing the cloned branch {branch_id} failed: {joined}");
-                }
-            }
-            if let Err(flushed) = repository.flush(call.flush_options()).await {
-                lore_warn!(
-                    "Failed to flush the cloned branch {branch_id} after the file operation failed to start: {flushed}"
-                );
-            }
+            finish_failed_start(&repository, branch_id, store_task, pruning).await;
             return Err(err);
         }
     };
@@ -1511,7 +1648,7 @@ async fn clone_into(
             state,
             operation: operation.clone(),
             stats: stats.clone(),
-            options: Arc::new(options),
+            options,
             modified_times: Arc::new(crate::state::RecordedModifiedTimes::default()),
         },
         remote.clone(),
@@ -1520,39 +1657,17 @@ async fn clone_into(
     )
     .await;
 
-    let store_result: Result<(), CloneError> = match store_task.await {
-        Ok(r) => r,
-        Err(e) if e.is_cancelled() => Ok(()),
-        Err(e) => Err(CloneError::internal(format!("Store task failed: {e}"))),
-    };
-
-    let flush_result = clone_flush_result(
-        repository.flush(call.flush_options()).await,
-        call.no_background_flush(),
-    );
-
-    // The current anchor is stored whether or not the tree was written whole.
     if materialize_result.is_err() {
         operation.fail();
     }
-    let operation_result = operation
-        .finalize()
-        .await
-        .forward::<CloneError>("Finishing operation");
+    let finished = finish_clone(&repository, store_task, operation, pruning).await;
 
     if !call.dry_run() {
         repository_path_guard.clean_path_on_drop = false;
         dot_directory_guard.clean_path_on_drop = false;
     }
 
-    if let Some(task) = prune_task {
-        let _ = task.await;
-    }
-
-    materialize_result
-        .and(store_result)
-        .and(operation_result)
-        .and(flush_result)?;
+    materialize_result.and(finished)?;
 
     event::LoreEvent::RepositoryCloneEnd(LoreRepositoryCloneEndEventData {
         branch: branch_name.into(),
@@ -1564,12 +1679,228 @@ async fn clone_into(
     Ok(())
 }
 
+/// Ends cloning into `repository` where its file operation failed to start, in a stretch that takes
+/// no cancel: waits for `store_task`, the task that stores the records of the cloned branch
+/// `branch_id`, flushes the instance's stores, logging a failure of either, and waits for
+/// `pruning`, the removal of lost registrations, where one was started.
+async fn finish_failed_start(
+    repository: &RepositoryContext,
+    branch_id: crate::lore::BranchId,
+    store_task: tokio::task::JoinHandle<Result<(), CloneError>>,
+    pruning: Option<tokio::task::JoinHandle<Result<u32, crate::instance::InstanceError>>>,
+) {
+    let _finishing = no_cancel();
+    match store_task.await {
+        Ok(Ok(())) => {}
+        Ok(Err(stored)) => {
+            lore_warn!("Failed to store the cloned branch {branch_id}: {stored}");
+        }
+        Err(joined) => {
+            lore_warn!("The task storing the cloned branch {branch_id} failed: {joined}");
+        }
+    }
+    let flush_options = execution_context().globals().flush_options();
+    if let Err(flushed) = repository.flush(flush_options).await {
+        lore_warn!(
+            "Failed to flush the cloned branch {branch_id} after the file operation failed to start: {flushed}"
+        );
+    }
+    join_pruning(pruning).await;
+}
+
+/// The records that end cloning into `repository`, in a stretch that takes no cancel: waits for
+/// `store_task`, the task that stores the cloned branch's records, flushes the instance's stores
+/// ([`clone_flush_result`]), ends the file operation `operation`, and waits for `pruning`, the
+/// removal of lost registrations, where one was started. Answers a failure to store the branch
+/// ahead of one to end the operation, and that ahead of the flush's. Its length grows with what
+/// cloning wrote, which the flush writes, and with the lost registrations the removal has left.
+async fn finish_clone(
+    repository: &RepositoryContext,
+    store_task: tokio::task::JoinHandle<Result<(), CloneError>>,
+    operation: Arc<InstanceOperationImpl>,
+    pruning: Option<tokio::task::JoinHandle<Result<u32, crate::instance::InstanceError>>>,
+) -> Result<(), CloneError> {
+    let _tail = no_cancel();
+    let store_result: Result<(), CloneError> = match store_task.await {
+        Ok(r) => r,
+        Err(e) if e.is_cancelled() => Ok(()),
+        Err(e) => Err(CloneError::internal(format!("Store task failed: {e}"))),
+    };
+
+    let context = execution_context();
+    let call = context.globals();
+    let flush_result = clone_flush_result(
+        repository.flush(call.flush_options()).await,
+        call.no_background_flush(),
+    );
+
+    let operation_result = operation
+        .finalize()
+        .await
+        .forward::<CloneError>("Finishing operation");
+
+    join_pruning(pruning).await;
+
+    store_result.and(operation_result).and(flush_result)
+}
+
+/// What [`resolve_cloned_revision`] resolves: the revision to clone, its branch and the branch's
+/// status, the revision's state and the branch's metadata.
+struct ClonedRevision {
+    revision: Hash,
+    branch_id: crate::lore::BranchId,
+    branch: branch::BranchStatus,
+    state: Arc<State>,
+    metadata: metadata::Metadata,
+}
+
+/// Resolves what cloning into `repository` writes: the revision `revision` names, or else the
+/// latest revision of the repository's default branch `default_branch`, whose status
+/// `prefetched_branch` holds where it was fetched beside the open, moved to the revision that
+/// matches `layer` where given. Refuses a dependency set onto a provider that holds its state
+/// ([`refuse_on_held_state`]). Loads the revision's state and the branch's metadata side by side,
+/// each to its end, and reports a failure of the state's load ahead of one of the metadata's.
+///
+/// Not an `async fn`, which would hold a second copy of its arguments.
+#[allow(clippy::manual_async_fn)]
+fn resolve_cloned_revision<'a>(
+    repository: &'a Arc<RepositoryContext>,
+    remote: &'a Arc<lore_transport::Connection>,
+    default_branch: crate::lore::BranchId,
+    prefetched_branch: Option<branch::BranchStatus>,
+    revision: Option<String>,
+    layer: Option<&'a CloneLayer>,
+    options: &'a CloneOptions,
+) -> impl Future<Output = Result<ClonedRevision, CloneError>> + 'a {
+    async move {
+        check_cancelled()?;
+        let (revision, branch_id) = if let Some(revision) = revision {
+            let search = execution_context().globals().search_location();
+            let resolved = revision::resolve_in_branch(repository.clone(), revision, search)
+                .await
+                .forward::<CloneError>("Invalid revision signature")?;
+            (resolved.revision, resolved.branch)
+        } else {
+            (Hash::default(), default_branch)
+        };
+
+        let branch = if let Some(branch) = prefetched_branch {
+            branch
+        } else {
+            branch::load_remote(remote.clone(), repository.id, branch_id)
+                .await
+                .forward::<CloneError>("Failed to load repository state from remote")?
+        };
+
+        let mut revision = if revision.is_zero() {
+            if branch.latest.is_zero() {
+                if branch_id != default_branch {
+                    return Err(CloneError::internal(
+                        "Cloned an empty repository without revisions - did you try to clone a non-existing branch?",
+                    ));
+                }
+                lore_warn!(
+                    "Cloned an empty repository without revisions - did you forget to push?"
+                );
+            }
+            branch.latest
+        } else {
+            revision
+        };
+
+        if let Some(layer) = layer {
+            check_cancelled()?;
+            let repository_id = {
+                let repository_service = remote
+                    .repository()
+                    .await
+                    .forward::<CloneError>("Failed to resolve given layer repository")?;
+                let response = repository_service
+                    .query(None, Some(layer.repository.as_str()))
+                    .await
+                    .forward::<CloneError>("Failed to resolve given layer repository")?;
+                response.id
+            };
+            lore_info!(
+                "Resolved layer repository: {} -> {}",
+                layer.repository,
+                repository_id
+            );
+
+            lore_info!("Resolving layer revisions");
+            let layer_repository = repository.to_layer_context(repository_id).await;
+            let layer_latest = layer::latest_revision(layer_repository.clone(), branch_id)
+                .await
+                .forward::<CloneError>("Failed to get layer latest revision")?;
+            let state_target = state::State::deserialize(repository.clone(), revision)
+                .await
+                .forward::<CloneError>("Failed to load revision state")?;
+            let (layer_revision, main_revision) = layer::find_revision_match(
+                repository.clone(),
+                layer_repository.clone(),
+                branch_id,
+                state_target.clone(),
+                layer_latest,
+                layer.metadata.as_deref(),
+            )
+            .await
+            .forward::<CloneError>("Unable to find a matching revision for layer")?;
+
+            lore_debug!(
+                "Layer {layer:?} found revision {layer_revision} matching main revision {main_revision}"
+            );
+            if main_revision != revision {
+                revision = main_revision;
+                lore_info!(
+                    "Using main repository revision {revision} to match layer metadata {}",
+                    layer.metadata.as_deref().unwrap_or_default()
+                );
+            }
+        }
+        refuse_on_held_state(repository, options, revision)?;
+
+        check_cancelled()?;
+        let (state, metadata) = tokio::join!(
+            async {
+                State::deserialize(repository.clone(), revision)
+                    .await
+                    .forward::<CloneError>("Failed to load revision state")
+            },
+            async {
+                metadata::Metadata::deserialize(repository.clone(), branch.metadata)
+                    .await
+                    .forward::<CloneError>("Failed to load repository state from remote")
+            }
+        );
+        Ok(ClonedRevision {
+            revision,
+            branch_id,
+            branch,
+            state: state?,
+            metadata: metadata?,
+        })
+    }
+}
+
+/// Waits for `pruning`, the removal of lost registrations that cloning started, where it started
+/// one. The removal is best effort: cloning does not report its outcome, a stop at a cancel
+/// included.
+async fn join_pruning(
+    pruning: Option<tokio::task::JoinHandle<Result<u32, crate::instance::InstanceError>>>,
+) {
+    if let Some(pruning) = pruning {
+        let _ = pruning.await;
+    }
+}
+
 /// Stores the cloned branch `branch_id` in the local store. Where the store lacks the branch, it
 /// swaps `branch_metadata` in as its metadata from none and claims `branch_name` for it unless
 /// another branch holds the name or the mapping changes during the clone
 /// ([`branch::claim_name_unless_held`]), failing where its read of the mapping fails. Metadata
 /// another writer stored first is left as it is, with its name, and logged. A non-zero `revision`
-/// is stored as the branch's latest, converged with the remote, and as its last sync.
+/// is stored as the branch's latest, converged with the remote, and as its last sync, over the
+/// local latest it reads, which counts as zero where it cannot be read. A cancelled read of the
+/// local latest fails with `Cancelled`, and no latest is stored.
 ///
 /// Not an `async fn`, which would hold a second copy of its arguments.
 #[lore_macro::test_pub]
@@ -1606,9 +1937,12 @@ fn store_cloned_branch(
             }
         }
         if !revision.is_zero() {
-            let local_latest = branch::load_latest(repository.clone(), branch_id)
-                .await
-                .unwrap_or_default();
+            let local_latest = absent_unless::<_, _, CloneError>(
+                branch::load_latest(repository.clone(), branch_id).await,
+                branch::BranchError::is_cancelled,
+                "Failed to create local branch",
+            )?
+            .unwrap_or_default();
             branch::store_synced_latest(&repository, branch_id, local_latest, revision)
                 .await
                 .forward::<CloneError>("Failed to create local branch")?;
@@ -1690,7 +2024,7 @@ fn clone_flush_result(
     }
 }
 
-/// Hands a provider that holds its state in a `State` ([`InstanceOperationImpl::holds_state`])
+/// Hands a provider that holds its state in a `State` ([`InstanceReadOperation::holds_state`])
 /// `ctx.state` to hold ([`InstanceOperationImpl::hold_state`]) instead of walking a tree that does
 /// not exist, then starts the background prefetch that `ctx.options` asks for and returns without
 /// waiting for it, answering whether it held. The provider loads whatever the prefetch has not
@@ -1698,6 +2032,8 @@ fn clone_flush_result(
 ///
 /// A bare clone, or one of an empty repository, hands it nothing, as either writes no tree, and
 /// so does a dry run.
+///
+/// [`InstanceReadOperation::holds_state`]: crate::fs::filesystem_provider::InstanceReadOperation::holds_state
 #[lore_macro::test_pub]
 async fn clone_materialize_hold(ctx: &CloneContext) -> Result<bool, CloneError> {
     if ctx.options.bare || ctx.state.revision().is_zero() {
@@ -1751,7 +2087,8 @@ async fn clone_onto_held_state(
 }
 
 /// Materializes `revision` in the working tree and records it, and `branch_id`, as the instance's
-/// current state, which it records whether or not materializing succeeded. A failure to
+/// current state, which it records whether or not materializing succeeded, unless a cancel or a
+/// failure ends it before it holds the state or opens its session with the remote. A failure to
 /// materialize is reported ahead of a failure to record the state.
 async fn clone_materialize(
     ctx: CloneContext,
@@ -1773,6 +2110,7 @@ async fn clone_materialize(
         cache_task = clone_onto_held_state(&ctx).await?;
     } else if !options.bare && !revision.is_zero() {
         lore_info!("Pull state {revision}");
+        check_cancelled()?;
         let correlation_id = execution_context().globals().correlation_id.to_string();
         let _storage = remote
             .session(repository.id, &correlation_id)
@@ -1806,7 +2144,9 @@ async fn clone_materialize(
             });
         }
     }
+    clone_result = clone_result.and_then(|()| check_cancelled().map_err(CloneError::from));
 
+    let _tail = no_cancel();
     let anchor_result = async {
         crate::instance::store_current_anchor_branch(&repository, branch_id).await?;
         crate::instance::store_current_anchor(&repository, revision).await
@@ -1821,8 +2161,9 @@ async fn clone_materialize(
 /// directory walkers ([`walkers::clone_walking`]), or, when cloning with root files, the files
 /// they depend on, discovering them in one task and writing them in another.
 ///
-/// File writes continue after an individual failure. The first write failure takes precedence
-/// over a discovery failure; structural metadata errors still stop discovery.
+/// File writes continue after an individual failure, except one with `Cancelled`, after which no
+/// more writes start. The first write failure takes precedence over a discovery failure;
+/// structural metadata errors still stop discovery.
 #[lore_macro::test_pub]
 async fn clone_in_path(ctx: CloneContext) -> Result<(), CloneError> {
     if ctx.options.root_files.is_empty() {
@@ -1903,6 +2244,7 @@ async fn walk_dependencies(
             stats: ctx.stats,
             file_tx,
             context: context.clone(),
+            cancellation: CancellationCheck::current(),
         }),
     ));
     for (node_id, repository_path) in roots {
@@ -1951,12 +2293,45 @@ pub async fn warm_tree(
     levels: u32,
     stop: prefetch::StopWhen,
 ) -> Result<WarmedTree, CloneError> {
+    warm_walk(repository, state, levels, stop, None, Vec::new()).await
+}
+
+/// Walks the whole view of `state`'s tree as [`warm_tree`] does, the tree of each link it
+/// reaches, and the tree each of `layers` mounts at its current revision where `state` holds
+/// nothing at the layer's path, as a mount serves it. It hands each file the view keeps to
+/// `files`, in no order. A link or layer whose tree it cannot load, and a directory some of
+/// whose entries it cannot read, in any of these trees, is handed on as failed, and the walk
+/// goes on. The walk waits while `files` is full, and shuts down once its receiver is gone or
+/// `stop` answers true.
+///
+/// # Errors
+///
+/// [`CloneError`] where the root of `state`'s tree cannot be read.
+pub async fn walk_files(
+    repository: Arc<RepositoryContext>,
+    state: Arc<State>,
+    layers: Vec<Layer>,
+    stop: prefetch::StopWhen,
+    files: mpsc::Sender<Walked>,
+) -> Result<WarmedTree, CloneError> {
+    warm_walk(repository, state, u32::MAX, stop, Some(files), layers).await
+}
+
+async fn warm_walk(
+    repository: Arc<RepositoryContext>,
+    state: Arc<State>,
+    levels: u32,
+    stop: prefetch::StopWhen,
+    files: Option<mpsc::Sender<Walked>>,
+    layers: Vec<Layer>,
+) -> Result<WarmedTree, CloneError> {
     let warm = Arc::new(WarmUp {
         levels,
         loads: Semaphore::new(WARM_BLOCK_LOADS),
         stop,
         blocks: AtomicU64::new(0),
         directories: AtomicU64::new(0),
+        files,
     });
     let dispatcher = Arc::new(BlockDiscoverDispatcher::new(
         repository.clone(),
@@ -1969,6 +2344,13 @@ pub async fn warm_tree(
             .node(repository, ROOT_NODE)
             .await
             .forward::<CloneError>("Failed to deserialize revision state node block")?;
+        // Each layer and the root are counted before any task of the walk starts, so the count
+        // of pending items does not reach zero, which closes the walk's queues, while one is
+        // still to be entered.
+        dispatcher
+            .inner
+            .pending
+            .fetch_add(layers.len(), Ordering::AcqRel);
         if let Some(first_child) = root.child() {
             dispatcher.dispatch(BlockDiscoverItem::children(
                 first_child,
@@ -1978,6 +2360,12 @@ pub async fn warm_tree(
                 0,
             ));
         }
+        for layer in layers {
+            let path = RelativePath::new_from_initial_path(&layer.target_path).unwrap_or_default();
+            warm_enter_mounted(&dispatcher, &warm, path, move |walk, warm| async move {
+                warm_discover_layer(&walk, warm, &layer).await
+            });
+        }
     }
     dispatcher.join().await?;
     Ok(WarmedTree {
@@ -1986,6 +2374,183 @@ pub async fn warm_tree(
     })
 }
 
+/// Starts the walk of the tree the link `node` at `link_path` mounts ([`warm_discover_link`]), in
+/// a task the walk of `dispatcher` waits for, and hands a linked tree that cannot be loaded on as
+/// failed at `link_path`. It starts none for a warm-up that hands no files on, for a walk that
+/// has stopped, or for a link the repository may not read.
+fn warm_enter_link(
+    dispatcher: &Arc<BlockDiscoverDispatcher>,
+    warm: &Arc<WarmUp>,
+    node: Node,
+    link_path: RelativePath,
+) {
+    if warm.files.is_none()
+        || dispatcher.is_shutdown()
+        || !dispatcher
+            .repository
+            .can_read_link(node.linked_node().repository)
+    {
+        return;
+    }
+    dispatcher.inner.pending.fetch_add(1, Ordering::AcqRel);
+    let mounted_at = link_path.clone();
+    warm_enter_mounted(dispatcher, warm, mounted_at, move |walk, warm| async move {
+        warm_discover_link(&walk, warm, node, link_path).await
+    });
+}
+
+/// Runs `enter`, the walk of a tree mounted at `path`, in a task the walk of `dispatcher` waits
+/// for, and hands a tree that cannot be loaded on as failed at `path`. The caller has counted
+/// the task among the walk's pending items.
+fn warm_enter_mounted<Enter, Entering>(
+    dispatcher: &Arc<BlockDiscoverDispatcher>,
+    warm: &Arc<WarmUp>,
+    path: RelativePath,
+    enter: Enter,
+) where
+    Enter: FnOnce(Arc<BlockDiscoverDispatcher>, Arc<WarmUp>) -> Entering + Send + 'static,
+    Entering: Future<Output = Result<(), CloneError>> + Send,
+{
+    let dispatcher = Arc::clone(dispatcher);
+    let warm = warm.clone();
+    lore_spawn!(async move {
+        let walked = enter(dispatcher.clone(), warm.clone()).await;
+        if let Err(error) = walked
+            && let Some(failures) = &warm.files
+        {
+            dispatcher.hand_on_failure(failures, path, error).await;
+        }
+        dispatcher.item_complete();
+    });
+}
+
+/// Walks the tree the link `node` at `link_path` mounts for the warm-up `warm`, as part of the
+/// walk `parent` belongs to: stopped with it, and counted with it. The load of the linked
+/// revision takes one of the warm-up's load permits, as a block's does, so that a tree of many
+/// links loads no more of them at once than node blocks. A walk that shut down while the load
+/// waited for its permit walks nothing.
+///
+/// # Errors
+///
+/// [`CloneError`] where the linked tree cannot be loaded, as where the link's remote cannot be
+/// reached and the store does not hold it. A failure further into the linked tree is handed on
+/// as one in the parent's tree is. A link the repository may not read is not walked at all.
+async fn warm_discover_link(
+    parent: &Arc<BlockDiscoverDispatcher>,
+    warm: Arc<WarmUp>,
+    node: Node,
+    link_path: RelativePath,
+) -> Result<(), CloneError> {
+    let link = node.linked_node();
+    let (linked_repository, link_state) = {
+        let Ok(_load) = warm.loads.acquire().await else {
+            return Ok(());
+        };
+        let linked_repository = parent.repository.to_link_context(link.repository).await;
+        let link_state = State::deserialize(linked_repository.clone(), link.revision)
+            .await
+            .forward::<CloneError>("Failed to load the revision state a link mounts")?;
+        (linked_repository, link_state)
+    };
+    warm_discover_mounted(
+        parent,
+        warm,
+        linked_repository,
+        link_state,
+        link.node,
+        link_path,
+    )
+    .await
+}
+
+/// Walks the tree `layer` mounts for the warm-up `warm`, as [`warm_discover_link`] walks a
+/// link's. A layer whose path the walked revision holds, or the view excludes, is not walked.
+///
+/// # Errors
+///
+/// [`CloneError`] where the layer's tree cannot be loaded.
+async fn warm_discover_layer(
+    parent: &Arc<BlockDiscoverDispatcher>,
+    warm: Arc<WarmUp>,
+    layer: &Layer,
+) -> Result<(), CloneError> {
+    let mount = {
+        let Ok(_load) = warm.loads.acquire().await else {
+            return Ok(());
+        };
+        layer_mount(&parent.repository, Some(&parent.state), layer)
+            .await
+            .forward::<CloneError>("Failed to load the revision state a layer mounts")?
+    };
+    let Some(mount) = mount else {
+        return Ok(());
+    };
+    if parent
+        .repository
+        .filter
+        .excludes_tree(&mount.path, true, FilterMode::View)
+    {
+        return Ok(());
+    }
+    warm_discover_mounted(
+        parent,
+        warm,
+        mount.repository,
+        mount.state,
+        mount.source,
+        mount.path,
+    )
+    .await
+}
+
+/// Walks the tree below node `source` of `state`, of `repository`, mounted at `path`, for the
+/// warm-up `warm`, as part of the walk `parent` belongs to, and returns once that tree is
+/// walked. The load of `source` takes one of the warm-up's load permits.
+async fn warm_discover_mounted(
+    parent: &Arc<BlockDiscoverDispatcher>,
+    warm: Arc<WarmUp>,
+    repository: Arc<RepositoryContext>,
+    state: Arc<State>,
+    source: NodeID,
+    path: RelativePath,
+) -> Result<(), CloneError> {
+    let root_node = {
+        let Ok(_load) = warm.loads.acquire().await else {
+            return Ok(());
+        };
+        state
+            .node(repository.clone(), source)
+            .await
+            .forward::<CloneError>("Failed to deserialize revision state node block")?
+    };
+    warm.directories.fetch_add(1, Ordering::Relaxed);
+    let Some(first_child) = root_node.child() else {
+        return Ok(());
+    };
+    let states = repository.filter.exclusion_states(&path);
+    let dispatcher = Arc::new(BlockDiscoverDispatcher::below(
+        parent,
+        repository,
+        state,
+        Walk::Warm(warm),
+    ));
+    dispatcher.dispatch(BlockDiscoverItem::children(
+        first_child,
+        source,
+        path,
+        states,
+        0,
+    ));
+    dispatcher.join().await
+}
+
+/// Writes each file `rx` hands over ([`clone_file`]), at most as many at once as
+/// [`CloneStats::file_inflight`] holds permits, and stores the modified times of the files written
+/// once every write has ended. A failed write does not stop the others; the first failure is
+/// answered. Once it finds a write failed with `Cancelled`, or the call it serves cancelled, as it
+/// takes the next file, it writes no more files: it drops that one, closes `rx` and waits for the
+/// writes in flight, and a cancel of the call fails it with `Cancelled` where no write failed
+/// first. The modified times are stored in a stretch that takes no cancel.
 pub async fn clone_execute(
     mut rx: mpsc::Receiver<CloneWorkItem>,
     ctx: CloneContext,
@@ -2002,8 +2567,21 @@ pub async fn clone_execute(
     // as the JoinSet drains.
     let modified_times = ctx.modified_times.clone();
     let writes = FileWriteContext::of(&ctx);
+    let cancellation = CancellationCheck::current();
 
     while let Some(item) = rx.recv().await {
+        let mut cancelled = false;
+        while let Some(result) = tasks.try_join_next() {
+            cancelled |= record_write(result, &modified_times, &mut failure);
+        }
+        if let Err(call_cancelled) = cancellation.check() {
+            failure.get_or_insert(call_cancelled.into());
+            cancelled = true;
+        }
+        if cancelled {
+            rx.close();
+            break;
+        }
         // Target = queue backlog + headroom so the next recv never stalls on acquire; jump to max once discovery is done and no more items will arrive.
         let target = if stats.discovery.complete.load(Ordering::Relaxed) {
             CLONE_FILE_MAX
@@ -2034,17 +2612,16 @@ pub async fn clone_execute(
                 permit
             )
         );
-
-        while let Some(result) = tasks.try_join_next() {
-            record_write(result, &modified_times, &mut failure);
-        }
     }
 
     while let Some(result) = tasks.join_next().await {
         record_write(result, &modified_times, &mut failure);
     }
 
-    modified_times.store(repository.clone()).await;
+    {
+        let _recording = no_cancel();
+        modified_times.store(repository.clone()).await;
+    }
 
     if let Some(err) = failure {
         Err(err)
@@ -2054,34 +2631,65 @@ pub async fn clone_execute(
 }
 
 /// Records the outcome of a write task: its modified-time entry in `modified_times`, or its
-/// failure, logged and kept in `failure` where none came first. A task that panicked or was
-/// cancelled fails with an internal error.
+/// failure ([`keep_failure`]). A task that panicked or was aborted fails with an internal error.
+/// Answers whether the write failed with `Cancelled`.
+#[lore_macro::test_pub]
 fn record_write(
     joined: Result<Result<Option<state::ModifiedTimeEntry>, CloneError>, tokio::task::JoinError>,
     modified_times: &state::RecordedModifiedTimes,
     failure: &mut Option<CloneError>,
-) {
+) -> bool {
     match joined
         .map_err(|err| CloneError::internal_with_context(err, "A write task failed"))
         .and_then(|written| written)
     {
-        Ok(Some(entry)) => modified_times.push(entry),
-        Ok(None) => {}
-        Err(err) => {
-            lore_warn!(
-                "Cloning could not materialize content: {err}\n{}",
-                err.trace()
-            );
-            failure.get_or_insert(err);
+        Ok(Some(entry)) => {
+            modified_times.push(entry);
+            false
         }
+        Ok(None) => false,
+        Err(err) => keep_failure(err, failure),
     }
+}
+
+/// Records the failure of a task of [`clone_node`] ([`keep_failure`]). A task that panicked or was
+/// aborted fails with an internal error.
+fn record_task(
+    joined: Result<Result<(), CloneError>, tokio::task::JoinError>,
+    failure: &mut Option<CloneError>,
+) {
+    if let Err(err) = joined
+        .map_err(|err| CloneError::internal_with_context(err, "Recursion task failed"))
+        .and_then(|done| done)
+    {
+        keep_failure(err, failure);
+    }
+}
+
+/// Keeps `err` in `failure` where none came first, and logs it as a warning unless it is
+/// `Cancelled`, so each failed attempt is named while the first failure is the answer. Answers
+/// whether `err` is `Cancelled`.
+fn keep_failure(err: CloneError, failure: &mut Option<CloneError>) -> bool {
+    let cancelled = err.is_cancelled();
+    if !cancelled {
+        lore_warn!(
+            "Cloning could not materialize content: {err}\n{}",
+            err.trace()
+        );
+    }
+    failure.get_or_insert(err);
+    cancelled
 }
 
 /// Clones what the directory `node` at `repository_path` holds, where the directory stands.
 /// `states` is the view filter's verdict for `repository_path`, which each child steps from rather
 /// than folding its whole path. A child directory is created for itself only where the view keeps
 /// it, and the revision holds it empty or the view names it ([`filter::Filter::creates_directory`]); any
-/// other is created as the parent of what is written below it.
+/// other is created as the parent of what is written below it. An entry of the directory that
+/// cannot be read, or a cancel of the call, ends the walk before the next entry. The answer comes
+/// once every task the walk spawned has ended: the entry that cannot be read where there is one,
+/// and otherwise the first failure.
+#[lore_macro::test_pub]
 pub(crate) async fn clone_node(
     ctx: CloneContext,
     storage: Arc<lore_transport::StorageSession>,
@@ -2102,13 +2710,27 @@ pub(crate) async fn clone_node(
         StateNodeChildrenWithNameIterator::new(state.clone(), repository.clone(), node)
             .await
             .forward::<CloneError>("Failed to deserialize revision state node block")?;
-    while let Some((child_id, child_node, child_name)) = children
-        .next()
-        .await
-        .forward::<CloneError>("Failed to deserialize revision state node block")?
-    {
+    let cancellation = CancellationCheck::current();
+    loop {
+        if let Err(cancelled) = cancellation.check() {
+            failure.get_or_insert(cancelled.into());
+            break;
+        }
+        let (child_id, child_node, child_name) = match children
+            .next()
+            .await
+            .forward::<CloneError>("Failed to deserialize revision state node block")
+        {
+            Ok(Some(child)) => child,
+            Ok(None) => break,
+            Err(err) => {
+                failure = Some(err);
+                break;
+            }
+        };
         if child_name.is_empty() {
-            return Err(CloneError::internal("Failed to deserialize node name"));
+            failure = Some(CloneError::internal("Failed to deserialize node name"));
+            break;
         }
         // Takes the name by value so its block read lock ends here, rather than reaching the
         // clone of the child below (see NodeNameLock docs).
@@ -2117,7 +2739,7 @@ pub(crate) async fn clone_node(
         let (child_states, excluded) = repository.filter.child_emit_excludes(
             states,
             &child_repository_path,
-            child_node.is_directory(),
+            child_node.is_directory_or_link(),
             FilterMode::View,
         );
         if !excluded {
@@ -2134,7 +2756,16 @@ pub(crate) async fn clone_node(
                 )
                 .await;
             } else if child_node.is_link() {
-                spawn_clone_link(&mut tasks, ctx.clone(), child_node, child_repository_path);
+                spawn_clone_link(
+                    &mut tasks,
+                    ctx.clone(),
+                    child_node,
+                    child_repository_path,
+                    MountStates {
+                        parent: states,
+                        mount: child_states,
+                    },
+                );
             } else if child_node.is_directory() {
                 let creates = repository.filter.creates_child_directory(
                     states,
@@ -2176,42 +2807,19 @@ pub(crate) async fn clone_node(
                     )
                     .await
                 };
-                failure = failure.or(result
-                    .inspect_err(|err| {
-                        lore_warn!(
-                            "Cloning could not materialize content: {err}\n{}",
-                            err.trace()
-                        );
-                    })
-                    .err());
+                if let Err(err) = result {
+                    keep_failure(err, &mut failure);
+                }
             }
         }
 
         while let Some(result) = tasks.try_join_next() {
-            failure = failure.or(result
-                .map_err(|e| CloneError::internal_with_context(e, "Recursion task failed"))
-                .and_then(|r| r)
-                .inspect_err(|err| {
-                    lore_warn!(
-                        "Cloning could not materialize content: {err}\n{}",
-                        err.trace()
-                    );
-                })
-                .err());
+            record_task(result, &mut failure);
         }
     }
 
     while let Some(result) = tasks.join_next().await {
-        failure = failure.or(result
-            .map_err(|e| CloneError::internal_with_context(e, "Recursion task failed"))
-            .and_then(|r| r)
-            .inspect_err(|err| {
-                lore_warn!(
-                    "Cloning could not materialize content: {err}\n{}",
-                    err.trace()
-                );
-            })
-            .err());
+        record_task(result, &mut failure);
     }
 
     match failure {
@@ -2323,7 +2931,7 @@ fn spans_fragments(node: &Node) -> bool {
 /// node, with what every write of the clone shares, `writes`.
 ///
 /// Returns the modified time entry of a file written, or retained with a time older than the
-/// operation's clock floor ([`InstanceOperationImpl::clock_floor`]), which a comparison reads before
+/// operation's clock floor ([`InstanceReadOperation::clock_floor`]), which a comparison reads before
 /// reading the file; `None`
 /// for any other retained file, one a dry run would write, or one `ignore_existing` leaves in
 /// place. Counts the file as in flight, and holds `permit`, until it is done. The write of a file
@@ -2331,8 +2939,12 @@ fn spans_fragments(node: &Node) -> bool {
 /// the store, its writes and the stat after them, to the setting of its executable bit, takes at
 /// least the syscall pool's high priority ([`lore_io::high_priority`]), which lifts its writes. Its
 /// checks of the file already at the path, and [`ensure_directory`]'s creation of the directory it
-/// goes in, which other files share, keep the default priorities. Not an `async fn`, which would
-/// hold a second copy of its arguments.
+/// goes in, which other files share, keep the default priorities. A cancelled comparison with the
+/// file already at the path fails the write with `Cancelled` and leaves the file as it is. Not an
+/// `async fn`, which would hold a second copy of its arguments.
+///
+/// [`InstanceReadOperation::clock_floor`]: crate::fs::filesystem_provider::InstanceReadOperation::clock_floor
+#[lore_macro::test_pub]
 #[allow(clippy::manual_async_fn)]
 fn clone_file(
     writes: Arc<FileWriteContext>,
@@ -2373,20 +2985,28 @@ fn clone_file(
             // Check if the existing file matches what we will realize from state. Only an
             // established match retains the file: a file that cannot be read settles nothing, and
             // keeping it would leave content nobody compared standing in for the node.
-            let matches_node = matches!(
-                file_modification(
-                    repository.clone(),
-                    &node,
-                    file_info.mtime(),
-                    file_info.size(),
-                    &repository_path,
-                    force,
-                    operation,
-                    &lore_storage::ContentHashes::default(),
-                )
-                .await,
-                Ok(FileModification::UnmodifiedByMtime | FileModification::UnmodifiedByHash)
-            );
+            let matches_node = match file_modification(
+                repository.clone(),
+                &node,
+                file_info.mtime(),
+                file_info.size(),
+                &repository_path,
+                force,
+                operation,
+                &lore_storage::ContentHashes::default(),
+            )
+            .await
+            {
+                Ok(modification) => matches!(
+                    modification,
+                    FileModification::UnmodifiedByMtime | FileModification::UnmodifiedByHash
+                ),
+                Err(err) if err.is_cancelled() => {
+                    return Err(err)
+                        .forward_any::<CloneError>("Comparing the file at the path to the node");
+                }
+                Err(_) => false,
+            };
             if matches_node {
                 // Existing file is identical, just use it
                 match_node_executable::<CloneError>(operation, &repository_path, &node, &file_info)
@@ -2520,11 +3140,14 @@ fn spawn_clone_file(
     }
 }
 
+/// Clones the tree the link `node` at `repository_path` mounts, where its remote can be reached. The
+/// mount is created as [`MountStates::creates`] says.
 fn spawn_clone_link(
     tasks: &mut JoinSet<Result<(), CloneError>>,
     ctx: CloneContext,
     node: Node,
     repository_path: RelativePath,
+    mount_states: MountStates,
 ) {
     lore_spawn!(tasks, async move {
         let link = node.linked_node();
@@ -2532,16 +3155,18 @@ fn spawn_clone_link(
         else {
             return Ok(());
         };
-        let link_state = State::deserialize(linked_repository.clone(), link.revision)
-            .await
-            .forward::<CloneError>("Failed to load revision state")?;
-        let link_states = mount_link(
-            &linked_repository,
-            &repository_path,
-            &ctx.operation,
-            &ctx.stats,
-        )
-        .await?;
+        let (link_state, creates) =
+            walkers::load_linked_tree(linked_repository.clone(), link.revision, link.node)
+                .await
+                .map(|(state, root)| {
+                    let creates = mount_states.creates(&ctx.repository, &repository_path, &root);
+                    (state, creates)
+                })?;
+        lore_info!("Clone link {} in {}", linked_repository.id, repository_path);
+        if creates {
+            let dry_run = execution_context().globals().dry_run();
+            ensure_directory(&repository_path, &ctx.operation, &ctx.stats, dry_run).await?;
+        }
         clone_child_node(
             CloneContext {
                 repository: linked_repository,
@@ -2551,7 +3176,7 @@ fn spawn_clone_link(
             link_storage,
             repository_path,
             link.node,
-            link_states,
+            mount_states.mount,
         )
         .await
     });
@@ -2577,21 +3202,6 @@ async fn connect_link(
         return None;
     };
     Some((linked_repository, session))
-}
-
-/// Creates the directory at `link_path` that the linked repository `linked_repository` mounts at,
-/// as [`ensure_directory`] does, and answers the view filter's verdict for it, which the walk of
-/// the linked tree steps from.
-async fn mount_link(
-    linked_repository: &RepositoryContext,
-    link_path: &RelativePath,
-    operation: &Arc<InstanceOperationImpl>,
-    stats: &CloneStats,
-) -> Result<FilterStates, CloneError> {
-    lore_info!("Clone link {} in {}", linked_repository.id, link_path);
-    let dry_run = execution_context().globals().dry_run();
-    ensure_directory(link_path, operation, stats, dry_run).await?;
-    Ok(linked_repository.filter.mount_states(link_path))
 }
 
 /// Clones the directory `node` at `repository_path`, whose view verdict is `states`, as

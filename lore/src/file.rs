@@ -44,6 +44,7 @@ use lore_revision::stage::StageOptions;
 use lore_revision::util::path::is_path_inside_repository;
 use lore_revision::util::path::make_absolute;
 
+use crate::call::armed_on_ordinary_instance;
 use crate::call::repository_call_read;
 use crate::call::repository_call_write;
 use crate::call_delegation::dispatch_call;
@@ -728,7 +729,7 @@ fn stage_local(
     args: LoreFileStageArgs,
     callback: LoreEventCallback,
 ) -> impl Future<Output = i32> {
-    repository_call_write(
+    armed_on_ordinary_instance(repository_call_write(
         globals,
         callback,
         args,
@@ -744,7 +745,7 @@ fn stage_local(
 
             file::stage::stage(repository, &token, args.paths, options).await
         },
-    )
+    ))
 }
 
 /// Arguments for staging one or more files as merge resolutions.
@@ -793,7 +794,7 @@ fn stage_merge_local(
     args: LoreFileStageMergeArgs,
     callback: LoreEventCallback,
 ) -> impl Future<Output = i32> {
-    repository_call_write(
+    armed_on_ordinary_instance(repository_call_write(
         globals,
         callback,
         args,
@@ -801,7 +802,7 @@ fn stage_merge_local(
         move |repository, token, args| async move {
             file::stage::stage_merge(repository, &token, args.paths).await
         },
-    )
+    ))
 }
 
 /// Arguments for staging a file move from one path to another.
@@ -852,7 +853,7 @@ fn stage_move_local(
     args: LoreFileStageMoveArgs,
     callback: LoreEventCallback,
 ) -> impl Future<Output = i32> {
-    repository_call_write(
+    armed_on_ordinary_instance(repository_call_write(
         globals,
         callback,
         args,
@@ -870,7 +871,7 @@ fn stage_move_local(
 
             file::stage::stage_move(repository, &token, from, to, options).await
         },
-    )
+    ))
 }
 
 // ---- Dirty API ----
@@ -906,7 +907,7 @@ fn dirty_local(
     args: LoreFileDirtyArgs,
     callback: LoreEventCallback,
 ) -> impl Future<Output = i32> {
-    repository_call_write(
+    armed_on_ordinary_instance(repository_call_write(
         globals,
         callback,
         args,
@@ -918,7 +919,7 @@ fn dirty_local(
                 Either::Right(file::dirty::dirty(repository, args.paths))
             }
         },
-    )
+    ))
 }
 
 /// Arguments for marking a file dirty-moved (relocates the staged node, no filesystem checks).
@@ -947,7 +948,7 @@ fn dirty_move_local(
     args: LoreFileDirtyMoveArgs,
     callback: LoreEventCallback,
 ) -> impl Future<Output = i32> {
-    repository_call_write(
+    armed_on_ordinary_instance(repository_call_write(
         globals,
         callback,
         args,
@@ -957,7 +958,7 @@ fn dirty_move_local(
             let to = args.to_path.to_string();
             file::dirty::dirty_move(repository, from, to)
         },
-    )
+    ))
 }
 
 /// Arguments for marking a file dirty-copied (creates a new staged destination node, no filesystem checks).
@@ -986,7 +987,7 @@ fn dirty_copy_local(
     args: LoreFileDirtyCopyArgs,
     callback: LoreEventCallback,
 ) -> impl Future<Output = i32> {
-    repository_call_write(
+    armed_on_ordinary_instance(repository_call_write(
         globals,
         callback,
         args,
@@ -996,7 +997,7 @@ fn dirty_copy_local(
             let to = args.to_path.to_string();
             file::dirty::dirty_copy(repository, from, to)
         },
-    )
+    ))
 }
 
 // ---- Unstage API ----
@@ -1048,7 +1049,7 @@ fn unstage_local(
     args: LoreFileUnstageArgs,
     callback: LoreEventCallback,
 ) -> impl Future<Output = i32> {
-    repository_call_write(
+    armed_on_ordinary_instance(repository_call_write(
         globals,
         callback,
         args,
@@ -1057,7 +1058,7 @@ fn unstage_local(
             let options = UnstageOptions::default();
             file::unstage::unstage(repository, &token, args.paths, options).await
         },
-    )
+    ))
 }
 
 /// Arguments for resetting files to a revision, optionally deleting what the revision does not
@@ -1116,7 +1117,7 @@ fn reset_local(
     args: LoreFileResetArgs,
     callback: LoreEventCallback,
 ) -> impl Future<Output = i32> {
-    repository_call_write(
+    armed_on_ordinary_instance(repository_call_write(
         globals,
         callback,
         args,
@@ -1129,7 +1130,7 @@ fn reset_local(
 
             file::reset::reset(repository, &token, args.paths, args.revision, options).await
         },
-    )
+    ))
 }
 
 /// Arguments for resetting files to the last merged revision on a branch.
@@ -1141,7 +1142,8 @@ fn reset_local(
 pub struct LoreFileResetToLastMergedArgs {
     /// Pointer to an array of paths
     pub paths: LoreArray<LoreString>,
-    /// Branch whose last merged revision to reset to
+    /// Branch whose last merge to reset to: a branch the current branch was created from, or one
+    /// created from the current branch
     pub branch: LoreString,
     /// Delete what the revision does not hold within the view: untracked files, whatever the
     /// ignore file says, and files the view excludes. Nested repositories stay
@@ -1187,7 +1189,7 @@ fn reset_to_last_merged_local(
     args: LoreFileResetToLastMergedArgs,
     callback: LoreEventCallback,
 ) -> impl Future<Output = i32> {
-    repository_call_write(
+    armed_on_ordinary_instance(repository_call_write(
         globals,
         callback,
         args,
@@ -1206,7 +1208,7 @@ fn reset_to_last_merged_local(
                 options,
             )
         },
-    )
+    ))
 }
 
 /// Arguments for writing a file to a destination by path/revision or by address.
@@ -1272,7 +1274,7 @@ async fn write_local(
         });
 
     if output_inside_repo {
-        repository_call_write(
+        armed_on_ordinary_instance(repository_call_write(
             globals,
             callback,
             args,
@@ -1280,16 +1282,16 @@ async fn write_local(
             |repository, token, args| async move {
                 write_impl(repository, Some(&token), args).await
             },
-        )
+        ))
         .await
     } else {
-        repository_call_read(
+        armed_on_ordinary_instance(repository_call_read(
             globals,
             callback,
             args,
             write,
             |repository, args| async move { write_impl(repository, None, args).await },
-        )
+        ))
         .await
     }
 }

@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
+use std::collections::HashSet;
 use std::pin::Pin;
+use std::pin::pin;
 use std::sync::Arc;
 
 use lore_base::lore_spawn;
@@ -27,8 +29,8 @@ use lore_telemetry::tracing::fields::REPOSITORY_ID;
 use lore_telemetry::tracing::fields::REVISION;
 use tokio::sync::mpsc;
 use tokio_stream::Stream;
+use tokio_stream::StreamExt;
 use tokio_stream::wrappers::ReceiverStream;
-use tokio_util::task::AbortOnDropHandle;
 use tonic::Request;
 use tonic::Response;
 use tonic::Status;
@@ -45,11 +47,14 @@ use super::helpers::resolve_to_identifier;
 use crate::authnz::repository_authorizer::RepositoryAuthorizer;
 use crate::grpc::FilterCancelledExt;
 use crate::grpc::FilterSlowDownExt;
+use crate::grpc::check_request_cancelled;
 use crate::grpc::extract_correlation_id;
 use crate::grpc::get_repository;
 use crate::grpc::get_user_id;
 use crate::grpc::link_read_authorizer;
+use crate::grpc::until_request_cancelled;
 use crate::grpc::warn_error_to_status;
+use crate::util::core_hop::request_cancellation;
 use crate::util::setup_execution;
 
 #[lore_macro::test_pub]
@@ -105,11 +110,13 @@ impl Default for RevisionDiffConfig {
 /// Mode selection is server-side from revision metadata:
 /// * **2-way** when both revisions live on the same branch, or when
 ///   one is the branch point of the other's branch.
-/// * **3-way** otherwise. The common ancestor is found via the
-///   branches' stacks (then `find_branch_point` as a fallback). When
-///   no common ancestor exists, the call fails with
-///   `FAILED_PRECONDITION`. When the common ancestor is one of the two
-///   revisions, the diff falls back to **2-way**.
+/// * **3-way** otherwise. The branches' stacks give a candidate for
+///   the common ancestor, and walks of both histories search for the
+///   newest revision both reach. The call fails with
+///   `FAILED_PRECONDITION` where [`branch::resolve_diff3_base`] fails
+///   with `Divergent`.
+///   When the base is one of the two revisions, the diff falls back to
+///   **2-way**.
 ///
 /// Identical revisions short-circuit to an OK header-only stream with
 /// `_base` unset.
@@ -346,7 +353,7 @@ async fn run_two_way(
         link_pins(repository, &from_state),
         link_pins(repository, &to_state),
     )?;
-    let pin_changes = link::link_pin_changes(&from_pins, &to_pins);
+    let pin_changes = link::link_branch_changes(&from_pins, &to_pins);
 
     // Header first, before opening the producer's sender so a failure in
     // the producer setup surfaces before any header is emitted.
@@ -372,18 +379,11 @@ async fn run_two_way(
     {
         return Ok(());
     }
-    for pin_change in &pin_changes {
-        let Ok(index) = partitions
-            .resolve_or_announce(pin_change.link_repository, tx)
-            .await
-        else {
-            return Ok(());
-        };
-        let payload = Payload::Change(link_pin_change_to_diff_change(pin_change, index));
-        match send_payload(tx, payload).await {
-            SendOutcome::Sent => {}
-            SendOutcome::ReceiverDropped => return Ok(()),
-        }
+    if send_link_pin_changes(&mut partitions, &pin_changes, tx)
+        .await
+        .is_err()
+    {
+        return Ok(());
     }
 
     // End-to-end streaming: bounded channel between the diff producer and
@@ -520,11 +520,11 @@ async fn run_three_way(
         return run_two_way(repository, from_sig, from_id, to_sig, to_id, tx).await;
     }
 
-    // Spawned before the link comparison so the walk overlaps it, and aborted
-    // if the call returns early.
-    let (producer_tx, mut producer_rx) = mpsc::channel::<Result<DiffItem, BranchError>>(256);
+    // Spawned before the link comparison so the walk runs concurrently with it. It is stopped
+    // through the request's cancellation rather than aborted, so no store read is cut off part way.
+    let (producer_tx, producer_rx) = mpsc::channel::<Result<DiffItem, BranchError>>(256);
     let repo_clone = repository.clone();
-    let producer = AbortOnDropHandle::new(lore_spawn!(async move {
+    let producer = lore_spawn!(async move {
         Box::pin(branch::diff3_with_base(
             repo_clone,
             base,
@@ -538,86 +538,127 @@ async fn run_three_way(
             config.history_walk_concurrency,
             // The display diff reports every changed path individually.
             None,
-            LinkSettlement::Tree,
+            LinkSettlement::Display,
             producer_tx,
         ))
         .await
-    }));
+    });
 
-    let (base_id, touched_links) = tokio::try_join!(
-        identifier_for_signature(repository, base),
-        touched_link_repositories(repository, base, from_sig, to_sig),
-    )?;
-    let header = thin_client_v1::RevisionDiffHeader {
-        identifier_from: Some(from_id),
-        signature_from: from_sig.into(),
-        identifier_to: Some(to_id),
-        signature_to: to_sig.into(),
-        identifier_base: Some(base_id),
-        signature_base: Some(base.into()),
-    };
-    send_header(tx, header).await?;
+    let forwarded = async {
+        let (base_id, (touched_links, branch_changes)) = tokio::try_join!(
+            identifier_for_signature(repository, base),
+            three_way_links(repository, base, from_sig, to_sig),
+        )?;
+        let header = thin_client_v1::RevisionDiffHeader {
+            identifier_from: Some(from_id),
+            signature_from: from_sig.into(),
+            identifier_to: Some(to_id),
+            signature_to: to_sig.into(),
+            identifier_base: Some(base_id),
+            signature_base: Some(base.into()),
+        };
+        send_header(tx, header).await?;
 
-    let mut partitions = PartitionTable::new(repository.id);
-    if announce_partitions(&mut partitions, touched_links, tx)
-        .await
-        .is_err()
-    {
+        let mut partitions = PartitionTable::new(repository.id);
+        if announce_partitions(&mut partitions, touched_links, tx)
+            .await
+            .is_err()
+            || send_link_branch_settlement(&mut partitions, &branch_changes, tx)
+                .await
+                .is_err()
+        {
+            return Ok(Forwarded::ClientGone);
+        }
+
+        let conflicted: HashSet<&str> = branch_changes
+            .conflicts
+            .iter()
+            .map(|(source, _)| source.link_path.as_str())
+            .collect();
+        // The producer emits nothing until it has walked both sides, so only request cancellation
+        // signals a client disconnect during that time.
+        let mut produced = pin!(until_request_cancelled(ReceiverStream::new(producer_rx)));
+        while let Some(item) = produced.next().await {
+            let item = item.filter_cancelled()?.map_err(|err| {
+                warn!(
+                    {REPOSITORY_ID} = %repository.id,
+                    from_branch = %from_branch,
+                    to_branch = %to_branch,
+                    ?err,
+                    "Failed to calculate 3-way revision diff",
+                );
+                map_branch_error_to_status(err)
+            })?;
+            let payload = match item {
+                // The link's conflict, sent above, stands for it.
+                DiffItem::Change(change)
+                    if change.to.is_link() && conflicted.contains(change.path().as_str()) =>
+                {
+                    continue;
+                }
+                DiffItem::Change(change) => {
+                    let Some(payload) = change_payload(&mut partitions, &change, tx).await else {
+                        return Ok(Forwarded::ClientGone);
+                    };
+                    payload
+                }
+                DiffItem::Resolved(pair) => {
+                    let Some(payload) = change_payload(&mut partitions, &pair.1, tx).await else {
+                        return Ok(Forwarded::ClientGone);
+                    };
+                    payload
+                }
+                DiffItem::Conflict(pair) => {
+                    let Ok(index_from) = partitions
+                        .resolve_or_announce(pair.0.content_repository_id(), tx)
+                        .await
+                    else {
+                        return Ok(Forwarded::ClientGone);
+                    };
+                    let Ok(index_to) = partitions
+                        .resolve_or_announce(pair.1.content_repository_id(), tx)
+                        .await
+                    else {
+                        return Ok(Forwarded::ClientGone);
+                    };
+                    Payload::Conflict(diff_conflict_from_pair(&pair, index_from, index_to).await)
+                }
+                // Only a diff carrying folders, which this one's `LinkSettlement::Display` isn't,
+                // yields one.
+                DiffItem::CarriedFolder(_) => continue,
+            };
+            match send_payload(tx, payload).await {
+                SendOutcome::Sent => {}
+                SendOutcome::ReceiverDropped => return Ok(Forwarded::ClientGone),
+            }
+        }
+        // A stream that ended on cancellation leaves the producer walking.
+        check_request_cancelled()?;
+        Ok(Forwarded::Exhausted)
+    }
+    .await;
+
+    if !matches!(forwarded, Ok(Forwarded::Exhausted)) {
+        // The producer may still be walking. Cancelled before the final status is sent, as a
+        // client that has stopped reading can hold that send. The status goes out before the
+        // join, so the client isn't kept waiting for the producer's next cancellation check.
+        if let Some(cancellation) = request_cancellation() {
+            cancellation.cancel();
+        }
+        if let Err(status) = forwarded {
+            let _ = tx.send(Err(status)).await;
+        }
+        // Its answer has no reader any more.
+        let _ = producer.await;
         return Ok(());
     }
 
-    while let Some(item) = producer_rx.recv().await {
-        let item = item.filter_cancelled()?.map_err(|err| {
-            warn!(
-                {REPOSITORY_ID} = %repository.id,
-                from_branch = %from_branch,
-                to_branch = %to_branch,
-                ?err,
-                "Failed to calculate 3-way revision diff",
-            );
-            map_branch_error_to_status(err)
-        })?;
-        let payload = match item {
-            DiffItem::Change(change) => {
-                let Some(payload) = change_payload(&mut partitions, &change, tx).await else {
-                    return Ok(());
-                };
-                payload
-            }
-            DiffItem::Resolved(pair) => {
-                let Some(payload) = change_payload(&mut partitions, &pair.1, tx).await else {
-                    return Ok(());
-                };
-                payload
-            }
-            DiffItem::Conflict(pair) => {
-                let Ok(index_from) = partitions
-                    .resolve_or_announce(pair.0.content_repository_id(), tx)
-                    .await
-                else {
-                    return Ok(());
-                };
-                let Ok(index_to) = partitions
-                    .resolve_or_announce(pair.1.content_repository_id(), tx)
-                    .await
-                else {
-                    return Ok(());
-                };
-                Payload::Conflict(diff_conflict_from_pair(&pair, index_from, index_to).await)
-            }
-            // Only a diff carrying folders, which this one's `LinkSettlement::Tree` isn't, yields one.
-            DiffItem::CarriedFolder(_) => continue,
-        };
-        match send_payload(tx, payload).await {
-            SendOutcome::Sent => {}
-            SendOutcome::ReceiverDropped => return Ok(()),
-        }
-    }
+    let produced = producer.await;
 
     // Surface any error from the producer task itself. The summary is
     // unused on the wire — the header already carries `base`, `source`,
     // `target`.
-    match producer.await {
+    match produced {
         Ok(Ok(_summary)) => Ok(()),
         Ok(Err(err)) if err.is_cancelled() => Err(Status::cancelled(err.to_string())),
         Ok(Err(err)) => {
@@ -641,6 +682,14 @@ async fn run_three_way(
     }
 }
 
+/// Why the 3-way handler stopped forwarding its producer's items without an error.
+enum Forwarded {
+    /// The producer's channel is exhausted.
+    Exhausted,
+    /// The client is gone, so nothing more can be sent.
+    ClientGone,
+}
+
 /// Map a `BranchError` from the 3-way diff producer to a gRPC `Status`.
 /// `Oversized` surfaces as `resource_exhausted` so clients can
 /// distinguish "diff too large" from generic internal failures — the
@@ -657,13 +706,14 @@ fn map_branch_error_to_status(err: BranchError) -> Status {
 }
 
 /// Repositories of the links either side changed from `base`, read from the
-/// host's link registries alone so every caller gets the same set.
-async fn touched_link_repositories(
+/// host's link registries alone so every caller gets the same set, and the
+/// links either side moves only its branch from `base`, settled.
+async fn three_way_links(
     repository: &Arc<RepositoryContext>,
     base: Hash,
     from_sig: Hash,
     to_sig: Hash,
-) -> Result<Vec<RepositoryId>, Status> {
+) -> Result<(Vec<RepositoryId>, link::LinkBranchSettlement), Status> {
     let (base_state, from_state, to_state) = tokio::try_join!(
         load_state(repository, base),
         load_state(repository, from_sig),
@@ -674,9 +724,61 @@ async fn touched_link_repositories(
         link_pins(repository, &from_state),
         link_pins(repository, &to_state),
     )?;
-    Ok(link::touched_link_repositories(&base_pins, &from_pins)
+    let touched = link::touched_link_repositories(&base_pins, &from_pins)
         .chain(link::touched_link_repositories(&base_pins, &to_pins))
-        .collect())
+        .collect();
+    let settlement = link::settle_link_branch_changes(&base_pins, &from_pins, &to_pins);
+    Ok((touched, settlement))
+}
+
+/// Sends a change for each of `pin_changes`, its partition announced first where it is new.
+async fn send_link_pin_changes(
+    partitions: &mut PartitionTable,
+    pin_changes: &[link::LinkPinChange],
+    tx: &mpsc::Sender<Result<RevisionDiffResponse, Status>>,
+) -> Result<(), SendOutcome> {
+    for pin_change in pin_changes {
+        send_in_partition(partitions, pin_change.link_repository, tx, |index| {
+            Payload::Change(link_pin_change_to_diff_change(pin_change, index))
+        })
+        .await?;
+    }
+    Ok(())
+}
+
+/// [`send_link_pin_changes`] for the moves `settlement` leaves standing, and a conflict for each
+/// it finds in conflict.
+async fn send_link_branch_settlement(
+    partitions: &mut PartitionTable,
+    settlement: &link::LinkBranchSettlement,
+    tx: &mpsc::Sender<Result<RevisionDiffResponse, Status>>,
+) -> Result<(), SendOutcome> {
+    send_link_pin_changes(partitions, &settlement.stands, tx).await?;
+    for (source, target) in &settlement.conflicts {
+        send_in_partition(partitions, source.link_repository, tx, |index| {
+            Payload::Conflict(thin_client_v1::DiffConflict {
+                change_from: Some(link_pin_change_to_diff_change(source, index)),
+                change_to: Some(link_pin_change_to_diff_change(target, index)),
+            })
+        })
+        .await?;
+    }
+    Ok(())
+}
+
+/// Sends the payload `payload` makes of the index of `link_repository`'s partition, announced
+/// first where it is new.
+async fn send_in_partition(
+    partitions: &mut PartitionTable,
+    link_repository: RepositoryId,
+    tx: &mpsc::Sender<Result<RevisionDiffResponse, Status>>,
+    payload: impl FnOnce(u32) -> Payload,
+) -> Result<(), SendOutcome> {
+    let index = partitions.resolve_or_announce(link_repository, tx).await?;
+    match send_payload(tx, payload(index)).await {
+        SendOutcome::Sent => Ok(()),
+        SendOutcome::ReceiverDropped => Err(SendOutcome::ReceiverDropped),
+    }
 }
 
 async fn announce_partitions(
@@ -758,12 +860,7 @@ async fn send_header(
 /// `ReceiverDropped` is **not** a server-side failure: it means the gRPC
 /// client cancelled the stream or disconnected, the wire-side receiver is
 /// gone, and `tonic` cannot deliver any further messages (including a
-/// `Status::cancelled`) to that peer. The handler unwinds cleanly and the
-/// spawned producer task observes the same drop on its own channel send.
-///
-/// The enum exists so the caller's bail path reads as deliberate
-/// cancellation (`SendOutcome::ReceiverDropped => return Ok(())`) rather
-/// than a generic ignored error.
+/// `Status::cancelled`) to that peer.
 #[lore_macro::test_pub]
 #[derive(Debug)]
 enum SendOutcome {

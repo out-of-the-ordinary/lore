@@ -2334,7 +2334,7 @@ impl FilterInstance {
     /// something below it; the contents stay excluded unless such a rule
     /// actually matches them. Git prunes there instead and documents
     /// re-inclusion below an excluded directory as impossible -- one of the
-    /// departures `tests/filter_gitignore.rs` enumerates and asserts.
+    /// departures `tests/unit/filter_gitignore.rs` enumerates and asserts.
     #[cfg(feature = "test-util")]
     #[lore_macro::test_pub]
     fn should_descend(&self, state: FilterState, path: &impl FilterPath) -> bool {
@@ -2853,18 +2853,6 @@ impl Filter {
             return FilterStates::ROOT;
         }
         self.ancestor(path.as_lowercase_str()).states
-    }
-
-    /// The verdict at a link or layer mount, seeding the walk over what is
-    /// mounted there.
-    ///
-    /// [`exclusion_states`](Self::exclusion_states) at `mount_path`, so every
-    /// component is folded as a directory. The mount node's own step does not
-    /// stand in for it: a link node is not a directory, so a directory-only rule
-    /// naming the mount is skipped there, while the same rule reaches the
-    /// content below, which does sit in a directory.
-    pub fn mount_states(&self, mount_path: &impl FilterPath) -> FilterStates {
-        self.exclusion_states(mount_path)
     }
 
     /// [`exclusion_states`](Self::exclusion_states) for `path`'s parent, seeding

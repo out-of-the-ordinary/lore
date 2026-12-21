@@ -14,6 +14,7 @@ use std::sync::atomic::AtomicUsize;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use futures::FutureExt;
 use lore_base::allocator::GrowVec;
 use lore_error_set::prelude::*;
 use tokio::sync::Mutex;
@@ -33,6 +34,7 @@ use crate::Hash;
 use crate::Partition;
 use crate::ReadConsistency;
 use crate::errors::AddressNotFound;
+use crate::errors::Cancelled;
 use crate::immutable_store::ImmutableStore;
 use crate::immutable_store::StoreError;
 use crate::local::fan_out::BucketGroup;
@@ -49,7 +51,9 @@ use crate::store_types::KeyType;
 use crate::store_types::KeyValueStream;
 
 #[error_set]
-pub enum LocalMutableStoreError {}
+pub enum LocalMutableStoreError {
+    Cancelled,
+}
 
 pub const GROUP_COUNT: usize = 256;
 pub const BUCKET_COUNT: usize = 256;
@@ -185,10 +189,11 @@ pub struct MutableStoreGroup {
     /// `MutableStoreSettings::fan_out_threshold` so the per-group serialize task has access
     /// without holding a store reference. Same value across all groups in a store.
     pub fan_out_threshold: usize,
-    /// Bucket count recorded by the on-disk `level` marker. `0` means "no marker exists yet"
-    /// (a fresh fan-out-aware store before its first flush). Updated only after a successful
-    /// two-phase commit (`level.pending` deleted), so a mismatch with `bucket_count` indicates a
-    /// pending level transition that needs the two-phase commit on the next flush.
+    /// Bucket count recorded by the on-disk `level` marker, or `0` while the group has none.
+    /// Below the top level, the first write of a bucket file records the marker first, see
+    /// [`crate::local::fan_out::commit_if_initial_level`]. Any other difference from
+    /// `bucket_count` is a level transition that the next flush makes through the two-phase
+    /// commit, which updates this once the level is recorded.
     pub committed_level: std::sync::atomic::AtomicUsize,
     /// The level a fan-out commit names in the `level.pending` it wrote, until the commit completes
     /// or a flush rolls it forward, or `0`. The commit holds the flush lock throughout, so under it
@@ -1217,7 +1222,9 @@ impl LocalMutableStore {
     ///
     /// # Errors
     ///
-    /// [`LocalMutableStoreError`] if the store cannot be claimed, read or stamped.
+    /// [`LocalMutableStoreError`] if the store cannot be claimed, read or stamped, `Cancelled`
+    /// where the call the current task serves is cancelled while it waits for the claim, see
+    /// [`StoreLock::acquire_unless_cancelled`].
     pub async fn new_claimed(
         path: Option<impl AsRef<Path>>,
         settings: MutableStoreSettings,
@@ -1252,9 +1259,11 @@ impl LocalMutableStore {
             // process must not rewrite it between them — and the stamp is itself a write.
             // One claim for all of it, so the version and the groups describe one store.
             let mut probing = lock
-                .acquire(Intent::Read)
+                .acquire_unless_cancelled(Intent::Read)
                 .await
-                .internal("Failed to claim the mutable store to read its version")?;
+                .forward::<LocalMutableStoreError>(
+                "Failed to claim the mutable store to read its version",
+            )?;
             probing.note_refreshed();
 
             let index_existed = std::fs::exists(path.join("index")).unwrap_or_default();
@@ -1439,36 +1448,64 @@ impl LocalMutableStore {
 
     /// Claims this store for a span of use, as
     /// [`crate::mutable_store::MutableStore::hold_for_command`] describes. Always a
-    /// counted guard, where [`Self::hold`] answers `None` inside a span.
+    /// counted guard, where [`Self::hold`] answers `None` inside a span. Claims as
+    /// [`Self::claim`] does with read intent, unless the call the current task serves is
+    /// cancelled while it waits, see [`StoreLock::acquire_unless_cancelled`].
     ///
     /// # Errors
     ///
-    /// As [`Self::hold`].
+    /// As [`Self::hold`], and `Cancelled` at a cancel.
     async fn hold_span(
         self: &Arc<Self>,
     ) -> Result<Option<StoreGuard>, crate::immutable_store::StoreError> {
-        Ok(self.claim(Intent::Read).await?.map(StoreGuard::into_span))
+        Ok(self
+            .claim_with(|lock| {
+                lock.acquire_unless_cancelled(Intent::Read).map(|acquired| {
+                    acquired
+                        .forward::<StoreError>("Failed to claim the mutable store for a command")
+                })
+            })
+            .await?
+            .map(StoreGuard::into_span))
     }
 
     /// Takes a counted guard with `intent`, reloading first if another process changed the
-    /// store, whether or not a span covers it: for a span, or for work whose guard has to keep
-    /// the flock however long it runs. Registers this store with its directory on the way, so
-    /// the directory can ask it about unflushed buckets when its last guard goes.
+    /// store, whether or not a span covers it: for work whose guard has to keep the flock however
+    /// long it runs.
     ///
     /// # Errors
     ///
     /// As [`Self::hold`].
-    async fn claim(
+    fn claim(
         self: &Arc<Self>,
         intent: Intent,
-    ) -> Result<Option<StoreGuard>, crate::immutable_store::StoreError> {
+    ) -> impl Future<Output = Result<Option<StoreGuard>, crate::immutable_store::StoreError>> + '_
+    {
+        self.claim_with(move |lock| {
+            lock.acquire(intent)
+                .map(|acquired| Ok(acquired.internal("Failed to acquire store lock")?))
+        })
+    }
+
+    /// Takes a counted guard with `acquire`, reloading first if another process changed the store.
+    /// Registers this store with its directory on the way, so the directory can ask it about
+    /// unflushed buckets when its last guard goes.
+    ///
+    /// # Errors
+    ///
+    /// As `acquire`, and [`StoreError`] if the reload a stale acquisition demands cannot read the
+    /// store.
+    async fn claim_with<'a, Acquire>(
+        self: &'a Arc<Self>,
+        acquire: impl FnOnce(&'a Arc<StoreLock>) -> Acquire,
+    ) -> Result<Option<StoreGuard>, StoreError>
+    where
+        Acquire: Future<Output = Result<StoreGuard, StoreError>>,
+    {
         let Some(lock) = self.lock.as_ref() else {
             return Ok(None);
         };
-        let mut guard = lock
-            .acquire(intent)
-            .await
-            .internal("Failed to acquire store lock")?;
+        let mut guard = acquire(lock).await?;
         lock.watch(Arc::<Self>::downgrade(self));
         if guard.is_stale() {
             // Boxed: a reload is rare, and carried inline its state would be part of every
@@ -1622,7 +1659,6 @@ impl LocalMutableStore {
                     &flush_guard,
                     &group.writes,
                     &group.committed_level,
-                    &group.pending_level,
                     &group.bucket_count,
                     path,
                     group_index,
@@ -1694,7 +1730,7 @@ impl LocalMutableStore {
                 // commit path, and the writes themselves are one atomic unit: an
                 // overlapping flush must not observe a half-finished level transition
                 // and take the other path. See `MutableStoreGroup::flush_lock`.
-                let _flush_guard =
+                let flush_guard =
                     crate::local::fan_out::lock_flush(&group.flush_lock, &group.writes).await;
                 let _in_flight = crate::local::fan_out::write_share(&group.writes);
 
@@ -1739,7 +1775,6 @@ impl LocalMutableStore {
                 }
 
                 let active_buckets = group.bucket_count.load(atomic::Ordering::Relaxed);
-                let committed_level = group.committed_level.load(atomic::Ordering::Relaxed);
                 let group_path = {
                     let mut p = path.as_path().to_path_buf();
                     p.push("index");
@@ -1748,19 +1783,45 @@ impl LocalMutableStore {
                 };
                 let fan_out_aware = group.serialize_version.load(atomic::Ordering::Relaxed)
                     == MutableStoreVersion::LazyFanOut as u32;
+
+                // A group never committed holds no bucket file below the top level; at the top
+                // level, the flat layout may have left some. Below it, the level marker goes first,
+                // and the buckets are then written as at an unchanged level.
+                if fan_out_aware
+                    && first_err.is_none()
+                    && let Err(err) = crate::local::fan_out::commit_if_initial_level(
+                        &flush_guard,
+                        &group.writes,
+                        &group.committed_level,
+                        &group.bucket_count,
+                        path.as_ref(),
+                        group_index,
+                        options.sync_data,
+                    )
+                    .await
+                {
+                    first_err = Some(LocalMutableStoreError::internal_with_context(
+                        err,
+                        "writing the level marker of a group never committed",
+                    ));
+                }
+                let committed_level = group.committed_level.load(atomic::Ordering::Relaxed);
                 let needs_two_phase_commit = fan_out_aware && committed_level != active_buckets;
 
                 if needs_two_phase_commit && first_err.is_none() {
                     // T10 two-phase commit. Every [0..active_buckets] bucket gets a .new file (skipping clean buckets at index >= committed_level). After all .new files are durable, write level.pending as the commit point. Then rename .new -> final, write the level marker, delete level.pending. Recovery on the next store open rolls forward from any pending state.
-                    if let Err(e) = lore_io::IoDriver::global()
-                        .create_dir_all(&group_path)
-                        .await
-                        .map_err(|e| {
-                            LocalMutableStoreError::internal_with_context(
-                                e,
-                                "Failed to create group directory for fan-out commit",
-                            )
-                        })
+                    // A group with a committed level holds its level marker, so its directory is
+                    // there.
+                    if committed_level == 0
+                        && let Err(e) = lore_io::IoDriver::global()
+                            .create_dir_all(&group_path)
+                            .await
+                            .map_err(|e| {
+                                LocalMutableStoreError::internal_with_context(
+                                    e,
+                                    "Failed to create group directory for fan-out commit",
+                                )
+                            })
                     {
                         first_err = Some(e);
                     }
@@ -1802,7 +1863,7 @@ impl LocalMutableStore {
                     }
 
                     if commit.wrote_new.is_empty() {
-                        // No .new files were written for this group — skip the level.pending sentinel entirely. The sentinel exists to drive roll-forward recovery of a partially-completed transition; with no .new files there is no in-progress state to recover, so a direct marker write is sufficient. This restores ~256x throughput on the fresh-store-first-flush-with-sync_data case where most groups are empty (the common shape on `lore repository create`).
+                        // No .new files were written for this group — skip the level.pending sentinel entirely. The sentinel exists to drive roll-forward recovery of a partially-completed transition; with no .new files there is no in-progress state to recover, so a direct marker write is sufficient.
                         if first_err.is_none()
                             && let Err(err) = crate::local::fan_out::write_level_marker(
                                 &group_path,
@@ -2497,9 +2558,7 @@ pub async fn create_claimed(
 ) -> Result<(Arc<LocalMutableStore>, Option<StoreGuard>), StoreError> {
     let (store, opening) = LocalMutableStore::new_claimed(path, settings, immutable_store)
         .await
-        .map_err(|e| {
-            StoreError::internal_with_context(e, "Failed to create data store for repository")
-        })?;
+        .forward::<StoreError>("Failed to create data store for repository")?;
 
     Ok((Arc::new(store), opening))
 }

@@ -24,6 +24,7 @@ use lore_revision::lore::BranchId;
 use lore_revision::lore::execution_context;
 use lore_revision::lore_debug;
 use lore_revision::lore_warn;
+use lore_revision::metadata::MetadataEntries;
 use lore_revision::metadata::MetadataInherit;
 use lore_revision::metadata::branch::BranchMetadataError;
 use lore_revision::repository;
@@ -31,6 +32,7 @@ use lore_revision::repository::BranchSwitchOptions;
 use lore_revision::repository::RepositoryContext;
 use lore_revision::repository::RepositoryWriteToken;
 
+use crate::call::armed_on_ordinary_instance;
 use crate::call::repository_call_read;
 use crate::call::repository_call_write;
 use crate::call_delegation::dispatch_call;
@@ -366,6 +368,18 @@ pub struct LoreBranchMergeStartArgs {
     pub link_paths: LoreArray<LoreString>,
     /// Array of messages corresponding to each link path (parallel array with `link_paths`)
     pub link_messages: LoreArray<LoreString>,
+    /// Metadata keys to set on the merge revision, over the keys the merge carries and `merged-by`.
+    /// The commit of the merge writes its own keys, such as `message` and `committed-by`, over them.
+    /// With `link`, after the merge stops on a conflict or runs with `no_commit`, a
+    /// `lore_revision_commit` without `link` that finishes it records them only when its
+    /// `metadata_keys` hold them
+    pub metadata_keys: LoreArray<LoreString>,
+    /// Metadata values, parsed per the matching format
+    pub metadata_values: LoreArray<LoreString>,
+    /// Value type for each metadata entry. Arrays of different lengths, the key `branch`,
+    /// `LORE_METADATA_TYPE_BINARY` or a value that doesn't parse fail with
+    /// `LORE_ERROR_CODE_INVALID_ARGUMENTS`
+    pub metadata_formats: LoreArray<LoreMetadataType>,
 }
 
 /// Begins merging a source branch into the current branch, auto-committing if there are no conflicts.
@@ -411,7 +425,7 @@ fn merge_start_local(
     args: LoreBranchMergeStartArgs,
     callback: LoreEventCallback,
 ) -> impl Future<Output = i32> {
-    repository_call_write(
+    armed_on_ordinary_instance(repository_call_write(
         globals,
         callback,
         args,
@@ -427,6 +441,11 @@ fn merge_start_local(
             };
 
             async move {
+                let metadata = MetadataEntries::new(
+                    args.metadata_keys,
+                    args.metadata_values,
+                    args.metadata_formats,
+                )?;
                 let options = MergeStartOptions {
                     message: args.message.to_string(),
                     link_messages: path_messages("link", &args.link_paths, &args.link_messages)
@@ -439,6 +458,7 @@ fn merge_start_local(
                             .iter()
                             .map(LoreString::as_str),
                     ),
+                    metadata,
                 };
 
                 let branch = branch::resolve(repository.clone(), args.branch.as_str())
@@ -448,7 +468,7 @@ fn merge_start_local(
                 branch::merge::merge_start(repository, &token, branch.id, options).await
             }
         },
-    )
+    ))
 }
 
 #[repr(C)]
@@ -511,7 +531,7 @@ fn merge_abort_local(
     args: LoreBranchMergeAbortArgs,
     callback: LoreEventCallback,
 ) -> impl Future<Output = i32> {
-    repository_call_write(
+    armed_on_ordinary_instance(repository_call_write(
         globals,
         callback,
         args,
@@ -528,7 +548,7 @@ fn merge_abort_local(
                 branch::merge::branch_merge_abort(repository, &token, link, ignore_links).await
             }
         },
-    )
+    ))
 }
 
 #[repr(C)]
@@ -625,7 +645,7 @@ fn merge_unresolve_local(
     args: LoreBranchMergeUnresolveArgs,
     callback: LoreEventCallback,
 ) -> impl Future<Output = i32> {
-    repository_call_write(
+    armed_on_ordinary_instance(repository_call_write(
         globals,
         callback,
         args,
@@ -633,7 +653,7 @@ fn merge_unresolve_local(
         move |repository, token, args| async move {
             branch::merge::branch_merge_unresolve(repository, &token, args.paths).await
         },
-    )
+    ))
 }
 
 #[repr(C)]
@@ -657,9 +677,21 @@ pub struct LoreBranchMergeIntoArgs {
     /// created on the target branch. Empty carries nothing; the single entry
     /// `*` carries every key that is not reserved to the merge itself.
     pub inherit_metadata: LoreArray<LoreString>,
+    /// Metadata keys to set on the revision created on the target branch, over the keys the merge
+    /// carries and writes
+    pub metadata_keys: LoreArray<LoreString>,
+    /// Metadata values, parsed per the matching format
+    pub metadata_values: LoreArray<LoreString>,
+    /// Value type for each metadata entry. Arrays of different lengths, the key `branch`,
+    /// `LORE_METADATA_TYPE_BINARY` or a value that doesn't parse fail with
+    /// `LORE_ERROR_CODE_INVALID_ARGUMENTS`
+    pub metadata_formats: LoreArray<LoreMetadataType>,
 }
 
 /// Merges the current branch's staged changes into a target branch and auto-commits if conflict-free.
+///
+/// A target branch whose latest revision the current branch has not merged fails with
+/// [`BranchAdvanced`](lore_base::error::BranchAdvanced), before anything is written.
 ///
 /// # Events
 ///
@@ -711,23 +743,28 @@ fn merge_into_local(
         move |repository, token, args| {
             let link_str = args.link.to_string();
             let ignore_links = args.ignore_links != 0;
-            let options = MergeIntoOptions {
-                message: args.message.to_string(),
-                link: if ignore_links || link_str.is_empty() {
-                    None
-                } else {
-                    Some(link_str)
-                },
-                ignore_links,
-                inherit_metadata: MetadataInherit::from_keys(
-                    args.inherit_metadata
-                        .as_slice()
-                        .iter()
-                        .map(LoreString::as_str),
-                ),
-            };
-
             async move {
+                let options = MergeIntoOptions {
+                    message: args.message.to_string(),
+                    link: if ignore_links || link_str.is_empty() {
+                        None
+                    } else {
+                        Some(link_str)
+                    },
+                    ignore_links,
+                    inherit_metadata: MetadataInherit::from_keys(
+                        args.inherit_metadata
+                            .as_slice()
+                            .iter()
+                            .map(LoreString::as_str),
+                    ),
+                    metadata: MetadataEntries::new(
+                        args.metadata_keys,
+                        args.metadata_values,
+                        args.metadata_formats,
+                    )?,
+                };
+
                 let branch = branch::resolve(repository.clone(), args.branch.as_str())
                     .await
                     .forward::<MergeError>("resolving branch")?;
@@ -783,7 +820,7 @@ fn merge_restart_local(
     args: LoreBranchMergeRestartArgs,
     callback: LoreEventCallback,
 ) -> impl Future<Output = i32> {
-    repository_call_write(
+    armed_on_ordinary_instance(repository_call_write(
         globals,
         callback,
         args,
@@ -791,7 +828,7 @@ fn merge_restart_local(
         move |repository, token, args| async move {
             branch::merge::merge_restart(repository, &token, args.paths).await
         },
-    )
+    ))
 }
 
 #[repr(C)]
@@ -838,7 +875,7 @@ fn merge_resolve_local(
     args: LoreBranchMergeResolveArgs,
     callback: LoreEventCallback,
 ) -> impl Future<Output = i32> {
-    repository_call_write(
+    armed_on_ordinary_instance(repository_call_write(
         globals,
         callback,
         args,
@@ -846,7 +883,7 @@ fn merge_resolve_local(
         move |repository, token, args| async move {
             branch::merge::branch_merge_resolve(repository, &token, args.paths).await
         },
-    )
+    ))
 }
 
 #[repr(C)]
@@ -893,7 +930,7 @@ fn merge_resolve_mine_local(
     args: LoreBranchMergeResolveMineArgs,
     callback: LoreEventCallback,
 ) -> impl Future<Output = i32> {
-    repository_call_write(
+    armed_on_ordinary_instance(repository_call_write(
         globals,
         callback,
         args,
@@ -901,7 +938,7 @@ fn merge_resolve_mine_local(
         move |repository, token, args| async move {
             branch::merge::merge_resolve_mine(repository, &token, args.paths).await
         },
-    )
+    ))
 }
 
 #[repr(C)]
@@ -948,7 +985,7 @@ fn merge_resolve_theirs_local(
     args: LoreBranchMergeResolveTheirsArgs,
     callback: LoreEventCallback,
 ) -> impl Future<Output = i32> {
-    repository_call_write(
+    armed_on_ordinary_instance(repository_call_write(
         globals,
         callback,
         args,
@@ -956,7 +993,7 @@ fn merge_resolve_theirs_local(
         move |repository, token, args| async move {
             branch::merge::merge_resolve_theirs(repository, &token, args.paths).await
         },
-    )
+    ))
 }
 
 #[repr(C)]
@@ -1101,7 +1138,7 @@ fn switch_local(
     args: LoreBranchSwitchArgs,
     callback: LoreEventCallback,
 ) -> impl Future<Output = i32> {
-    repository_call_write(
+    armed_on_ordinary_instance(repository_call_write(
         globals,
         callback,
         args,
@@ -1121,7 +1158,7 @@ fn switch_local(
 
             repository::branch_switch(repository, &token, branch, options).await
         },
-    )
+    ))
 }
 
 #[repr(C)]

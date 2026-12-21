@@ -2,16 +2,17 @@
 // SPDX-License-Identifier: MIT
 use std::sync::Arc;
 
+use futures::TryFutureExt;
 use lore_base::runtime::LORE_CONTEXT;
 use lore_proto::lore::repository::v1::ScopeArchiveRequest;
 use lore_proto::lore::repository::v1::ScopeArchiveResponse;
 use lore_revision::scope;
+use lore_revision::scope::ScopeVerb;
 use lore_telemetry::InstrumentProvider;
 use tonic::Request;
 use tonic::Response;
 use tonic::Status;
 
-use super::scope::Verb;
 use super::scope::administer;
 use super::scope::requested_scope_id;
 use super::scope::scope_context;
@@ -46,9 +47,12 @@ pub async fn handler(
                 repository.clone(),
                 id,
                 &caller.user_id,
-                Verb::Archive,
+                ScopeVerb::Archive,
                 instrument_provider.clone(),
-                move || scope::archive(repository, id),
+                move || {
+                    scope::archive(repository, id)
+                        .map_ok(|archived| archived.map(|archived| archived.scope))
+                },
             )
             .await?;
             Ok(Response::new(ScopeArchiveResponse { scope: Some(scope) }))

@@ -7,7 +7,9 @@ use std::time::Instant;
 
 use futures::FutureExt;
 use futures::future::Either;
+use lore_base::cancellation::unless_cancelled;
 use lore_base::env::CallEnvironment;
+use lore_base::error::Cancelled;
 use lore_base::error::RepositoryNotFound;
 use lore_base::error::ServiceUnavailable;
 use lore_base::error::WouldBlock;
@@ -27,6 +29,7 @@ use lore_revision::repository::RepositoryAccess;
 use lore_revision::repository::RepositoryContext;
 use lore_revision::repository::RepositoryError;
 pub use lore_revision::repository::RepositoryWriteToken;
+use lore_revision::repository::VfsType;
 use lore_revision::repository::get_dot_lore_path;
 use lore_revision::util;
 
@@ -42,17 +45,33 @@ tokio::task_local! {
     /// Set for a call the service socket answered with a move of the external root, which runs in
     /// this process instead.
     static EXTERNAL_ROOT_MOVE: ();
-    /// Set for a call whose function takes a cancel while it runs.
-    static ARMED: ();
+    /// Set for a call whose function takes a cancel while it runs, to the instances it takes one
+    /// on.
+    static ARMED: Armed;
+}
+
+/// The instances an armed call takes a cancel on.
+#[derive(Clone, Copy)]
+enum Armed {
+    /// Every instance, and a call that names none.
+    Everywhere,
+    /// An ordinary instance. On a virtual instance the call runs with no cancellation.
+    OrdinaryInstance,
 }
 
 /// Runs `call`, the future of a function's wrapper, armed: the command runs with the call's
 /// cancellation on its execution context, so its checks stop it once its token or shutdown
 /// cancels it. A function is armed at its entry point once it is audited.
 #[lore_macro::test_pub]
-#[cfg_attr(not(feature = "test-util"), expect(dead_code))]
 pub(crate) fn armed<F: Future>(call: F) -> impl Future<Output = F::Output> {
-    ARMED.scope((), call)
+    ARMED.scope(Armed::Everywhere, call)
+}
+
+/// [`armed`] for a function audited on ordinary instances alone: on a virtual instance, which
+/// holds its state, the command runs with no cancellation, as an unarmed one does.
+#[lore_macro::test_pub]
+pub(crate) fn armed_on_ordinary_instance<F: Future>(call: F) -> impl Future<Output = F::Output> {
+    ARMED.scope(Armed::OrdinaryInstance, call)
 }
 
 /// Runs `call`, handed back by the move reply, here: an open that finds no Lore directory fails
@@ -85,6 +104,11 @@ pub(crate) enum NoBlockError {
 /// The detail a call made with `no_block` completes with where opening the instance would wait.
 fn would_block() -> LoreErrorDetail {
     LoreErrorDetail::from_error(&NoBlockError::from(WouldBlock))
+}
+
+/// The detail a call completes with where it is cancelled before it opens the instance.
+fn cancelled_before_open(cancelled: Cancelled) -> LoreErrorDetail {
+    LoreErrorDetail::from_error(&RepositoryError::from(cancelled))
 }
 
 /// An open prepared up to the step where it takes the lock of the immutable store it opens.
@@ -166,16 +190,25 @@ pub fn setup_execution(
 /// The client execution context for a call whose events go through `dispatcher`. It reads the
 /// environment of the process the call was relayed from, if any, in place of this process's. An
 /// [`armed`] call's context carries the call's cancellation: a child of its token's, or of the
-/// library's.
+/// library's. So does the context of a call [`armed_on_ordinary_instance`] unless the config of
+/// the instance it names, as this process finds it, names a VFS.
 pub fn setup_execution_with(
     globals: LoreGlobalArgs,
     dispatcher: EventDispatcher,
 ) -> Arc<ExecutionContext> {
     let token = globals.cancel_token;
+    let cancellable = match ARMED.try_with(|armed| *armed) {
+        Ok(Armed::Everywhere) => true,
+        Ok(Armed::OrdinaryInstance) => {
+            !crate::call_delegation::instance_vfs(&globals).is_some_and(VfsType::is_virtual)
+        }
+        Err(_) => false,
+    };
     let execution = ExecutionContext::new_client(globals, dispatcher);
-    let execution = match ARMED.try_with(|()| ()) {
-        Ok(()) => execution.with_cancellation(crate::cancel::stopping(token).child()),
-        Err(_) => execution,
+    let execution = if cancellable {
+        execution.with_cancellation(crate::cancel::stopping(token).child())
+    } else {
+        execution
     };
     Arc::new(match RELAYED_ENVIRONMENT.try_with(Clone::clone) {
         Ok(environment) => execution.with_environment(environment),
@@ -290,7 +323,8 @@ where
 ///
 /// With `no_block` the token is taken without waiting, and with stores on disk the instance is then
 /// opened through [`open_without_waiting`]. The call completes with `WouldBlock` where the token or
-/// the immutable store is busy, releasing the token before it completes.
+/// the immutable store is busy, releasing the token before it completes. Without `no_block`, a call
+/// cancelled while it waits for the token completes with `Cancelled`.
 pub async fn repository_call_write<Arg, T, F, Fut, ResT, ErrT>(
     globals: LoreGlobalArgs,
     callback: LoreEventCallback,
@@ -318,7 +352,15 @@ where
                     None => return execution_context().dispatcher.complete(would_block()).await,
                 }
             } else {
-                RepositoryWriteToken::acquire(&repository_path).await
+                match unless_cancelled(RepositoryWriteToken::acquire(&repository_path)).await {
+                    Ok(token) => token,
+                    Err(cancelled) => {
+                        return execution_context()
+                            .dispatcher
+                            .complete(cancelled_before_open(cancelled))
+                            .await;
+                    }
+                }
             };
             let context_token = token.share();
 
@@ -380,9 +422,10 @@ where
 ///   this process that hold the instance's repository lock to finish and keeps them out until
 ///   it is done, as the lock keeps out other processes. Otherwise as [`repository_call_write`].
 /// - `finish` runs with the plan after `command`, whatever it returned, and where the instance
-///   could not be opened for it, without the call's hold of the lock. The flush that ends
-///   `command` may still hold it. Where the call's future is dropped first, `finish` does not
-///   run, so what it cleans up needs another way to be cleaned up too.
+///   could not be opened for it, or the call was cancelled while it waited for the lock, without
+///   the call's hold of the lock. The flush that ends `command` may still hold it. Where the
+///   call's future is dropped first, `finish` does not run, so what it cleans up needs another way
+///   to be cleaned up too.
 ///
 /// The locked steps repeat [`repository_call_write`]'s body rather than sharing a helper with it:
 /// a helper holds the call's arguments a second time, which grew the future of every write
@@ -441,7 +484,14 @@ where
                     Err(err) => break 'call LoreErrorDetail::from_error(&err),
                 };
 
-                let token = RepositoryWriteToken::acquire(&repository_path).await;
+                let token =
+                    match unless_cancelled(RepositoryWriteToken::acquire(&repository_path)).await {
+                        Ok(token) => token,
+                        Err(cancelled) => {
+                            finish(plan).await;
+                            break 'call cancelled_before_open(cancelled);
+                        }
+                    };
                 let (detail, weak_repository) = 'locked: {
                     let context_token = token.share();
                     let repository = match repository::load_and_connect_exclusive(

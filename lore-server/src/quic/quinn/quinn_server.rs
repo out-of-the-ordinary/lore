@@ -111,28 +111,24 @@ impl QuinnServer {
                 congestion_algorithm: settings.congestion_algorithm,
                 initial_cwnd: None,
             });
-            let bandwidth_estimate = transport.max_bytes_bandwidth_per_second;
-            let recv_window = (bandwidth_estimate / 1000) * transport.expected_rtt_ms;
-            // Any stream can use at most 25% of available recv window
-            let stream_recv_window = recv_window / 4;
-            let send_window = recv_window;
-            info!("QUIC stream recv window: {stream_recv_window}");
-            info!("QUIC recv window: {recv_window}");
-            info!("QUIC send window: {send_window}");
+            settings.transport_bits_per_second =
+                usize::try_from(transport.max_bytes_bandwidth_per_second.saturating_mul(8))?;
+            settings.transport_rtt = usize::try_from(transport.expected_rtt_ms)?;
+            let windows = settings.transport_windows()?;
+            info!(
+                stream_recv_window = windows.stream_receive.into_inner(),
+                recv_window = windows.receive.into_inner(),
+                send_window = windows.send,
+                "QUIC windows"
+            );
             transport_config
-                .stream_receive_window(VarInt::from_u32(
-                    u32::try_from(stream_recv_window).unwrap_or(u32::MAX),
-                ))
-                .receive_window(VarInt::from_u32(
-                    u32::try_from(recv_window).unwrap_or(u32::MAX),
-                ))
-                .send_window(send_window as u64)
-                .datagram_receive_buffer_size(None)
-                .datagram_send_buffer_size(0);
+                .stream_receive_window(windows.stream_receive)
+                .receive_window(windows.receive)
+                .send_window(windows.send);
             transport_config.congestion_controller_factory(
                 transport.congestion_algorithm.controller_factory(
                     settings.initial_cwnd.map(InitialCwndBytes::get),
-                    send_window as u64,
+                    windows.send,
                 ),
             );
             transport_config
@@ -146,7 +142,8 @@ impl QuinnServer {
                 .packet_threshold(lore_transport::quic::PACKET_THRESHOLD)
                 .time_threshold(lore_transport::quic::TIME_THRESHOLD)
                 .max_rtt(Duration::from_millis(lore_transport::quic::MAX_RTT_MS))
-                .ack_frequency_config(Some(ack_freq_config));
+                .ack_frequency_config(Some(ack_freq_config))
+                .accept_marked_stream_frames();
         }
 
         let sockets = bind_sockets(&mut settings)?;

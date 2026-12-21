@@ -191,6 +191,12 @@ pub trait QuicService: Send + Sync + 'static {
         COMMAND_HEADER_SIZE
     }
 
+    /// Whether the connection `context` describes has passed this service's authorization.
+    /// Defaults to `true`, for a service with no authorization step.
+    fn connection_authorized(&self, _context: &AttributeMap) -> bool {
+        true
+    }
+
     /// Build the per-RPC `OTel` root span for an inbound opcode. Each service
     /// is responsible for sourcing its own repo / correlation / user / connection
     /// identifiers — replication reads them off the parsed `message`, while v0
@@ -400,6 +406,7 @@ pub mod tests {
                             mutable_store.clone(),
                             Arc::new(lore_telemetry::user_agent_filter::UserAgentFilter::default()),
                             crate::protocol::storage::session::SessionMap::default(),
+                            Arc::new(crate::hooks::HookDispatcher::empty()),
                         );
                         Box::new(StreamHandler::new(
                             Arc::new(v4_service),

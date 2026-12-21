@@ -259,14 +259,15 @@ impl GrpcInternalServerBuilder<WantsHttp2Config> {
                 self.0.repository_authorizer,
                 self.0.immutable_store,
                 self.0.mutable_store,
-                self.0.hook_dispatcher,
+                self.0.hook_dispatcher.clone(),
                 rpc_timeout,
             ),
         ));
 
         if let Some(lock_store) = self.0.lock_store {
             router = router.add_service(ForwardedLockServiceServer::new(
-                LoreForwardedLockService::new(lock_store, self.0.notification_sender, rpc_timeout),
+                LoreForwardedLockService::new(lock_store, self.0.notification_sender, rpc_timeout)
+                    .with_hook_dispatcher(self.0.hook_dispatcher),
             ));
         }
 
@@ -298,14 +299,9 @@ impl GrpcInternalServerBuilder<WantsAddress> {
         signal: impl Future<Output = ()> + Send + 'static,
     ) -> anyhow::Result<()> {
         lore_spawn_net!(async move {
-            listener.set_nonblocking(true)?;
-            let listener = tokio::net::TcpListener::from_std(listener)?;
             self.0
                 .router
-                .serve_with_incoming_shutdown(
-                    tokio_stream::wrappers::TcpListenerStream::new(listener),
-                    signal,
-                )
+                .serve_with_incoming_shutdown(grpc::server::accepted_connections(listener)?, signal)
                 .await?;
             Ok::<(), anyhow::Error>(())
         })

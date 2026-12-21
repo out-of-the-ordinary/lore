@@ -29,6 +29,15 @@ cargo build
 
 `cargo build -p lore-capi` builds the C library, `liblore.so` and `liblore.a`, and its header `lore.h`. Building only the `lore` crate, the CLI or the server doesn't build it.
 
+`--release` builds with the `release` profile, which tests and local builds use. It compiles incrementally and without link-time optimization, to keep a rebuild after an edit short, and its code runs slower than a published release's. Published releases are built with the `release-lto` profile, which optimizes across the whole program. An integer overflow panics in a `--release` build, as in a plain `cargo build`, and wraps in a published release.
+
+Where a build keeps its debug information depends on the platform and the profile. `cargo build` and `cargo test` use the `dev` profile, and `--release` the `release` profile:
+
+- On Linux, a `dev` or `release` build keeps part of it in `.dwo` files in the target directory. Where they can't be read, as on another machine or after `cargo clean`, a stack trace shows file and line but not inlined frames. Each incremental build adds the `.dwo` files of the code it compiles and removes none, so the target directory grows until `cargo clean`.
+- On macOS, a `dev` or `release` build keeps it in the object files in the target directory and makes no `.dSYM` bundle. Without them, a stack trace shows no file and line.
+- On Windows, every build keeps it in `.pdb` files.
+- A `release-lto` build keeps all of it in the binary on Linux. On macOS, a `release-lto` build has debug information, a `.dSYM` bundle for profiling, only when you build it with `--config 'profile.release-lto.split-debuginfo="packed"'`.
+
 ### Stamp a build version
 
 A build reports its version as `<package version>+local`. No build compiles a per-build version in, so a changing build number never invalidates the build cache. To give finished artifacts a build version, stamp them after building and before signing:
@@ -43,21 +52,35 @@ Each binary and library then reports `<package version>+<name>`. `lore-stamp` wr
 
 ## Run the tests
 
-Run the unit and integration tests, and the smoke tests against a release build:
+Build and run the tests on the `release` profile. The unit tests and the smoke tests need two builds: the unit tests, and the `lore` and `loreserver` binaries without test hooks that the smoke tests run. `scripts/build-both.py` runs both builds at once, the smoke binaries into a target directory of their own, `target/smoke`, then runs the unit suite and the smoke suite:
 
 ```sh
-cargo test --release
-cargo build --release -p lore-client -p lore-server --bin lore --bin loreserver
-uv run pytest scripts/test/ --lore-client-binary=release --lore-server-binary=release
+python3 scripts/build-both.py --unit --smoke
 ```
 
-The SWFS smoke tests need the EpicVFS driver, which isn't publicly available. Without it, skip them:
+Each suite also builds and runs on its own. `--lore-client-binary=smoke` and `--lore-server-binary=smoke` name the binaries in `target/smoke/release`. Where `CARGO_TARGET_DIR` names another target directory, they name the binaries in `smoke/release` inside it, so build them with `--target-dir "$CARGO_TARGET_DIR/smoke"`:
 
 ```sh
-uv run pytest scripts/test/ -m "smoke and not swfs"
+cargo unit
+cargo build --release --target-dir target/smoke -p lore-client -p lore-server --bin lore --bin loreserver
+uv run pytest scripts/test/ --lore-client-binary=smoke --lore-server-binary=smoke
 ```
 
-[`testing.md`](code-standards/testing.md) describes what a change must test and the other ways to run the tests.
+`cargo unit` builds the tests as `cargo test --release` does and runs the test binaries in parallel. `cargo test --release` runs the same tests, one binary after another.
+
+The SWFS smoke tests run on Windows and need the EpicVFS driver, which isn't publicly available. Without it, skip them:
+
+```sh
+uv run pytest scripts/test/ -m "smoke and not swfs" --lore-client-binary=smoke --lore-server-binary=smoke
+```
+
+Where no test build shares the target directory, as in CI, the binaries of a plain `cargo build --release` serve too: the smoke tests run them from `target/release` by default.
+
+None of these builds turns on `lore-server`'s `failure_generator`, so the smoke tests that inject faults into the server skip. CI builds the smoke binaries with `--features lore-server/failure_generator`, and a local build that should run those tests does the same.
+
+The tests of `lore-client` and `lore-server` are the packages `lore-client-tests` and `lore-server-tests`: run them with `cargo test --release -p lore-client-tests` or `-p lore-server-tests`.
+
+[Build profile](code-standards/testing.md#build-profile) in `testing.md` describes the two builds and how to run one test. [`testing.md`](code-standards/testing.md) also describes what a change must test and the other ways to run the tests.
 
 ## Run the format and lint checks
 
@@ -66,6 +89,13 @@ CI runs these checks, and they must pass before a pull request merges:
 ```sh
 cargo +nightly fmt --all
 cargo clippy --all-targets -- -D warnings --no-deps
+```
+
+After changing a dependency or a feature in a `Cargo.toml`, or updating `Cargo.lock`, regenerate the feature sections the crates' manifests end with, and check them. The generator runs on x86-64 Linux only, since the sections are for that platform. [`testing.md`](code-standards/testing.md#one-feature-set-for-every-command) describes what they do:
+
+```sh
+python3 scripts/workspace-hack/generate.py
+python3 scripts/workspace-hack/generate.py --check
 ```
 
 For a change to docs, run the three doc linters. The [doc-standards tooling guide](doc-standards/tools/README.md) covers installing and configuring them:

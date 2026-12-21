@@ -1,6 +1,8 @@
 # SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 # SPDX-License-Identifier: MIT
 import atexit
+import collections
+import functools
 import json
 import logging
 import os
@@ -34,6 +36,7 @@ from service_util import (
     LORE_TEST_SHARED_SERVICE_VAR,
     LORE_TEST_VFS_VAR,
     remove_service_claim,
+    service_claim_is_held,
     service_supported,
     stop_lore_service,
 )
@@ -41,6 +44,8 @@ from service_util import (
 from lore import Lore, lore_test_env
 
 logger = logging.getLogger(__name__)
+
+REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
 
 # The tests fork a child for every lore they run, while gRPC may serve or call
 # in this process. With fork support on, gRPC restarts its poller in each child,
@@ -59,13 +64,17 @@ def pytest_addoption(parser):
         "--lore-client-binary",
         action="store",
         default="release",
-        help="Which version of lore client binary to use. Options include release, debug, or path to the binary file.",
+        help="Which lore client binary to use: release or debug (the binary in that directory "
+        "of the target directory cargo reports, target/ by default), smoke (the binary in "
+        "smoke/release there, where scripts/build-both.py builds it), or a path.",
     )
     parser.addoption(
         "--lore-server-binary",
         action="store",
         default="release",
-        help="Which version of lore server binary to use. Options include release, debug, or path to the binary file.",
+        help="Which lore server binary to use: release or debug (the binary in that directory "
+        "of the target directory cargo reports, target/ by default), smoke (the binary in "
+        "smoke/release there, where scripts/build-both.py builds it), or a path.",
     )
     parser.addoption(
         "--test-base-directory",
@@ -557,6 +566,11 @@ class TrackedServices:
             self.terminate(key)
 
 
+# How long a `lore_service_runner` teardown waits for the processes that hold the claim on
+# the service socket to let it go.
+SERVICE_SOCKET_RELEASE_TIMEOUT = 30.0
+
+
 @pytest.fixture(
     scope="function",
     params=[
@@ -584,6 +598,27 @@ def lore_service_runner(lore_executable_path, lore_subprocess_env, global_dir_na
     yield tracked_services
 
     tracked_services.terminate_all()
+    _free_the_service_socket(lore_executable_path, global_dir_name)
+
+
+def _free_the_service_socket(lore_executable_path: str, global_dir_name: str):
+    """Stops services on this process's socket until no process holds its claim, so that the
+    next test, which shares the socket, finds no process that has claimed it. A service that has
+    claimed the socket can start to listen after the test has ended, and `stop_lore_service`
+    reaches it only then. Where a process still holds the claim
+    `SERVICE_SOCKET_RELEASE_TIMEOUT` seconds after this check starts, reports an error at the
+    teardown of that test, so the error names the test that left it. A stop that does not return
+    is bounded only by the per-test timeout."""
+    socket_name = os.environ[LORE_SERVICE_SOCKET_VAR]
+    deadline = monotonic() + SERVICE_SOCKET_RELEASE_TIMEOUT
+    while service_claim_is_held(socket_name):
+        if monotonic() >= deadline:
+            pytest.fail(
+                f"A process still holds the claim on the Lore service socket {socket_name} "
+                f"{SERVICE_SOCKET_RELEASE_TIMEOUT:.0f} seconds after the test's services were stopped"
+            )
+        stop_lore_service(lore_executable_path, global_dir_name)
+        sleep(0.1)
 
 
 @pytest.fixture(scope="function")
@@ -698,16 +733,54 @@ def lore_executable_path(request):
     return _lore_executable_path(request.config)
 
 
+def _build_dir(choice: str) -> Path | None:
+    """The directory that `choice`, a value of `--lore-client-binary` or `--lore-server-binary`,
+    names in the target directory (`_cargo_target_dir`): `release` and `debug` name that
+    profile's directory, and `smoke` names `smoke/release`, where `scripts/build-both.py` builds
+    the smoke binaries. None for any other value, which is a path."""
+    if choice in ("release", "debug"):
+        return _cargo_target_dir() / choice
+    if choice == "smoke":
+        return _cargo_target_dir() / "smoke" / "release"
+    return None
+
+
+def _binary_path(choice: str, name: str) -> str:
+    """The path that `choice`, a value of `--lore-client-binary` or `--lore-server-binary`, names
+    for the binary `name` (`lore` or `loreserver`, with `.exe` on Windows): the binary in the
+    directory `_build_dir` gives, else `choice` itself, a path."""
+    executable = f"{name}.exe" if sys.platform == "win32" else name
+    build_dir = _build_dir(choice)
+    return choice if build_dir is None else str(build_dir / executable)
+
+
+@functools.cache
+def _cargo_target_dir() -> Path:
+    """The target directory of the repository's builds: the one `cargo metadata` reports, run in
+    the repository's root, which reads `CARGO_TARGET_DIR`, `CARGO_BUILD_TARGET_DIR` and a
+    `build.target-dir` in a cargo configuration file. Where cargo can't be run, the first of the
+    two variables set, from the repository's root, else `target` there."""
+    try:
+        out = subprocess.run(
+            ["cargo", "metadata", "--format-version", "1", "--no-deps"],
+            cwd=REPOSITORY_ROOT,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            check=True,
+        ).stdout
+        return Path(json.loads(out)["target_directory"])
+    except (OSError, subprocess.CalledProcessError):
+        named = os.environ.get("CARGO_TARGET_DIR") or os.environ.get(
+            "CARGO_BUILD_TARGET_DIR"
+        )
+        return REPOSITORY_ROOT / (named or "target")
+
+
 def _lore_executable_path(config) -> str:
     """The Lore executable under test, exiting the run if there is none."""
     executable_path = os.getenv("LORE_EXECUTABLE_PATH")
     if not executable_path:
-        binary = config.getoption("--lore-client-binary")
-        if binary in ("release", "debug"):
-            executable = "lore.exe" if sys.platform == "win32" else "lore"
-            executable_path = str(Path.cwd() / "target" / binary / executable)
-        else:
-            executable_path = binary
+        executable_path = _binary_path(config.getoption("--lore-client-binary"), "lore")
     executable_path = str(Path(executable_path).resolve())
     logger.debug("lore client executable path: %s", executable_path)
     if not os.path.exists(executable_path):
@@ -728,12 +801,9 @@ def lore_server_executable_path(request):
     """
     executable_path = os.getenv("LORE_SERVER_EXECUTABLE_PATH")
     if not executable_path:
-        binary = request.config.getoption("--lore-server-binary")
-        if binary in ("release", "debug"):
-            executable = "loreserver.exe" if sys.platform == "win32" else "loreserver"
-            executable_path = str(Path.cwd() / "target" / binary / executable)
-        else:
-            executable_path = binary
+        executable_path = _binary_path(
+            request.config.getoption("--lore-server-binary"), "loreserver"
+        )
         executable_path = str(Path(executable_path).resolve())
         logger.debug("lore server executable path: %s", executable_path)
         if not os.path.exists(executable_path):
@@ -759,9 +829,10 @@ def lore_library_path(request):
 
     library_path = os.getenv("LORE_LIBRARY_PATH")
     if not library_path:
-        binary = request.config.getoption("--lore-client-binary")
-        build = binary if binary in ("release", "debug") else "release"
-        library_path = str(Path.cwd() / "target" / build / library_filename())
+        build_dir = _build_dir(request.config.getoption("--lore-client-binary"))
+        library_path = str(
+            (build_dir or _cargo_target_dir() / "release") / library_filename()
+        )
     library_path = str(Path(library_path).resolve())
     if not os.path.exists(library_path):
         pytest.skip(
@@ -1046,7 +1117,8 @@ MACHINE_SETTINGS_PREFIX = "lore_machine_settings_"
 
 
 def _sandbox_machine_settings(config):
-    """Keeps the machine's Lore settings and credentials out of this run.
+    """Keeps the machine's Lore settings and credentials, and the user's log file, out of
+    this run.
 
     A developer who turns the service on for their own use — `[service]
     use_automatically` and an executable, in the user-level config — would
@@ -1071,6 +1143,10 @@ def _sandbox_machine_settings(config):
     nothing locks the store from reading the key to writing a new one.
     """
     os.environ["LORE_USE_SERVICE"] = "0"
+    # Every command, and every service the run starts, would otherwise append its debug lines to
+    # the user's log file, which grows by gigabytes over a run and which nothing in the run reads.
+    # A run that sets the variable keeps its setting.
+    os.environ.setdefault("LORE_LOG_FILE", "0")
     # Not the per-test global directory, which each `Lore` sets for itself. This
     # one stands in for the machine's, so that reading it finds a config no
     # developer wrote rather than theirs.
@@ -1143,6 +1219,8 @@ def pytest_configure(config):
     _interrupt_on_termination(config)
     _start_shared_service(config)
     config.pluginmanager.register(_SessionCleanup(), "lore_session_cleanup")
+    _check_xdist_groups(config)
+    _start_slow_tests_first(config)
     config.addinivalue_line(
         "markers", "regression: mark tests that don't run on every CI"
     )
@@ -1165,6 +1243,108 @@ def pytest_configure(config):
         "markers",
         "bug_reproduction: mark tests that are known to fail and are a reproduction of a bug",
     )
+
+
+def _xdist_group(item):
+    """The xdist group of `item`, its `xdist_group` names joined as xdist joins them, or `None`."""
+    names = {
+        str(mark.args[0] if mark.args else mark.kwargs.get("name", "default"))
+        for mark in item.iter_markers("xdist_group")
+    }
+    return "_".join(sorted(names)) if names else None
+
+
+def _check_xdist_groups(config):
+    """In a run on xdist workers under `--dist loadgroup`, fails the run where the tests of one
+    `xdist_group` report from more than one worker: each worker names the group on the reports of
+    a grouped test, xdist names the worker, and the controller checks them once the run ends. A
+    worker that crashes hands the rest of its group to another, so a run in which one crashed also
+    reports the group it ran."""
+    if hasattr(config, "workerinput"):
+        config.pluginmanager.register(_XdistGroupStamp(), "lore_xdist_group_stamp")
+    elif config.getoption("dist", "no") == "loadgroup":
+        config.pluginmanager.register(_XdistGroupCheck(), "lore_xdist_group_check")
+
+
+class _XdistGroupStamp:
+    """Names, on each report of a test in an `xdist_group`, the group."""
+
+    @pytest.hookimpl(wrapper=True)
+    def pytest_runtest_makereport(self, item):
+        report = yield
+        group = _xdist_group(item)
+        if group is not None:
+            report.lore_xdist_group = group
+        return report
+
+
+class _XdistGroupCheck:
+    """Gathers, on the controller, the workers each `xdist_group` reported from, and fails the run
+    where a group reported from more than one."""
+
+    def __init__(self):
+        self.workers = collections.defaultdict(set)
+        self.split = {}
+
+    def pytest_runtest_logreport(self, report):
+        group = getattr(report, "lore_xdist_group", None)
+        if group is not None:
+            self.workers[group].add(report.worker_id)
+
+    def pytest_sessionfinish(self, session):
+        self.split = {
+            group: sorted(workers)
+            for group, workers in self.workers.items()
+            if len(workers) > 1
+        }
+        if self.split and session.exitstatus == pytest.ExitCode.OK:
+            session.exitstatus = pytest.ExitCode.TESTS_FAILED
+
+    def pytest_terminal_summary(self, terminalreporter):
+        if not self.split:
+            return
+        terminalreporter.write_sep(
+            "=", "xdist groups whose tests ran on more than one worker", red=True
+        )
+        for group, workers in sorted(self.split.items()):
+            terminalreporter.write_line(f"{group}: {', '.join(workers)}")
+
+
+def _start_order(items):
+    """`items` in the order a run on xdist workers starts them: first the units that hold a test
+    marked `slow`, then the others by their count of tests, most first. A unit is the tests of one
+    `xdist_group`, or a test in none, as xdist divides a run under `--dist loadgroup`. Units of one
+    rank keep the order they first appear in, and the tests of a unit keep theirs."""
+    units = {}
+    for item in items:
+        units.setdefault(_xdist_group(item) or item.nodeid, []).append(item)
+    ranked = sorted(
+        units.values(),
+        key=lambda unit: (
+            not any(item.get_closest_marker("slow") for item in unit),
+            -len(unit),
+        ),
+    )
+    return [item for unit in ranked for item in unit]
+
+
+def _start_slow_tests_first(config):
+    """On each xdist worker of a run under `--dist loadgroup`, puts the collection in
+    `_start_order`, after the hooks that deselect by keyword, marker and `--deselect`. xdist hands
+    out the units in the order of the collection, as `--no-loadscope-reorder` asks, so a slow test
+    starts as the run starts rather than at its end. A run without xdist workers keeps the
+    collection's order: its one process runs the tests one after another, so their order doesn't
+    change how long it takes."""
+    if hasattr(config, "workerinput") and config.getoption("loadgroup", False):
+        config.pluginmanager.register(_SlowTestsFirst(), "lore_slow_tests_first")
+
+
+class _SlowTestsFirst:
+    """Puts a worker's collection in `_start_order`."""
+
+    @pytest.hookimpl(trylast=True)
+    def pytest_collection_modifyitems(self, items):
+        items[:] = _start_order(items)
 
 
 def pytest_collection_modifyitems(config, items):

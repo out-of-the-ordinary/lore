@@ -6,6 +6,8 @@ use std::sync::atomic::Ordering;
 
 use futures::FutureExt;
 use futures::future::Either;
+use lore_base::cancellation::NoCancel;
+use lore_base::cancellation::no_cancel;
 use lore_error_set::prelude::*;
 use smallvec::SmallVec;
 
@@ -22,8 +24,8 @@ use crate::fs::filesystem_provider::CaseLookup;
 use crate::fs::filesystem_provider::DirectoryEntry;
 use crate::fs::filesystem_provider::FileInfo;
 use crate::fs::filesystem_provider::InstanceOperation;
-use crate::fs::filesystem_provider::InstanceOperationImpl;
-use crate::fs::filesystem_provider::with_operation;
+use crate::fs::filesystem_provider::InstanceReadOperation;
+use crate::fs::filesystem_provider::with_read_operation;
 use crate::interface::LoreArray;
 use crate::interface::LoreNodeType;
 use crate::interface::LoreString;
@@ -55,6 +57,7 @@ use crate::node::SiblingCycleGuard;
 use crate::path::emit_path_ignore;
 use crate::repository::RepositoryContext;
 use crate::repository::is_reserved_node_name;
+use crate::runtime::check_cancelled;
 use crate::stage::DirectoryChildren;
 use crate::stage::KnownChild;
 use crate::stage::LoreFileStageBeginEventData;
@@ -175,7 +178,7 @@ pub async fn check_dirty(
     paths: LoreArray<LoreString>,
 ) -> Result<Hash, DirtyError> {
     let relative_paths = relative_user_paths(&repository, &paths).await?;
-    with_operation(repository.file_system(), async |operation| {
+    with_read_operation(repository.file_system(), async |operation| {
         let marked = mark_paths_in_operation::<RecordCheck>(
             &operation,
             repository.clone(),
@@ -232,7 +235,7 @@ pub(crate) async fn dirty_relative_paths(
     repository: Arc<RepositoryContext>,
     paths: Vec<RelativePath>,
 ) -> Result<Hash, DirtyError> {
-    with_operation(repository.file_system(), async |operation| {
+    with_read_operation(repository.file_system(), async |operation| {
         dirty_relative_paths_in_operation(&operation, repository, paths, None).await
     })
     .await
@@ -300,7 +303,7 @@ pub(crate) struct MovedNode {
 ///
 /// Not an `async fn`, which would hold a second copy of its arguments.
 pub(crate) fn dirty_relative_paths_in_operation<'a>(
-    operation: &'a Arc<InstanceOperationImpl>,
+    operation: &'a Arc<InstanceReadOperation>,
     repository: Arc<RepositoryContext>,
     paths: Vec<RelativePath>,
     carried: Option<&'a CarriedMarks>,
@@ -318,6 +321,8 @@ struct Marked {
     /// The staged tree, where its signature differs from the current revision's and from the one
     /// the instance had staged: only such a tree is anchored.
     changed: Option<Arc<State>>,
+    /// Keeps the call from taking a cancel until the staged anchor is written or dropped.
+    _stored_to_its_end: NoCancel,
 }
 
 impl Marked {
@@ -334,8 +339,14 @@ impl Marked {
 
 /// [`dirty_relative_paths_in_operation`] settling each file both the working tree and the current
 /// revision hold by `C`, leaving the staged anchor to the caller.
+///
+/// What it marks in the parent's tree it holds in memory, and a cancel stops it at a check before
+/// it is anchored: before each path and each layer it marks, in the walks, and once they all end.
+/// A stop leaves the staged anchor as it was, and the staged pin of each layer not yet stored
+/// ([`dirty_into_layer`]). Once it answers, the call takes no cancel until the answer is dropped,
+/// which the caller does once it wrote or dropped the staged anchor.
 async fn mark_paths_in_operation<C: FileCheck>(
-    operation: &Arc<InstanceOperationImpl>,
+    operation: &Arc<InstanceReadOperation>,
     repository: Arc<RepositoryContext>,
     mut paths: Vec<RelativePath>,
     carried: Option<&CarriedMarks>,
@@ -418,6 +429,7 @@ async fn mark_paths_in_operation<C: FileCheck>(
     };
 
     for (layer_index, remains) in layer_jobs {
+        check_cancelled()?;
         dirty_into_layer::<C>(
             operation,
             repository.clone(),
@@ -427,6 +439,7 @@ async fn mark_paths_in_operation<C: FileCheck>(
         .await?;
     }
 
+    check_cancelled()?;
     // Current is never anchored as staged, and matching either input state
     // means nothing was dirtied.
     let changed =
@@ -435,6 +448,7 @@ async fn mark_paths_in_operation<C: FileCheck>(
         signature,
         current_revision,
         changed,
+        _stored_to_its_end: no_cancel(),
     })
 }
 
@@ -608,8 +622,12 @@ async fn staged_apart(
 ///
 /// A staged tree left holding nothing, as a cleared mark or a discarded add can leave it, is stored
 /// as no staged revision ([`layer::store_staged_or_clear`]). A dry run stores nothing.
+///
+/// A cancel stops it before each path it marks, in the walk, and once more before it stores the
+/// layer's staged tree, which leaves the layer as it was. The store takes no cancel, a stretch
+/// bounded by the blocks of the layer's staged tree the marks changed.
 async fn dirty_into_layer<C: FileCheck>(
-    operation: &Arc<InstanceOperationImpl>,
+    operation: &Arc<InstanceReadOperation>,
     repository: Arc<RepositoryContext>,
     layer: &layer::Layer,
     remains: &[RelativePath],
@@ -656,6 +674,7 @@ async fn dirty_into_layer<C: FileCheck>(
     .await;
 
     for remain in remains {
+        check_cancelled()?;
         let path = mount_path.join(remain.as_str());
         dirty_named_path(&walk, source_root, remain, &path).await?;
     }
@@ -681,6 +700,8 @@ async fn dirty_into_layer<C: FileCheck>(
     let token = repository
         .try_write_token()
         .expect("dirty requires write access");
+    check_cancelled()?;
+    let _stored_to_its_end = no_cancel();
     let signature = layer::store_staged_or_clear(repository.clone(), token, layer, &layer_state)
         .await
         .forward::<DirtyError>("Failed to store layer staged state")?;
@@ -712,7 +733,7 @@ pub(crate) async fn dirty_relative_paths_in(
     state_staged: Arc<State>,
     paths: Vec<RelativePath>,
 ) -> Result<Hash, DirtyError> {
-    with_operation(repository.file_system(), async |operation| {
+    with_read_operation(repository.file_system(), async |operation| {
         dirty_relative_paths_in_masked::<MarkEvery>(
             &operation,
             repository,
@@ -731,7 +752,7 @@ pub(crate) async fn dirty_relative_paths_in(
 /// call reads the working tree through, settling each file both the working tree and the current
 /// revision hold by `C`.
 async fn dirty_relative_paths_in_masked<C: FileCheck>(
-    operation: &Arc<InstanceOperationImpl>,
+    operation: &Arc<InstanceReadOperation>,
     repository: Arc<RepositoryContext>,
     state_current: Arc<State>,
     state_staged: Arc<State>,
@@ -760,7 +781,7 @@ async fn dirty_relative_paths_in_masked<C: FileCheck>(
 /// running through a node that is no directory is left unmarked, with one warning
 /// ([`warn_through_no_directory`]).
 pub(crate) async fn dirty_drawn_paths_in<C: FileCheck>(
-    operation: &Arc<InstanceOperationImpl>,
+    operation: &Arc<InstanceReadOperation>,
     repository: Arc<RepositoryContext>,
     state_current: Arc<State>,
     state_staged: Arc<State>,
@@ -794,6 +815,7 @@ pub(crate) async fn dirty_drawn_paths_in<C: FileCheck>(
     let source_root = dirty_nodes_below(&walk, root, source_path).await;
 
     for (names, path) in paths {
+        check_cancelled()?;
         dirty_named_path(&walk, source_root, names, path).await?;
     }
     repin_dirty_links(&walk).await?;
@@ -841,7 +863,7 @@ pub(crate) struct DirtyWalk {
     /// marks its own trees while its paths and its filesystem are the parent's, so this is the
     /// parent's operation whatever `repository` names. `None` for a walk that marks deletions
     /// alone, which reads nothing of the working tree ([`Self::marking_deletions`]).
-    operation: Option<Arc<InstanceOperationImpl>>,
+    operation: Option<Arc<InstanceReadOperation>>,
     repository: Arc<RepositoryContext>,
     state_current: Arc<State>,
     state_staged: Arc<State>,
@@ -932,7 +954,7 @@ impl DirtyWalk {
     /// base ([`State::hold_base`]), so a node's return to its committed place reads it once.
     #[lore_macro::test_pub]
     async fn new(
-        operation: Arc<InstanceOperationImpl>,
+        operation: Arc<InstanceReadOperation>,
         repository: Arc<RepositoryContext>,
         state_current: Arc<State>,
         state_staged: Arc<State>,
@@ -983,7 +1005,7 @@ impl DirtyWalk {
 
     /// The operation the walk reads the working tree through, which a walk marking deletions alone
     /// lacks.
-    fn operation(&self) -> Result<&Arc<InstanceOperationImpl>, DirtyError> {
+    fn operation(&self) -> Result<&Arc<InstanceReadOperation>, DirtyError> {
         self.operation
             .as_ref()
             .ok_or_else(|| DirtyError::internal("A walk marking deletions read the working tree"))
@@ -2545,7 +2567,8 @@ async fn dirty_delete_node(
 /// Marks the children of `deleted` deleted as [`dirty_delete`] does, each the view keeps, the
 /// directory standing at `path`, where the view answers `states`, unless it went back elsewhere,
 /// and then a deferred directory where it marked a child. Answers whether the directory is marked.
-/// Only a directory below takes another box.
+/// Only a directory below takes another box. Fails with `Cancelled`, before it reads the
+/// directory's children, once the call is cancelled.
 fn dirty_delete_below<'a>(
     walk: &'a DirtyWalk,
     deleted: DeletedDirectory,
@@ -2554,6 +2577,7 @@ fn dirty_delete_below<'a>(
     name: &'a mut String,
 ) -> std::pin::Pin<Box<dyn Future<Output = Result<bool, DirtyError>> + Send + 'a>> {
     Box::pin(async move {
+        check_cancelled()?;
         let DirtyWalk {
             repository,
             state_staged: state,
@@ -3106,7 +3130,8 @@ const SEARCHED_CHILDREN: usize = 8;
 /// replaced node it marks, drops the mark first, as the mark may free a node only marked added.
 ///
 /// Where the walk cleared a mark while in the directory, the directory's mark is settled last,
-/// as `parent` says it was reached ([`settle_directory`]).
+/// as `parent` says it was reached ([`settle_directory`]). Fails with `Cancelled`, before it lists
+/// the directory, once the call is cancelled.
 #[lore_macro::test_pub]
 fn dirty_directory<'a, C: FileCheck>(
     walk: &'a CheckedWalk<C>,
@@ -3116,6 +3141,7 @@ fn dirty_directory<'a, C: FileCheck>(
     (states, moved_here): (FilterStates, bool),
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), DirtyError>> + Send + 'a>> {
     Box::pin(async move {
+        check_cancelled()?;
         let cleared = walk.stats.clear_count.load(Ordering::Relaxed);
         let entries = directory_entries(walk, dir_path).await?;
         let mut listed = if entries.len() > SEARCHED_CHILDREN {
@@ -3781,9 +3807,9 @@ impl Replaced {
 }
 
 /// The live node a move of `node` to `to_path`, whose directory is `parent`, replaces: the one
-/// [`State::find_live_subnode_if_present`] answers there, other than `node` itself, as a rename of
-/// the case alone finds. `None` where no node holds the name or only a deleted one does. A link's
-/// mount is refused, as `lore stage move` refuses a move onto one.
+/// [`held_at`] answers there, other than `node` itself, as a rename of the case alone finds. `None`
+/// where no node holds the name or only a deleted one does. A link's mount is refused, as `lore
+/// stage move` refuses a move onto one.
 async fn replaced_by_move(
     repository: &Arc<RepositoryContext>,
     state: &State,
@@ -3792,18 +3818,9 @@ async fn replaced_by_move(
     node: NodeID,
 ) -> Result<Option<Replaced>, DirtyError> {
     let name_hash = crate::hash::hash_string(to_path.name());
-    let found = match state
-        .find_live_subnode_if_present(repository.clone(), parent, name_hash)
-        .await
-        .forward::<DirtyError>("Failed to look up a move's destination")?
-    {
-        Some((found, _)) if found != node => found,
-        _ => return Ok(None),
+    let Some((found, held)) = held_at(repository, state, (parent, name_hash), node).await? else {
+        return Ok(None);
     };
-    let held = state
-        .node(repository.clone(), found)
-        .await
-        .forward::<DirtyError>("Failed to read the node a move's destination holds")?;
     if held.is_link() {
         return Err(NotSupported {
             operation: format!("Moving a path onto a link's mount, at {to_path}"),
@@ -3811,6 +3828,31 @@ async fn replaced_by_move(
         .into());
     }
     Ok((!held.is_deleted()).then(|| Replaced::of(found, &held)))
+}
+
+/// The node `parent` of `state` holds under `name_hash`, with its record, where it is not `except`:
+/// the one [`State::find_live_subnode_if_present`] answers, which is not marked deleted wherever
+/// the directory holds such a node. The lookup tells a node staged for deletion only, so the record
+/// is read to tell any node marked deleted. `None` where the directory holds no node of the name.
+async fn held_at(
+    repository: &Arc<RepositoryContext>,
+    state: &State,
+    (parent, name_hash): (NodeID, u64),
+    except: NodeID,
+) -> Result<Option<(NodeID, Node)>, DirtyError> {
+    let found = match state
+        .find_live_subnode_if_present(repository.clone(), parent, name_hash)
+        .await
+        .forward::<DirtyError>("Failed to look up a destination")?
+    {
+        Some((found, _)) if found != except => found,
+        _ => return Ok(None),
+    };
+    let held = state
+        .node(repository.clone(), found)
+        .await
+        .forward::<DirtyError>("Failed to read the node a destination holds")?;
+    Ok(Some((found, held)))
 }
 
 /// Marks `replaced`, the node the move to `to_path` replaces, deleted as a dirty mark of a path the
@@ -3929,6 +3971,24 @@ async fn destination_parent(
     match ensure_dirty_parent_dirs(repository, state, ROOT_NODE, parent_path).await? {
         ParentChain::Reached(parent) => Ok(parent),
         ParentChain::Through { .. } => Err(refused()),
+    }
+}
+
+/// Fails as [`InvalidArguments`] where `parent` of `state` holds a node of `name_hash`, the folded
+/// name of `to_path`, not marked deleted ([`held_at`]): a copy lands on no name the directory
+/// holds, in any spelling.
+async fn refuse_held_destination(
+    repository: &Arc<RepositoryContext>,
+    state: &State,
+    to_path: &RelativePath,
+    (parent, name_hash): (NodeID, u64),
+) -> Result<(), DirtyError> {
+    match held_at(repository, state, (parent, name_hash), INVALID_NODE).await? {
+        Some((_, held)) if !held.is_deleted() => Err(InvalidArguments {
+            reason: format!("{to_path} is already tracked, in this or another spelling"),
+        }
+        .into()),
+        _ => Ok(()),
     }
 }
 
@@ -4334,6 +4394,9 @@ async fn stage_moved_directory(
 /// Saves `state` as the staged tree on top of `current_revision`, storing the staged anchor
 /// where it differs from that revision; answers its signature.
 ///
+/// A call cancelled before it starts fails with `Cancelled` and stores nothing. From there it takes
+/// no cancel, a stretch bounded by the blocks of the staged tree the marks changed.
+///
 /// Not an `async fn`, which would hold a second copy of its arguments.
 #[allow(clippy::manual_async_fn)]
 fn save_staged<'a>(
@@ -4342,6 +4405,8 @@ fn save_staged<'a>(
     current_revision: Hash,
 ) -> impl Future<Output = Result<Hash, DirtyError>> + 'a {
     async move {
+        check_cancelled()?;
+        let _stored_to_its_end = no_cancel();
         let signature = serialize_staged(repository, state, current_revision)?
             .await
             .forward::<DirtyError>("Failed to serialize staged revision state")?;
@@ -4371,7 +4436,9 @@ fn serialize_staged<'a>(
 }
 
 /// Mark a file as dirty-copied. Creates a new destination node with Dirty+Copy.
-/// Source node is unchanged. No filesystem checks — fully caller-trusted.
+/// Source node is unchanged. No filesystem checks — fully caller-trusted. Fails as
+/// [`InvalidArguments`] where the destination's directory holds its name, in any spelling, not
+/// marked deleted ([`refuse_held_destination`]).
 pub async fn dirty_copy(
     repository: Arc<RepositoryContext>,
     from_path: String,
@@ -4399,11 +4466,13 @@ pub async fn dirty_copy(
         .await
         .forward_with::<DirtyError, _>(|| format!("looking up the parent of {to_path}"))?;
     let to_parent_id = destination_parent(&repository, &state, &to_path, to_parent_id).await?;
+    let name_hash = crate::hash::hash_string(to_name);
+    refuse_held_destination(&repository, &state, &to_path, (to_parent_id, name_hash)).await?;
 
     // Create destination node with Dirty+Copy
     let node = Node {
         flags: (NodeFlags::File | NodeFlags::DirtyCopy).bits(),
-        name_hash: crate::hash::hash_string(to_name),
+        name_hash,
         ..Default::default()
     };
 

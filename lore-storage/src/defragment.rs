@@ -1,12 +1,15 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::ops::Range;
 use std::path::Path;
 use std::sync::Arc;
 
 use bytes::Bytes;
+use lore_base::cancellation::CancellationCheck;
 use lore_base::runtime::DetachingJoinSet;
+use lore_error_set::prelude::*;
 use lore_io::IoDriver;
 use lore_io::IoFile;
 use lore_io::OpenOptions;
@@ -26,12 +29,17 @@ use crate::concurrency::fragment_budget_kib;
 use crate::concurrency::fragment_limiter;
 use crate::concurrency::fragment_permit_count;
 use crate::error::StorageError;
+use crate::errors::AddressNotFound;
+use crate::errors::InvalidArguments;
 use crate::fragment_flags::FragmentFlags;
 use crate::hash;
 use crate::immutable_store::ImmutableStore;
+use crate::immutable_store::validate_fragment_size;
 use crate::local::store_lock::StoreGuard;
 use crate::options::ReadOptions;
 use crate::read::load_fragment;
+use crate::store_types::StoreMatch;
+use crate::store_types::StoreMatchResult;
 use crate::typed_bytes::TypedBytes;
 use crate::types::Address;
 use crate::types::Context;
@@ -218,7 +226,7 @@ fn walk_fragment_tree(
 /// Derived from the list alone rather than from the fragment the entry names, which is what
 /// lets a ranged walk decide an entry is not wanted before paying to load it. An entry with the
 /// zero hash is a hole, which names no fragment and spans its window as any entry does.
-fn entry_window(
+pub fn entry_window(
     fragment_list: &[FragmentReference],
     index: usize,
     level_end: u64,
@@ -523,27 +531,446 @@ pub fn sublist_coverage(
             window.start
         )));
     }
-    if sub_list[0].offset_content != parent.offset_content {
+    window_coverage(sub_list[0].offset_content, sub_content_size as u64, window)
+}
+
+/// Checks that a fragment list whose content starts at `start` and expands to `content_size` bytes
+/// covers exactly `window`, the window an entry naming it gives it.
+pub fn window_coverage(
+    start: u64,
+    content_size: u64,
+    window: &Range<u64>,
+) -> Result<(), StorageError> {
+    if start != window.start {
         return Err(StorageError::internal(format!(
-            "fragment sublist starts at {} but its parent entry places it at {}",
-            sub_list[0].offset_content, parent.offset_content
+            "fragment sublist starts at {start} but its parent entry places it at {}",
+            window.start
         )));
     }
-    let end = parent
-        .offset_content
-        .checked_add(sub_content_size as u64)
-        .ok_or_else(|| {
-            StorageError::internal("fragment sublist offset + content size overflows u64")
-        })?;
+    let end = start.checked_add(content_size).ok_or_else(|| {
+        StorageError::internal("fragment sublist offset + content size overflows u64")
+    })?;
     if end != window.end {
         return Err(StorageError::internal(format!(
-            "fragment sublist at content offset {} expands to {sub_content_size} bytes but its \
+            "fragment sublist at content offset {} expands to {content_size} bytes but its \
              parent's list gives it {}",
             window.start,
             window.end - window.start
         )));
     }
     Ok(())
+}
+
+/// A fragment list checked as a read checks one before it trusts its entries ([`checked_list`]).
+pub struct CheckedList {
+    /// The payload, aligned for its entries.
+    pub list: Bytes,
+    /// The first entry.
+    pub first: FragmentReference,
+    /// Where the content the list stands for ends, counted as its entries' offsets are.
+    pub level_end: u64,
+    /// Whether an entry is a hole, which makes the list a list of leaves.
+    pub holes: bool,
+}
+
+impl CheckedList {
+    /// The entries of the list.
+    fn references(&self) -> &[FragmentReference] {
+        self.list.as_type_slice::<FragmentReference>()
+    }
+
+    /// Checks the list as a read checks a list of leaves: no entry but a hole spans more than a
+    /// fragment.
+    pub fn check_leaves(&self) -> Result<(), StorageError> {
+        refuse_entries_larger_than_a_leaf(self.references(), self.level_end)
+    }
+}
+
+/// The addresses of the fragments `references` name, stored under `context`, holes left out.
+pub fn fragment_addresses(
+    references: &[FragmentReference],
+    context: Context,
+) -> impl Iterator<Item = Address> + '_ {
+    references
+        .iter()
+        .filter(|reference| !reference.is_hole())
+        .map(move |reference| Address {
+            context,
+            hash: reference.hash,
+        })
+}
+
+/// Most addresses one query of [`retain_queried`] names, unless the store's
+/// [`ImmutableStore::max_query_batch`] is smaller.
+const QUERY_BATCH: usize = 128;
+
+/// Most addresses one query of [`retain_queried`] names of `store`: 128, or the store's
+/// [`ImmutableStore::max_query_batch`] where that is smaller.
+pub fn query_batch(store: &Arc<dyn ImmutableStore>) -> usize {
+    store
+        .max_query_batch()
+        .filter(|batch| *batch > 0)
+        .map_or(QUERY_BATCH, |batch| batch.min(QUERY_BATCH))
+}
+
+/// Keeps of `addresses`, in their order, those whose answer from `store` in `partition` `keep`
+/// takes. They are asked for with [`ImmutableStore::query`] in batches of at most [`query_batch`]
+/// addresses, the answers to one batch held in `answers`, and `Cancelled` stops it between two
+/// batches.
+///
+/// Not an `async fn`, which would hold a second copy of its arguments.
+#[allow(clippy::manual_async_fn)]
+pub fn retain_queried<'a>(
+    store: &'a Arc<dyn ImmutableStore>,
+    partition: Partition,
+    addresses: &'a mut Vec<Address>,
+    answers: &'a mut Vec<StoreMatchResult>,
+    keep: impl Fn(&StoreMatchResult) -> bool + Send + 'a,
+) -> impl Future<Output = Result<(), StorageError>> + Send + 'a {
+    async move {
+        let batch = query_batch(store);
+        let cancellation = CancellationCheck::current();
+        let (mut kept, mut start) = (0, 0);
+        while start < addresses.len() {
+            cancellation.check()?;
+            let end = addresses.len().min(start + batch);
+            answers.resize(end - start, StoreMatchResult::default());
+            store
+                .clone()
+                .query(partition, &addresses[start..end], answers)
+                .await
+                .forward::<StorageError>("asking for the fragments of a fragment list")?;
+            for (index, answer) in (start..end).zip(answers.iter()) {
+                if keep(answer) {
+                    addresses[kept] = addresses[index];
+                    kept += 1;
+                }
+            }
+            start = end;
+        }
+        addresses.truncate(kept);
+        Ok(())
+    }
+}
+
+/// Checks `payload`, the payload of the fragment list `fragment` describes, as a read checks a
+/// list before it trusts its entries: a fragment list
+/// ([`FragmentFlags::PayloadFragmented`]), the size of the payload ([`validate_fragment_size`]), at
+/// least one entry, offsets strictly increasing inside the content window ([`scan_entries`]), and
+/// in a list holding a hole, no other entry wider than a fragment. A list a read accepts passes,
+/// so content stored before ingest checked lists
+/// ([`validate_fragment_list`](crate::immutable_store::validate_fragment_list)) is not refused.
+pub fn checked_list(fragment: &Fragment, payload: Bytes) -> Result<CheckedList, StorageError> {
+    if fragment.flags & FragmentFlags::PayloadFragmented.bits() == 0 {
+        return Err(StorageError::internal(
+            "a fragment described as a fragment list loads as a leaf",
+        ));
+    }
+    validate_fragment_size(fragment).forward::<StorageError>("checking a fragment list")?;
+    let list = payload.to_aligned::<FragmentReference>();
+    let references = list.as_type_slice::<FragmentReference>();
+    let Some(&first) = references.first() else {
+        return Err(StorageError::internal(format!(
+            "fragment list is empty, claiming {} bytes of content",
+            fragment.size_content
+        )));
+    };
+    let level_end = first
+        .offset_content
+        .checked_add(fragment.size_content)
+        .ok_or_else(|| StorageError::internal("fragment list content window overflows"))?;
+    let holes = scan_entries(references, level_end, &(0..0))?.holes;
+    if holes {
+        refuse_entries_larger_than_a_leaf(references, level_end)?;
+    }
+    Ok(CheckedList {
+        list,
+        first,
+        level_end,
+        holes,
+    })
+}
+
+/// A fragment list [`check_held`] has verified: its first entry and the content size it declares,
+/// which [`sublist_coverage`] checks each entry naming it against, and its height, the levels of
+/// fragment lists it and the lists below it make, which the depth of each entry naming it is
+/// checked against.
+#[derive(Clone, Copy)]
+struct VerifiedList {
+    first: FragmentReference,
+    size_content: u64,
+    height: u8,
+}
+
+/// What [`check_held`] keeps across the contents one caller checks: the fragment lists it has
+/// verified, so that a list several contents name is walked once, and the addresses of one list's
+/// leaves with the answers to one batch of them, allocated once.
+#[derive(Default)]
+pub struct HeldCheck {
+    verified: BTreeMap<Address, VerifiedList>,
+    leaves: Vec<Address>,
+    answers: Vec<StoreMatchResult>,
+}
+
+/// A fragment list a [`check_held`] walk is in: the list checked, whether its entries name fragment
+/// lists, whether its first entry is a leaf the store holds at [`StoreMatch::MatchFull`] with its
+/// payload, the greatest height of the lists its entries checked so far name, and the next entry
+/// to check.
+struct HeldLevel {
+    address: Address,
+    checked: CheckedList,
+    verified: VerifiedList,
+    names_lists: bool,
+    first_held: bool,
+    below: u8,
+    next: usize,
+}
+
+/// How a store describes a fragment: whether it is a fragment list, and whether the store holds it
+/// at [`StoreMatch::MatchFull`] with its payload, stored locally or durably
+/// ([`FragmentFlags::PayloadStoredLocal`] or [`FragmentFlags::PayloadStoredDurable`]).
+struct Described {
+    list: bool,
+    held: bool,
+}
+
+/// Checks that `store` holds every fragment of the content at `address` in `partition`, reading no
+/// leaf: `AddressNotFound` names the first fragment it lacks, `InvalidArguments` refuses a fragment
+/// list a read refuses, `Cancelled` stops the walk before each entry of a list of lists and between
+/// two queries of leaves, and any other error is a failure of `store`, a load failing as
+/// [`load_fragment`] fails it under `options`.
+///
+/// The root is described ([`ImmutableStore::get_metadata`]), and a leaf root is held where the
+/// store holds it at [`StoreMatch::MatchFull`] with its payload, stored locally or durably. A
+/// fragment list is loaded from `store` alone, one it holds no payload for failing the load as
+/// `AddressNotFound`, and checked as a read checks it: [`checked_list`], [`sublist_coverage`]
+/// against the entry naming it, and no deeper than [`MAX_FRAGMENT_TREE_DEPTH`] below the root. The
+/// entries of a list are of one tier, as a read takes them: a list holding a hole names leaves,
+/// and otherwise its first entry, described, says which. Every entry of a list of fragment lists is
+/// described once, before it is loaded. The leaves of a list are held only at
+/// [`StoreMatch::MatchFull`], and are asked for with [`retain_queried`], its holes and a first leaf
+/// described as held left out.
+///
+/// The walk keeps one list per level and the addresses of one list's leaves. A list `check` has
+/// verified is not walked again, so contents sharing lists cost the lists they hold between them,
+/// and is checked against [`MAX_FRAGMENT_TREE_DEPTH`] by its height where an entry names it.
+///
+/// Not an `async fn`, which would hold a second copy of its arguments.
+#[allow(clippy::manual_async_fn)]
+pub fn check_held<'a>(
+    store: &'a Arc<dyn ImmutableStore>,
+    partition: Partition,
+    address: Address,
+    options: ReadOptions,
+    check: &'a mut HeldCheck,
+) -> impl Future<Output = Result<(), StorageError>> + Send + 'a {
+    async move {
+        if check.verified.contains_key(&address) {
+            return Ok(());
+        }
+        let root = describe(store, partition, address).await?;
+        if !root.list {
+            return if root.held {
+                Ok(())
+            } else {
+                Err(StorageError::from(AddressNotFound::from(address)))
+            };
+        }
+        let cancellation = CancellationCheck::current();
+        let mut levels = Vec::with_capacity(MAX_FRAGMENT_TREE_DEPTH + 1);
+        levels.push(held_level(store, partition, address, options).await?);
+        loop {
+            cancellation.check()?;
+            let depth = levels.len();
+            let Some(level) = levels.last_mut() else {
+                return Ok(());
+            };
+            let Some((entry, window, context)) = next_list_entry(level).map_err(refused)? else {
+                if !level.names_lists {
+                    require_leaves_held(store, partition, level, check).await?;
+                }
+                let verified = VerifiedList {
+                    height: level.below + 1,
+                    ..level.verified
+                };
+                check.verified.insert(level.address, verified);
+                levels.pop();
+                if let Some(parent) = levels.last_mut() {
+                    parent.below = parent.below.max(verified.height);
+                }
+                continue;
+            };
+            let child = Address {
+                context,
+                hash: entry.hash,
+            };
+            let first = entry.hash == level.checked.first.hash;
+            let verified = check.verified.get(&child).copied();
+            if let Some(verified) = verified {
+                sublist_coverage(
+                    &entry,
+                    std::slice::from_ref(&verified.first),
+                    verified.size_content as usize,
+                    &window,
+                )
+                .map_err(refused)?;
+            }
+            if depth + usize::from(verified.map_or(1, |verified| verified.height))
+                > MAX_FRAGMENT_TREE_DEPTH + 1
+            {
+                return Err(StorageError::from(InvalidArguments {
+                    reason: format!(
+                        "fragment tree recursion depth exceeded {MAX_FRAGMENT_TREE_DEPTH}"
+                    ),
+                }));
+            }
+            if let Some(verified) = verified {
+                level.below = level.below.max(verified.height);
+                continue;
+            }
+            if !first && !describe(store, partition, child).await?.list {
+                return Err(refused(leaf_among_lists(entry.offset_content)));
+            }
+            let sublevel = held_level(store, partition, child, options).await?;
+            sublist_coverage(
+                &entry,
+                sublevel.checked.references(),
+                sublevel.verified.size_content as usize,
+                &window,
+            )
+            .map_err(refused)?;
+            levels.push(sublevel);
+        }
+    }
+}
+
+/// The next entry of `level` to check, with its content window and the context its fragment is
+/// stored under, or `None` where `level` names leaves or has no entry left.
+fn next_list_entry(
+    level: &mut HeldLevel,
+) -> Result<Option<(FragmentReference, Range<u64>, Context)>, StorageError> {
+    let references = level.checked.references();
+    if !level.names_lists || level.next == references.len() {
+        return Ok(None);
+    }
+    let index = level.next;
+    level.next += 1;
+    let window = entry_window(references, index, level.checked.level_end)?;
+    Ok(Some((references[index], window, level.address.context)))
+}
+
+/// The refusal of the entry at `offset_content` of a list of fragment lists that names a leaf,
+/// which a read refuses as the entries of a list are of one tier.
+pub fn leaf_among_lists(offset_content: u64) -> StorageError {
+    StorageError::internal(format!(
+        "fragment list entry at content offset {offset_content} names a leaf among fragment lists"
+    ))
+}
+
+/// `err`, a check refusing a fragment list, as `InvalidArguments`, which no store answers.
+fn refused(err: StorageError) -> StorageError {
+    StorageError::InvalidArguments(
+        InvalidArguments {
+            reason: String::from("the fragment list is malformed"),
+        }
+        .chain_err_from(err, "checking a fragment list"),
+    )
+}
+
+/// How `store` describes the fragment at `address` in `partition`, or `AddressNotFound` where it
+/// describes none.
+async fn describe(
+    store: &Arc<dyn ImmutableStore>,
+    partition: Partition,
+    address: Address,
+) -> Result<Described, StorageError> {
+    match store.clone().get_metadata(partition, address).await {
+        Ok(described) if described.match_made != StoreMatch::MatchNone => Ok(Described {
+            list: described.fragment.flags & FragmentFlags::PayloadFragmented.bits() != 0,
+            held: described.match_made == StoreMatch::MatchFull
+                && described.fragment.flags
+                    & (FragmentFlags::PayloadStoredLocal | FragmentFlags::PayloadStoredDurable)
+                        .bits()
+                    != 0,
+        }),
+        Ok(_) => Err(StorageError::from(AddressNotFound::from(address))),
+        Err(err) if err.is_absent() => Err(StorageError::from(AddressNotFound::from(address))),
+        Err(err) => Err(err.forward("describing a fragment of the content checked")),
+    }
+}
+
+/// The fragment list at `address` in `partition`, loaded from `store` alone and checked as a read
+/// checks it, as a level of a [`check_held`] walk.
+async fn held_level(
+    store: &Arc<dyn ImmutableStore>,
+    partition: Partition,
+    address: Address,
+    options: ReadOptions,
+) -> Result<HeldLevel, StorageError> {
+    let (fragment, payload) =
+        load_fragment(store.clone(), partition, address, options, None).await?;
+    let checked = checked_list(&fragment, payload)
+        .forward_with::<StorageError, _>(|| format!("checking the fragment list {address}"))
+        .map_err(refused)?;
+    let first = checked.first;
+    let (names_lists, first_held) = if checked.holes {
+        (false, false)
+    } else {
+        let described = describe(
+            store,
+            partition,
+            Address {
+                context: address.context,
+                hash: first.hash,
+            },
+        )
+        .await?;
+        if !described.list {
+            checked.check_leaves().map_err(refused)?;
+        }
+        (described.list, !described.list && described.held)
+    };
+    Ok(HeldLevel {
+        address,
+        checked,
+        verified: VerifiedList {
+            first,
+            size_content: fragment.size_content,
+            height: 1,
+        },
+        names_lists,
+        first_held,
+        below: 0,
+        next: 0,
+    })
+}
+
+/// Fails with `AddressNotFound` naming the first leaf of `level` that `store` does not hold at
+/// [`StoreMatch::MatchFull`], asked for with [`retain_queried`] into the addresses `check` holds. A
+/// hole names no fragment and is not asked for, nor is a first leaf the walk found held.
+async fn require_leaves_held(
+    store: &Arc<dyn ImmutableStore>,
+    partition: Partition,
+    level: &HeldLevel,
+    check: &mut HeldCheck,
+) -> Result<(), StorageError> {
+    check.leaves.clear();
+    check.leaves.extend(fragment_addresses(
+        &level.checked.references()[usize::from(level.first_held)..],
+        level.address.context,
+    ));
+    retain_queried(
+        store,
+        partition,
+        &mut check.leaves,
+        &mut check.answers,
+        |answer| answer.match_made != StoreMatch::MatchFull,
+    )
+    .await?;
+    match check.leaves.first() {
+        Some(&missing) => Err(StorageError::from(AddressNotFound::from(missing))),
+        None => Ok(()),
+    }
 }
 
 /// Walks the entries of an intermediate level that `window` reaches, recursing into each.
@@ -766,6 +1193,11 @@ async fn walk_intermediate_level(
 ///
 /// Holds `claim` for as long as it fetches, for the reason [`walk_fragment_tree`] gives. Its
 /// fetches end before it does: a pipeline that is dropped detaches it, and it drains them.
+///
+/// Before each leaf or hole it takes, and again once a leaf has its budget, the pool checks for a
+/// cancel of the work it serves. At a cancel it starts no more fetches, drains those in flight,
+/// whose payloads the sink writes, and fails with `Cancelled`. The walk that feeds it stops once
+/// the pool drops its receiver, and the sink once the pool and its fetches drop their senders.
 #[lore_macro::test_pub]
 async fn fetch_unordered(
     store: Arc<dyn ImmutableStore>,
@@ -785,15 +1217,23 @@ async fn fetch_unordered(
     // decompressed data.
     let options = options.with_decompress();
     let semaphore = fragment_limiter();
+    let cancellation = CancellationCheck::current();
     let mut tasks = JoinSet::new();
     let mut result = Ok(());
 
     while let Some(leaf) = next_leaf(&mut leaf_rx, &data_tx).await {
+        if let Err(cancelled) = cancellation.check() {
+            result = Err(StorageError::from(cancelled));
+            break;
+        }
         if leaf.is_hole() {
             send_hole_to_sink(&data_tx, &leaf).await;
             continue;
         }
-        let permit = match reserve_leaf_budget(semaphore, &data_tx, leaf.expected_size).await {
+        let permit = match reserve_leaf_budget(semaphore, &data_tx, leaf.expected_size)
+            .await
+            .and_then(|budget| unless_cancelled_since(&cancellation, budget))
+        {
             Ok(Some(permit)) => permit,
             Ok(None) => break,
             Err(e) => {
@@ -870,6 +1310,11 @@ async fn fetch_unordered(
 /// detached, and each finishes the request it is in the middle of, for the reason
 /// [`join_launcher`] gives, still holding `claim`.
 ///
+/// Before each leaf or hole it takes, and again once a leaf or a hole's read-back has its budget,
+/// the pool checks for a cancel of the work it serves, and stops there as [`fetch_unordered`] does,
+/// except that an [`Unresumable`] failure of a task it drains outranks `Cancelled`
+/// ([`and_joined`]).
+///
 /// Not an `async fn`, which would hold a second copy of its arguments.
 #[allow(clippy::too_many_arguments, clippy::manual_async_fn)]
 fn fetch_resuming(
@@ -885,6 +1330,7 @@ fn fetch_resuming(
     let options = options.with_decompress();
     async move {
         let semaphore = fragment_limiter();
+        let cancellation = CancellationCheck::current();
         let mut tasks = DetachingJoinSet::default();
         let mut result = Ok(());
         let mut map = match &resumed {
@@ -901,6 +1347,10 @@ fn fetch_resuming(
         };
 
         while let Some(leaf) = next_leaf(&mut leaf_rx, &data_tx).await {
+            if let Err(cancelled) = cancellation.check() {
+                result = Err(StorageError::from(cancelled));
+                break;
+            }
             let end = leaf.target_offset + (leaf.clip.end - leaf.clip.start);
             if leaf.is_hole() {
                 if let (Some(map), Some(file)) = (map.as_mut(), resumed.as_ref()) {
@@ -910,7 +1360,9 @@ fn fetch_resuming(
                     };
                     let read_back: u64 = parts.iter().map(|part| part.end - part.start).sum();
                     if read_back > 0 {
-                        let permit = match reserve_leaf_budget(semaphore, &data_tx, read_back).await
+                        let permit = match reserve_leaf_budget(semaphore, &data_tx, read_back)
+                            .await
+                            .and_then(|budget| unless_cancelled_since(&cancellation, budget))
                         {
                             Ok(Some(permit)) => permit,
                             Ok(None) => break,
@@ -931,7 +1383,10 @@ fn fetch_resuming(
             let held_there = map
                 .as_mut()
                 .is_some_and(|map| map.is_data(leaf.target_offset..end));
-            let permit = match reserve_leaf_budget(semaphore, &data_tx, leaf.expected_size).await {
+            let permit = match reserve_leaf_budget(semaphore, &data_tx, leaf.expected_size)
+                .await
+                .and_then(|budget| unless_cancelled_since(&cancellation, budget))
+            {
                 Ok(Some(permit)) => permit,
                 Ok(None) => break,
                 Err(e) => {
@@ -1303,6 +1758,21 @@ async fn reserve_leaf_budget<T>(
         .await
         .map_err(|e| StorageError::internal_with_context(e, "permit"))?;
     Ok((!queue_tx.is_closed()).then_some(permit))
+}
+
+/// `budget`, just reserved by a fetch pool, unless the work the pool serves was cancelled
+/// meanwhile. At a cancel it drops the budget and fails with `Cancelled`, so a cancel that arrives
+/// during the wait for budget starts no more fetches.
+#[cfg_attr(feature = "test-util", track_caller)]
+fn unless_cancelled_since(
+    cancellation: &CancellationCheck,
+    budget: Option<SemaphorePermit<'static>>,
+) -> Result<Option<SemaphorePermit<'static>>, StorageError> {
+    let Some(permit) = budget else {
+        return Ok(None);
+    };
+    cancellation.check()?;
+    Ok(Some(permit))
 }
 
 /// Hands a payload to the caller, reporting whether the caller has gone.
@@ -2702,9 +3172,9 @@ fn read_defragment_subread(
     })
 }
 
-/// Refuses an entry of `fragment_list`, whose level ends at `level_end`, that is not a hole and
-/// spans more than a fragment: a list holding a hole is a list of leaves, as every walk of one
-/// checks before it reads an entry.
+/// Refuses an entry of `fragment_list`, a list of leaves whose level ends at `level_end`, that is
+/// not a hole and spans more than a fragment. A list holding a hole is a list of leaves, as every
+/// walk of one checks before it reads an entry.
 fn refuse_entries_larger_than_a_leaf(
     fragment_list: &[FragmentReference],
     level_end: u64,
@@ -2714,7 +3184,7 @@ fn refuse_entries_larger_than_a_leaf(
         let size = entry.end - entry.start;
         if size > crate::FRAGMENT_SIZE_THRESHOLD as u64 && !fragment_list[index].is_hole() {
             return Err(StorageError::internal(format!(
-                "fragment list entry {index} beside a hole spans {size} bytes, more than a fragment"
+                "fragment list entry {index} of a list of leaves spans {size} bytes, more than a fragment"
             )));
         }
     }

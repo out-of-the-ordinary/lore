@@ -1262,6 +1262,8 @@ def calls_options(rng, keeps, collects=False):
         "--hang-seconds", 120,
         # Callers giving up on operations and on the flushes that end calls.
         "--cancel", rng.choice([0.01, 0.05, 0.1, 0.2]), "--cancel-us", rng.choice([50, 500, 5000, 50000]),
+        # Calls their callers cancel at a random time, which give up only a wait for an opening or a claim.
+        "--cancel-calls", rng.choice([0, 0.1, 0.5]), "--cancel-calls-us", rng.choice([50, 500, 5000]),
         "--audit-files", rng.choice([0, 0.25, 1]),
         "--spawn-flushes", rng.choice([0, 0.5]),
         "--spawn-ops", rng.choice([0, 0, 0.2]),
@@ -1410,7 +1412,7 @@ def build(args):
     shim = Path(args.shim)
     subprocess.run(["cc", "-O2", "-shared", "-fPIC", "-o", str(shim), str(HERE / "crashpoint.c"), "-ldl"], check=True)
     subprocess.run(["cargo", "build", "--release", "--example", "store_stress", "-p", "lore-storage", "--features", "store-stress"], cwd=REPO, check=True)
-    env = dict(os.environ, CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS="false")
+    env = dict(os.environ, CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS="false", CARGO_PROFILE_RELEASE_OVERFLOW_CHECKS="false")
     subprocess.run(["cargo", "build", "--release", "--example", "store_stress", "-p", "lore-storage", "--features", "store-stress",
                     "--target-dir", str(REPO / "target" / "stress-production")], cwd=REPO, check=True, env=env)
 
@@ -1436,7 +1438,7 @@ def main():
     parser.add_argument("--results", default=str(REPO / "target" / "store-stress" / "results"))
     parser.add_argument("--scratch", default=str(REPO / "target" / "store-stress" / "scratch"))
     parser.add_argument("--binary", default=str(REPO / "target" / "stress-production" / "release" / "examples" / "store_stress"),
-                        help="harness for workloads: by default the production build, without debug assertions")
+                        help="harness for workloads: by default the production build, without debug assertions or overflow checks")
     parser.add_argument("--binary-na", default=None, help="production build for scenarios, when --binary has assertions")
     parser.add_argument("--assertions-binary", default=str(REPO / "target" / "release" / "examples" / "store_stress"))
     parser.add_argument("--shim", default=str(REPO / "target" / "store-stress" / "crashpoint.so"))

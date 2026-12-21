@@ -27,6 +27,7 @@ use tokio_util::sync::CancellationToken;
 
 mod established_decisions;
 mod remote_query;
+mod upload_flight;
 
 use std::path::PathBuf;
 
@@ -2829,7 +2830,11 @@ mod remote_copy_retry {
         slow_downs: usize,
         refusal: Option<ProtocolError>,
     ) -> (CopyOutcome, usize) {
-        let peer = Arc::new(StubPeer::default().with_copy_answers(slow_downs, refusal));
+        let peer = Arc::new(
+            StubPeer::default()
+                .with_held(vec![(source(), Fragment::default())])
+                .with_copy_answers(slow_downs, refusal),
+        );
         let session = peer.session(own());
         let outcome =
             remote_copy_retry(&session, partition, source(), Context::from([0xE4; 16])).await;
@@ -2867,5 +2872,97 @@ mod remote_copy_retry {
             copy_from(Partition::from([0xE5; 16]), 0, None).await,
             (CopyOutcome::Refused, 0)
         );
+    }
+}
+
+/// A write whose upload the session's peer refuses for a reason other than throttling.
+mod refused_upload {
+    use lore_base::error::NotAuthorized;
+    use lore_storage::write_stats::FragmentWriteStats;
+    use lore_transport::ProtocolError;
+    use lore_transport::test_util::StubPeer;
+
+    use super::*;
+
+    /// A peer that refuses every upload as not authorized, and a session on `partition` with it.
+    fn refusing_peer(partition: Partition) -> (Arc<StubPeer>, Arc<StorageSession>) {
+        let peer =
+            Arc::new(StubPeer::default().with_put_refusal(ProtocolError::from(NotAuthorized)));
+        let session = Arc::new(peer.session(partition));
+        (peer, session)
+    }
+
+    /// A refused upload is not retried, and the write succeeds: the payload is held locally without
+    /// being marked durable, and the write counts as a failed upload.
+    #[tokio::test]
+    async fn a_refused_upload_keeps_the_payload_local_and_succeeds() {
+        let (_dir, store) = make_test_store().await;
+        let (partition, address, fragment, buffer) = make_input(0xD1);
+        let (peer, session) = refusing_peer(partition);
+        let stats = Arc::new(FragmentWriteStats::default());
+
+        let result = store_fragment(
+            store.clone(),
+            partition,
+            address,
+            fragment,
+            buffer,
+            false,
+            Some(session),
+            WriteContext::counted(Some(stats.clone())),
+            None,
+        )
+        .await
+        .expect("a refused upload does not fail the write");
+
+        assert!(!result.stored_durable);
+        assert!(result.stored_local);
+        assert_eq!(peer.put_requests(), 1);
+        assert_eq!(peer.puts(), 0);
+        assert_eq!(stats.snapshot().remote_upload_failed, 1);
+        let stored = query_one(&store, partition, address)
+            .await
+            .expect("query the written address");
+        assert_eq!(stored.match_made, StoreMatch::MatchFull);
+        assert!(!stored.stored_durable);
+    }
+
+    /// A dispatched write whose upload is refused completes without an error in its tracker, and
+    /// leaves the payload held locally without being marked durable.
+    #[tokio::test]
+    async fn a_dispatched_write_whose_upload_is_refused_completes_without_an_error() {
+        let (_dir, store) = make_test_store().await;
+        let (partition, address, fragment, buffer) = make_input(0xD3);
+        let (peer, session) = refusing_peer(partition);
+        let stats = Arc::new(FragmentWriteStats::default());
+        let tracker = Arc::new(WriteTracker::new());
+
+        store_fragment(
+            store.clone(),
+            partition,
+            address,
+            fragment,
+            buffer,
+            false,
+            Some(session),
+            WriteContext::tracked(Some(tracker.clone()), Some(stats.clone())),
+            None,
+        )
+        .await
+        .expect("dispatch the write");
+        tracker
+            .await_all()
+            .await
+            .expect("a refused upload does not fail the dispatched write");
+
+        assert_eq!(peer.put_requests(), 1);
+        assert_eq!(peer.puts(), 0);
+        assert_eq!(stats.snapshot().remote_upload_failed, 1);
+        let stored = query_one(&store, partition, address)
+            .await
+            .expect("query the written address");
+        assert_eq!(stored.match_made, StoreMatch::MatchFull);
+        assert!(stored.stored_local);
+        assert!(!stored.stored_durable);
     }
 }

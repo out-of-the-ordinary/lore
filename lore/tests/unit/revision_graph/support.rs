@@ -18,6 +18,7 @@ use std::sync::atomic::Ordering;
 
 use async_trait::async_trait;
 use lore::interface::LoreGlobalArgs;
+use lore::revision_graph::LoreRevisionIdentifier;
 use lore::revision_graph::locations::local_read_context;
 use lore::revision_graph::locations::local_write_context;
 use lore::storage::close::LoreStorageCloseArgs;
@@ -76,6 +77,7 @@ use lore_transport::Connection;
 use lore_transport::MetadataSetResult;
 use lore_transport::ProtocolError;
 use lore_transport::Revision;
+use lore_transport::RevisionItem;
 use lore_transport::RevisionListResponse;
 use lore_transport::RevisionListStart;
 use lore_transport::Storage;
@@ -106,6 +108,31 @@ pub(crate) fn hash(byte: u8) -> Hash {
     Hash::from([byte; 32])
 }
 
+/// The identifier of the latest revision of `branch`.
+pub(crate) fn latest(branch: BranchId) -> LoreRevisionIdentifier {
+    LoreRevisionIdentifier {
+        branch,
+        ..Default::default()
+    }
+}
+
+/// The identifier of revision `number` on `branch`.
+pub(crate) fn numbered(branch: BranchId, number: u64) -> LoreRevisionIdentifier {
+    LoreRevisionIdentifier {
+        branch,
+        revision_number: number,
+        ..Default::default()
+    }
+}
+
+/// The identifier of the revision with `hash`.
+pub(crate) fn by_hash(hash: Hash) -> LoreRevisionIdentifier {
+    LoreRevisionIdentifier {
+        hash,
+        ..Default::default()
+    }
+}
+
 /// A new in-memory store, and a handle to it from `lore::storage::open::open`.
 pub(crate) async fn open_in_memory_handle() -> (Arc<StoreInternal>, LoreStore) {
     let (events, callback) = recording_callback();
@@ -124,6 +151,21 @@ pub(crate) async fn open_in_memory_handle() -> (Arc<StoreInternal>, LoreStore) {
 /// own that sends no events.
 pub(crate) async fn in_setup_context<T>(body: impl Future<Output = T>) -> T {
     under_globals(LoreGlobalArgs::default(), body).await
+}
+
+/// The local latest of `branch` in the local store of `store`, `None` where it holds none.
+pub(crate) async fn latest_in(
+    store: &StoreInternal,
+    repository: Partition,
+    branch: BranchId,
+) -> Option<Hash> {
+    in_setup_context(branch::mutable_value(
+        local_read_context(store, repository),
+        branch::LATEST,
+        branch,
+    ))
+    .await
+    .expect("loads the local latest")
 }
 
 /// Registers a new instance of `repository` in `store` at `dir`, as
@@ -405,6 +447,81 @@ pub(crate) async fn put_metadata_blob(peer: &Arc<MemoryPeer>, metadata: &Metadat
     .await
 }
 
+/// A line of revisions numbered from 1 that only `peer` holds, one for each of `metadata` in turn,
+/// written through a scratch store of its own as revisions of `repository`. Returns the line,
+/// oldest first, and the remote revision list's page of it, newest first, each item carrying its
+/// revision's state and metadata hash. Empty metadata is stored as a zero metadata hash.
+pub(crate) async fn remote_only_line(
+    peer: &Arc<MemoryPeer>,
+    repository: Partition,
+    metadata: &[Metadata],
+) -> (Vec<Hash>, Vec<RevisionItem>) {
+    let scratch = in_memory_for_tests("graph-remote-line").await;
+    let write = local_write_context(&scratch, repository);
+    let mut line = Vec::with_capacity(metadata.len());
+    let mut items = Vec::with_capacity(metadata.len());
+    let mut parent = Hash::default();
+    for (index, metadata) in metadata.iter().enumerate() {
+        let number = index as u64 + 1;
+        let metadata_hash = in_setup_context(metadata.serialize(write.clone()))
+            .await
+            .expect("writes the metadata");
+        parent =
+            in_setup_context(write_state_revision(&write, parent, number, metadata_hash)).await;
+        for hash in [parent, metadata_hash] {
+            if !hash.is_zero() {
+                put_root_fragment(peer, &scratch, repository, Address::zero_context_hash(hash))
+                    .await;
+            }
+        }
+        let state = in_setup_context(immutable::read(
+            write.clone(),
+            Address::zero_context_hash(parent),
+            None,
+            immutable::read_options_from_repository(&write),
+        ))
+        .await
+        .expect("reads the state");
+        line.push(parent);
+        items.push(RevisionItem {
+            number,
+            signature: parent,
+            metadata: metadata_hash,
+            state,
+        });
+    }
+    items.reverse();
+    (line, items)
+}
+
+/// A store whose remote holds `line`'s page `page` in `peer` ([`remote_only_line`]), names its
+/// newest revision the latest of `branch`, and lists `page` for every revision list. Returns the
+/// store and its remote's revision service.
+pub(crate) async fn store_over_remote_line(
+    repository: Partition,
+    branch: BranchId,
+    peer: &Arc<MemoryPeer>,
+    page: Vec<RevisionItem>,
+) -> (StoreInternal, Arc<NamingRevision>) {
+    let latest = page.first().map_or(Hash::default(), |item| item.signature);
+    let service = NamingRevision::listing(
+        QueryAnswer::Answer(BranchQueryResponse {
+            id: branch,
+            name: "main".to_owned(),
+            latest,
+            ..Default::default()
+        }),
+        ListAnswer::Page(Arc::new(page)),
+    );
+    let store = store_with_remote_storage(
+        repository,
+        service.clone(),
+        vec![peer.clone() as Arc<dyn Storage>],
+    )
+    .await;
+    (store, service)
+}
+
 /// Puts into `peer` the root fragment of the blob at `address` in the local store of `store`, with
 /// its payload: for a blob over 256 KiB, its fragment list alone.
 pub(crate) async fn put_root_fragment(
@@ -448,20 +565,38 @@ pub(crate) fn handle_failing(
     store: &StoreInternal,
     fails: impl Fn(StoreCall, Hash, KeyType) -> bool + Send + Sync + 'static,
 ) -> LoreStore {
-    handle::register(Arc::new(failing_store(store, fails)))
+    handle_failing_with(store, StoreError::from(Disconnected), fails)
+}
+
+/// A handle over [`failing_store_with`] of `store`, `failure` and `fails`.
+pub(crate) fn handle_failing_with(
+    store: &StoreInternal,
+    failure: StoreError,
+    fails: impl Fn(StoreCall, Hash, KeyType) -> bool + Send + Sync + 'static,
+) -> LoreStore {
+    handle::register(Arc::new(failing_store_with(store, failure, fails)))
+}
+
+/// [`failing_store_with`] of `store`, failing each call `fails` picks with `Disconnected`.
+pub(crate) fn failing_store(
+    store: &StoreInternal,
+    fails: impl Fn(StoreCall, Hash, KeyType) -> bool + Send + Sync + 'static,
+) -> StoreInternal {
+    failing_store_with(store, StoreError::from(Disconnected), fails)
 }
 
 /// [`with_mutable_store`] over the mutable store of `store`, failing each call `fails` picks with
-/// `Disconnected`, given the call, the key and the key type, a zero key for a list.
-pub(crate) fn failing_store(
+/// `failure`, given the call, the key and the key type, a zero key for a list.
+pub(crate) fn failing_store_with(
     store: &StoreInternal,
+    failure: StoreError,
     fails: impl Fn(StoreCall, Hash, KeyType) -> bool + Send + Sync + 'static,
 ) -> StoreInternal {
     let hooked = HookedStore::wrap(
         store.mutable.clone(),
         move |call, key, key_type| {
             if fails(call, key, key_type) {
-                return Err(StoreError::from(Disconnected));
+                return Err(failure.clone());
             }
             Ok(())
         },
@@ -524,7 +659,7 @@ pub(crate) enum QueryAnswer {
 }
 
 /// How [`NamingRevision`] answers a revision list.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(crate) enum ListAnswer {
     /// The service doesn't serve it.
     NotServed,
@@ -532,6 +667,8 @@ pub(crate) enum ListAnswer {
     NotFound,
     /// The remote is overloaded.
     SlowDown,
+    /// One page holding these items, newest first, and no cursor.
+    Page(Arc<Vec<RevisionItem>>),
 }
 
 /// How [`NamingRevision`] answers a branch metadata get.
@@ -692,11 +829,24 @@ impl Revision for NamingRevision {
         &self,
         _: RevisionListStart,
     ) -> Result<RevisionListResponse, ProtocolError> {
-        Err(match self.list {
-            ListAnswer::NotServed => not_served(),
-            ListAnswer::NotFound => ProtocolError::from(NotFound),
-            ListAnswer::SlowDown => ProtocolError::from(SlowDown),
-        })
+        match &self.list {
+            ListAnswer::NotServed => Err(not_served()),
+            ListAnswer::NotFound => Err(ProtocolError::from(NotFound)),
+            ListAnswer::SlowDown => Err(ProtocolError::from(SlowDown)),
+            ListAnswer::Page(items) => Ok(RevisionListResponse {
+                items: items
+                    .iter()
+                    .map(|item| RevisionItem {
+                        number: item.number,
+                        signature: item.signature,
+                        metadata: item.metadata,
+                        state: item.state.clone(),
+                    })
+                    .collect(),
+                next_revision: Hash::default(),
+                previous_revision: Hash::default(),
+            }),
+        }
     }
 
     async fn branch_metadata_get(&self, branch: BranchId) -> Result<Hash, ProtocolError> {

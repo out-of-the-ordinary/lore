@@ -31,6 +31,8 @@ use crate::grpc::extract_correlation_id;
 use crate::grpc::get_is_service_account;
 use crate::grpc::get_repository;
 use crate::grpc::get_user_id;
+use crate::grpc::handlers::branch_push::DeclineReason;
+use crate::grpc::handlers::branch_push::HeadOutcome;
 use crate::grpc::handlers::branch_push::PushAccess;
 use crate::grpc::handlers::branch_push::PushHandler;
 use crate::grpc::handlers::branch_push::PushPhase;
@@ -41,7 +43,9 @@ use crate::grpc::handlers::branch_push::extract_client_ip;
 use crate::grpc::handlers::branch_push::load_branch_and_head;
 use crate::grpc::handlers::branch_push::load_response_repository_metadata;
 use crate::grpc::handlers::branch_push::push_loaded;
+use crate::grpc::handlers::branch_push::set_push_outcome;
 use crate::grpc::hook_error_to_status;
+use crate::grpc::hook_user_agent;
 use crate::hooks::HookContext;
 use crate::hooks::HookDispatcher;
 use crate::hooks::HookPoint;
@@ -86,6 +90,7 @@ pub async fn handler(
     let is_service_account = get_is_service_account(request.extensions());
     let correlation_id = extract_correlation_id(&request).unwrap_or_default();
     let repository_id = get_repository(request.metadata())?;
+    let user_agent = hook_user_agent(&request, hook_dispatcher, HookPoint::BranchPush);
     let execution = setup_execution(module_path!(), correlation_id.clone(), user_id.clone());
 
     PushReport::new(
@@ -139,6 +144,7 @@ pub async fn handler(
             .hook_point(HookPoint::BranchPush)
             .repository(repository_id)
             .user(user_id.clone())
+            .user_agent(user_agent.as_deref())
             .branch(branch_id)
             .revision(revision)
             .metadata(
@@ -181,9 +187,9 @@ pub async fn handler(
             load_response_repository_metadata(hook_dispatcher, repository.clone()),
         );
         let PushResult {
-            success,
-            fast_forward_merged,
+            outcome,
             revision: resulting_revision,
+            previous_revision,
             revision_number,
             branch_name,
         } = pushed?;
@@ -192,11 +198,18 @@ pub async fn handler(
             .counter("num_branches_pushed")
             .add(1, &[]);
 
-        if !success {
-            let detail = if fast_forward_merge {
-                format!("Fast-forward merge has conflicts; branch latest: {resulting_revision}")
-            } else {
-                format!("Branch push is not a fast-forward; branch latest: {resulting_revision}")
+        if let HeadOutcome::Declined(reason) = outcome {
+            let detail = match reason {
+                DeclineReason::ChangesLinkedRepository => format!(
+                    "Fast-forward merge changes a linked repository, merge locally; branch \
+                     latest: {resulting_revision}"
+                ),
+                DeclineReason::Conflicts => {
+                    format!("Fast-forward merge has conflicts; branch latest: {resulting_revision}")
+                }
+                DeclineReason::NotFastForward => format!(
+                    "Branch push is not a fast-forward; branch latest: {resulting_revision}"
+                ),
             };
             debug!(
                 {BRANCH_ID} = %branch_id,
@@ -224,13 +237,21 @@ pub async fn handler(
             .in_current_span()
         });
 
-        hook_ctx.set_revision_number(revision_number);
+        set_push_outcome(
+            hook_dispatcher,
+            &mut hook_ctx,
+            previous_revision,
+            resulting_revision,
+            revision_number,
+        );
         hook_dispatcher.spawn_post(HookPoint::BranchPush, hook_ctx);
 
+        let fast_forward_merged = outcome == HeadOutcome::FastForwardMerged;
         let message = dispatch_response_message(
             hook_dispatcher,
             &correlation_id,
             &user_id,
+            user_agent.as_deref(),
             repository_id,
             branch_id,
             &branch_name,

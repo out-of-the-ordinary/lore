@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -463,11 +464,24 @@ async fn prefetch_evicts_no_other_inode_and_keeps_to_its_share() {
                 )
                 .await;
             }
-            let mut most = 0;
-            in_order(&cache, &repository, address, &content, READ, |cache| {
-                most = most.max(cache.ahead_bytes());
-            })
-            .await;
+            let done = Arc::new(AtomicBool::new(false));
+            let sampler = std::thread::spawn({
+                let cache = Arc::downgrade(&cache);
+                let done = Arc::clone(&done);
+                move || {
+                    let mut most = 0;
+                    while !done.load(Ordering::SeqCst)
+                        && let Some(cache) = cache.upgrade()
+                    {
+                        most = most.max(cache.ahead_bytes());
+                        std::hint::spin_loop();
+                    }
+                    most
+                }
+            });
+            in_order(&cache, &repository, address, &content, READ, |_| {}).await;
+            done.store(true, Ordering::SeqCst);
+            let most = sampler.join().expect("sampler");
             assert!(cache.prefetch_counts().prefetched > 0, "it prefetched");
             assert_eq!(
                 cache.evictions.load(Ordering::SeqCst),
@@ -587,7 +601,7 @@ async fn reads_served_from_prefetched_leaves_allocate_nothing() {
                 // `Global::collect`, `Local::defer`); an empty bag cannot fill in one READ.
                 crossbeam_epoch::pin().flush();
                 let loads = cache.prefetch_counts().read_loads;
-                lore_base::allocator::set_allocation_counting(true);
+                let _counting = lore_base::allocator::count_allocations();
                 let before = lore_base::allocator::thread_allocation_count();
                 cache
                     .read(
@@ -919,7 +933,7 @@ async fn sequential_read_counts() {
                 for offset in (0..size).step_by(READ) {
                     settle(&cache).await;
                     let loads = cache.prefetch_counts().read_loads;
-                    lore_base::allocator::set_allocation_counting(true);
+                    let counting = lore_base::allocator::count_allocations();
                     let before = lore_base::allocator::thread_allocation_count();
                     cache
                         .read(
@@ -934,7 +948,7 @@ async fn sequential_read_counts() {
                         .await
                         .expect("read");
                     let made = lore_base::allocator::thread_allocation_count() - before;
-                    lore_base::allocator::set_allocation_counting(false);
+                    drop(counting);
                     assert!(
                         out[..] == content[offset..offset + READ],
                         "bytes at {offset}"

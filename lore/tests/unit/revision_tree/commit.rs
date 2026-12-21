@@ -1,9 +1,12 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
 use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering as AtomicOrdering;
 
 use lore::interface::LoreGlobalArgs;
+use lore::revision_graph::locations::local_read_context;
 use lore::revision_tree::add::LoreRevisionTreeAddArgs;
 use lore::revision_tree::add::LoreRevisionTreeAddEntry;
 use lore::revision_tree::add::add;
@@ -21,14 +24,19 @@ use lore::revision_tree::metadata_set::metadata_set;
 use lore::revision_tree::modify::LoreRevisionTreeModifyArgs;
 use lore::revision_tree::modify::LoreRevisionTreeModifyEntry;
 use lore::revision_tree::modify::modify;
+use lore::storage::handle as storage_handle;
 use lore::storage::handle::LoreStore;
+use lore::storage::store::in_memory_for_tests;
+use lore_base::error::BranchNotFound;
 use lore_base::error::InvalidArguments;
+use lore_base::error::NotAuthorized;
 use lore_base::types::Address;
 use lore_base::types::BranchId;
 use lore_base::types::Context;
 use lore_base::types::Hash;
 use lore_base::types::Partition;
 use lore_base::types::TypedBytes as _;
+use lore_revision::branch;
 use lore_revision::change;
 use lore_revision::event::LoreErrorCode;
 use lore_revision::event::LoreEvent;
@@ -37,7 +45,6 @@ use lore_revision::interface::LoreMetadata;
 use lore_revision::interface::LoreNodeStagedAction;
 use lore_revision::interface::LoreNodeType;
 use lore_revision::interface::LoreString;
-use lore_revision::metadata::BRANCH;
 use lore_revision::metadata::MESSAGE;
 use lore_revision::node::Node;
 use lore_revision::node::NodeBlock;
@@ -51,16 +58,26 @@ use lore_revision::node::node_to_file_metadata;
 use lore_revision::state::Ext;
 use lore_revision::state::Mark;
 use lore_revision::state::State;
+use lore_storage::StoreError;
 use lore_storage::hash::hash_string;
+use lore_storage::test_util::StoreCall;
+use lore_transport::test_util::MemoryPeer;
 
 use crate::call::test_support::Recorded;
 use crate::call::test_support::recording_callback;
 use crate::call::test_support::take_recorded;
+use crate::revision_graph::support::NamingRevision;
+use crate::revision_graph::support::QueryAnswer;
+use crate::revision_graph::support::handle_failing;
+use crate::revision_graph::support::handle_failing_with;
+use crate::revision_graph::support::latest_in;
+use crate::revision_graph::support::store_with_remote_storage;
 use crate::revision_tree::support::add_outcome;
 use crate::revision_tree::support::load_handle;
 use crate::revision_tree::support::load_tree;
 use crate::revision_tree::support::load_tree_at;
 use crate::revision_tree::support::release;
+use crate::revision_tree::support::set_branch;
 
 /// The revision, parents, branch and number of every `RevisionCommitRevision` event in `events`.
 fn commit_revisions(events: &[LoreEvent]) -> Vec<(Hash, [Hash; 2], BranchId, u64)> {
@@ -189,26 +206,6 @@ async fn set_message(handle: LoreRevisionTree, message: &str) {
         status, 0,
         "setting the message must succeed, got {events:?}"
     );
-}
-
-async fn set_branch(handle: LoreRevisionTree, branch: BranchId) {
-    let (sink, callback) = recording_callback();
-    let status = metadata_set(
-        LoreGlobalArgs::default(),
-        LoreRevisionTreeMetadataSetArgs {
-            batch_id: 800,
-            handle,
-            entries: LoreArray::from_vec(vec![LoreRevisionTreeMetadataSetEntry {
-                entry_id: 1,
-                key: LoreString::from_str(BRANCH),
-                value: LoreMetadata::Context(branch),
-            }]),
-        },
-        callback,
-    )
-    .await;
-    let events = take_recorded(&sink);
-    assert_eq!(status, 0, "setting the branch must succeed, got {events:?}");
 }
 
 async fn run_commit(handle: LoreRevisionTree, id: u64) -> (i32, Recorded) {
@@ -461,6 +458,68 @@ async fn a_commit_the_rehash_refuses_restores_the_pre_commit_state() {
     );
 
     release(handle, store_handle_id);
+}
+
+/// With `remote_write = 1`, a commit the rehash refuses restores the handle from the snapshot it
+/// keeps in the local store, uploading none of it: the handle comes back on its revision with the
+/// edit staged, and commits once the edit is corrected.
+#[tokio::test]
+async fn a_commit_with_remote_write_the_rehash_refuses_restores_the_pre_commit_state() {
+    let repository = Partition::from([0x4eu8; 16]);
+    let peer = MemoryPeer::new();
+    let store = storage_handle::register(Arc::new(
+        store_with_remote_storage(
+            repository,
+            NamingRevision::new(QueryAnswer::NotFound),
+            vec![peer.clone()],
+        )
+        .await,
+    ));
+    let handle = load_tree(store, repository).await;
+    let uploading = || LoreRevisionTreeCommitOptions {
+        remote_write: 1,
+        ..Default::default()
+    };
+    add_file(handle, 1, "a.bin", 0x11).await;
+    set_branch(handle, Context::from(uuid::Uuid::now_v7())).await;
+    let (first_status, first_events) =
+        run_commit_with(handle, 11, LoreGlobalArgs::default(), uploading()).await;
+    assert_eq!(first_status, 0, "got {first_events:?}");
+    let (published, _, _) = commit_outcome(&first_events, 11);
+
+    let uploaded = peer.addresses();
+    assert!(
+        !uploaded.is_empty(),
+        "the first commit must upload its revision"
+    );
+
+    let node_id = add_file(handle, 2, "b.bin", 0).await;
+    let (status, events) =
+        run_commit_with(handle, 12, LoreGlobalArgs::default(), uploading()).await;
+    assert_eq!(status, -1, "got {events:?}");
+    assert_eq!(
+        peer.addresses(),
+        uploaded,
+        "the snapshot of a refused commit must stay in the local store"
+    );
+    assert!(
+        !upload_disabled(handle),
+        "the commit must ask for the upload"
+    );
+    assert!(
+        !is_poisoned(handle),
+        "a restored handle must not be poisoned"
+    );
+    let state = handle_state(handle);
+    assert_eq!(state.revision(), published);
+    assert!(state.is_dirty(), "the restored state carries the edit");
+
+    modify_file(handle, 3, node_id, 0x22).await;
+    let (retry_status, retry_events) =
+        run_commit_with(handle, 13, LoreGlobalArgs::default(), uploading()).await;
+    assert_eq!(retry_status, 0, "got {retry_events:?}");
+
+    release(handle, store.handle_id);
 }
 
 /// A metadata edit must not land inside a commit: the commit clones the pending
@@ -1598,4 +1657,255 @@ async fn a_second_parent_on_a_handle_loaded_from_no_revision_is_refused() {
     assert_eq!(status, 0, "the handle still commits, got {events:?}");
 
     release(handle, store_handle_id);
+}
+
+/// A revision tree loaded from the zero revision on a new in-memory store named `label`, whose
+/// mutable store fails each load of the key `failed` holds with `failure`, and the store's handle
+/// id.
+async fn load_failing_handle(
+    label: &str,
+    repository: Partition,
+    failed: Arc<Mutex<Option<Hash>>>,
+    failure: StoreError,
+) -> (LoreRevisionTree, u64) {
+    let store = in_memory_for_tests(label).await;
+    let store_handle = handle_failing_with(&store, failure, move |call, key, _| {
+        call == StoreCall::Load && *failed.lock().unwrap() == Some(key)
+    });
+    (
+        load_tree(store_handle, repository).await,
+        store_handle.handle_id,
+    )
+}
+
+/// The key of the `function` value of `branch` in the mutable store of `handle`.
+fn branch_key(handle: LoreRevisionTree, function: &str, branch: BranchId) -> Hash {
+    let repository = handle_repository(handle);
+    branch::mutable_key(repository.salt(), function, repository.id, branch).0
+}
+
+/// Commits one file on a new branch, asserting that the commit succeeds, and returns the branch
+/// and the revision.
+async fn commit_on_new_branch(handle: LoreRevisionTree, id: u64) -> (BranchId, Hash) {
+    let branch = Context::from(uuid::Uuid::now_v7());
+    add_file(handle, 1, "a.bin", 0x81).await;
+    set_branch(handle, branch).await;
+    let (status, events) = run_commit(handle, id).await;
+    assert_eq!(status, 0, "the first revision must commit, got {events:?}");
+    (branch, commit_outcome(&events, id).0)
+}
+
+/// Asserts that the commit `id` reported the status and code of `expected` and published nothing,
+/// leaving `handle` on `revision` and usable.
+fn assert_committed_nothing(
+    handle: LoreRevisionTree,
+    revision: Hash,
+    (status, events): (i32, Recorded),
+    id: u64,
+    expected: (i32, LoreErrorCode),
+) {
+    assert_eq!(status, expected.0, "got {events:?}");
+    let (committed, new_tip, code) = commit_outcome(&events, id);
+    assert_eq!(code, expected.1, "got {events:?}");
+    assert!(committed.is_zero() && new_tip.is_zero(), "got {events:?}");
+    assert!(
+        commit_revisions(&events).is_empty(),
+        "nothing must be published, got {events:?}"
+    );
+    assert_eq!(handle_state(handle).revision(), revision);
+    assert!(!is_poisoned(handle));
+}
+
+/// A commit whose metadata names a branch that doesn't exist reports `BRANCH_NOT_FOUND` and
+/// publishes nothing, and the handle commits once the metadata names its branch.
+#[tokio::test]
+async fn a_commit_naming_a_branch_that_does_not_exist_reports_branch_not_found() {
+    let (handle, store_handle_id) =
+        load_handle("commit-branch-not-found", Partition::from([0x55u8; 16])).await;
+    let (branch, first) = commit_on_new_branch(handle, 40).await;
+    add_file(handle, 2, "b.bin", 0x82).await;
+    set_branch(handle, Context::from(uuid::Uuid::now_v7())).await;
+
+    let outcome = run_commit(handle, 41).await;
+
+    assert_committed_nothing(
+        handle,
+        first,
+        outcome,
+        41,
+        (BranchNotFound::FFI_CODE, LoreErrorCode::BranchNotFound),
+    );
+    set_branch(handle, branch).await;
+    let (status, events) = run_commit(handle, 42).await;
+    assert_eq!(status, 0, "the handle still commits, got {events:?}");
+
+    release(handle, store_handle_id);
+}
+
+/// A refused read of the metadata of the branch a commit names reports `NOT_AUTHORIZED` and
+/// publishes nothing.
+#[tokio::test]
+async fn a_commit_whose_branch_metadata_read_is_refused_reports_not_authorized() {
+    let refused = Arc::new(Mutex::new(None));
+    let (handle, store_handle_id) = load_failing_handle(
+        "commit-branch-metadata-refused",
+        Partition::from([0x56u8; 16]),
+        refused.clone(),
+        StoreError::from(NotAuthorized),
+    )
+    .await;
+    let (_, first) = commit_on_new_branch(handle, 43).await;
+    add_file(handle, 2, "b.bin", 0x83).await;
+    let named = Context::from(uuid::Uuid::now_v7());
+    set_branch(handle, named).await;
+    *refused.lock().unwrap() = Some(branch_key(handle, branch::METADATA, named));
+
+    let outcome = run_commit(handle, 44).await;
+
+    assert_committed_nothing(
+        handle,
+        first,
+        outcome,
+        44,
+        (NotAuthorized::FFI_CODE, LoreErrorCode::NotAuthorized),
+    );
+
+    release(handle, store_handle_id);
+}
+
+/// A store failure, neither a refusal nor an absence, reading the metadata of the branch a commit
+/// names reports `INTERNAL` and publishes nothing, and the handle commits once the metadata names
+/// its branch.
+#[tokio::test]
+async fn a_commit_whose_branch_metadata_read_fails_in_the_store_reports_internal() {
+    let failed = Arc::new(Mutex::new(None));
+    let (handle, store_handle_id) = load_failing_handle(
+        "commit-branch-metadata-store-failure",
+        Partition::from([0x58u8; 16]),
+        failed.clone(),
+        StoreError::internal("the test fails this read"),
+    )
+    .await;
+    let (branch, first) = commit_on_new_branch(handle, 48).await;
+    add_file(handle, 2, "b.bin", 0x85).await;
+    let named = Context::from(uuid::Uuid::now_v7());
+    set_branch(handle, named).await;
+    *failed.lock().unwrap() = Some(branch_key(handle, branch::METADATA, named));
+
+    let outcome = run_commit(handle, 49).await;
+
+    assert_committed_nothing(handle, first, outcome, 49, (-1, LoreErrorCode::Internal));
+    set_branch(handle, branch).await;
+    let (status, events) = run_commit(handle, 50).await;
+    assert_eq!(status, 0, "the handle still commits, got {events:?}");
+
+    release(handle, store_handle_id);
+}
+
+/// A refused read of the latest revision of the branch a commit continues reports
+/// `NOT_AUTHORIZED` and publishes nothing, and the handle commits once the read is answered.
+#[tokio::test]
+async fn a_commit_whose_branch_latest_read_is_refused_reports_not_authorized() {
+    let refused = Arc::new(Mutex::new(None));
+    let (handle, store_handle_id) = load_failing_handle(
+        "commit-branch-latest-refused",
+        Partition::from([0x57u8; 16]),
+        refused.clone(),
+        StoreError::from(NotAuthorized),
+    )
+    .await;
+    let (branch, first) = commit_on_new_branch(handle, 45).await;
+    add_file(handle, 2, "b.bin", 0x84).await;
+    *refused.lock().unwrap() = Some(branch_key(handle, branch::LATEST, branch));
+
+    let outcome = run_commit(handle, 46).await;
+
+    assert_committed_nothing(
+        handle,
+        first,
+        outcome,
+        46,
+        (NotAuthorized::FFI_CODE, LoreErrorCode::NotAuthorized),
+    );
+    *refused.lock().unwrap() = None;
+    let (status, events) = run_commit(handle, 47).await;
+    assert_eq!(status, 0, "the handle still commits, got {events:?}");
+
+    release(handle, store_handle_id);
+}
+
+/// A commit whose write of the branch's latest history fails after the latest moved reports the
+/// new revision as any successful commit does. The handle is left on that revision with nothing
+/// staged, and the next commit on it succeeds.
+#[tokio::test]
+async fn a_commit_whose_latest_history_write_fails_reports_the_new_revision() {
+    let repository = Partition::from([0x55u8; 16]);
+    let store = in_memory_for_tests("commit-history-write-fails").await;
+    let branch = Context::from(uuid::Uuid::now_v7());
+    let history_key = branch::mutable_key(
+        local_read_context(&store, repository).salt(),
+        branch::LATEST_HISTORY,
+        repository,
+        branch,
+    )
+    .0;
+    let armed = Arc::new(AtomicBool::new(false));
+    let refuses = armed.clone();
+    let store_handle = handle_failing(&store, move |call, key, _| {
+        call == StoreCall::Store && key == history_key && refuses.load(AtomicOrdering::SeqCst)
+    });
+    let handle = load_tree(store_handle, repository).await;
+    add_file(handle, 1, "a.bin", 0x11).await;
+    set_branch(handle, branch).await;
+    let (first_status, first_events) = run_commit(handle, 21).await;
+    assert_eq!(first_status, 0, "got {first_events:?}");
+    let (first, _, _) = commit_outcome(&first_events, 21);
+    add_file(handle, 2, "b.bin", 0x22).await;
+    set_message(handle, "recorded with the revision").await;
+    armed.store(true, AtomicOrdering::SeqCst);
+
+    let (status, events) = run_commit(handle, 22).await;
+
+    assert_eq!(status, 0, "got {events:?}");
+    let (revision, new_tip, code) = commit_outcome(&events, 22);
+    assert_eq!(code, LoreErrorCode::None, "got {events:?}");
+    assert!(new_tip.is_zero(), "got {events:?}");
+    let latest = latest_in(&store, repository, branch)
+        .await
+        .expect("the branch has a latest");
+    assert_ne!(latest, first, "the latest moved to the new revision");
+    assert_eq!(revision, latest, "got {events:?}");
+    assert!(
+        commit_revisions(&events).contains(&(latest, [first, Hash::default()], branch, 2)),
+        "got {events:?}"
+    );
+    assert_eq!(
+        published(store_handle.handle_id, repository, latest).await,
+        paths(&["a.bin", "b.bin"])
+    );
+    let state = handle_state(handle);
+    assert_eq!(state.revision(), latest);
+    assert!(!state.is_dirty());
+    assert!(
+        listed(handle, ROOT_NODE)
+            .await
+            .iter()
+            .all(|&(_, action)| action == LoreNodeStagedAction::None as u32)
+    );
+    assert_eq!(pending_metadata_keys(handle), 0);
+    assert!(!is_poisoned(handle));
+    armed.store(false, AtomicOrdering::SeqCst);
+    add_file(handle, 3, "c.bin", 0x33).await;
+
+    let (next_status, next_events) = run_commit(handle, 23).await;
+
+    assert_eq!(next_status, 0, "got {next_events:?}");
+    let (next_revision, _, next_code) = commit_outcome(&next_events, 23);
+    assert_eq!(next_code, LoreErrorCode::None, "got {next_events:?}");
+    assert_eq!(
+        latest_in(&store, repository, branch).await,
+        Some(next_revision)
+    );
+
+    release(handle, store_handle.handle_id);
 }

@@ -63,6 +63,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use lore_base::error::Cancelled;
 use lore_error_set::prelude::*;
 use lore_io::clone::Kind;
 
@@ -402,8 +403,8 @@ pub enum Waiting {
 
 /// How [`recover`] takes the store locks.
 pub enum Locking<'a> {
-    /// As [`super::locks::lock_stores`] takes them, naming each held store to the function and starting over,
-    /// with a root's rename reissued while files in it are in use, as a move does.
+    /// As [`lock_stores_until`] takes them, naming each held store to the function and starting
+    /// over, with a root's rename reissued while files in it are in use, as a move does.
     Restarting(&'a mut (dyn FnMut(&Path) + Send)),
     /// Each lock polled for up to this long, a zero one tried once, with a root's rename tried
     /// once: a held store leaves the move waiting, as recovery in the service does.
@@ -461,10 +462,10 @@ pub async fn recover(
             match lock_stores_until(&stores, joining, on_held, cancel).await? {
                 Some(locks) => Ok(locks),
                 None => {
-                    return Err(LocksError::internal(
-                        "the recovery of an interrupted move of the external root was cancelled \
-                     while it waited for a shared store, and the move stays recorded",
-                    ));
+                    return Err(LocksError::from(Cancelled)).forward::<LocksError>(
+                        "waiting for a shared store to recover an interrupted move of the \
+                         external root, which stays recorded",
+                    );
                 }
             }
         }
@@ -484,7 +485,7 @@ pub async fn recover(
 }
 
 /// How long recovery in the background waits between two attempts.
-pub const RETRY_INTERVAL: Duration = Duration::from_secs(5);
+const RETRY_INTERVAL: Duration = Duration::from_secs(5);
 
 /// What recovery at a service start leaves for later.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -645,7 +646,7 @@ async fn attempt_at_start(global: &Path, poll: Duration) -> (AtStart, Option<Rep
     }
 }
 
-/// Retries [`recover_at_start`] every [`RETRY_INTERVAL`] while a move is recorded that the quick
+/// Retries [`recover_at_start`] every five seconds while a move is recorded that the quick
 /// steps at the start left waiting for anything but a root, logging what an attempt reports only
 /// where it differs from what the attempt before reported, and runs `mount` once an attempt
 /// recovers it. Then deletes the marker of each still-marked leftover whose path exists again and
@@ -664,6 +665,8 @@ pub async fn recover_in_background(global: PathBuf, mount: impl Future<Output = 
     let mut reported = None;
     while at == AtStart::Retry {
         tokio::time::sleep(RETRY_INTERVAL).await;
+        #[cfg(feature = "test-util")]
+        crate::test_util::move_step(crate::test_util::MoveStep::Retry).await;
         let report;
         (at, report) = attempt_at_start(&global, LOCK_POLL).await;
         if report.is_some() {

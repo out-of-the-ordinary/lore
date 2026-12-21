@@ -126,6 +126,9 @@ include = [
     "LoreRevisionTreeCloseArgs",
     "LoreRevisionTreeResolvePathArgs",
     "LoreRevisionTreeListChildrenArgs",
+    "LoreRevisionTreeLinkListArgs",
+    "LoreRevisionTreeLinkAddArgs",
+    "LoreRevisionTreeLinkUpdateArgs",
     "LoreRevisionTreeNodeInfoArgs",
     "LoreRevisionTreeInfoArgs",
     "LoreRevisionTreeNodePathArgs",
@@ -149,6 +152,8 @@ include = [
     "LoreRevisionGraphBranchSyncArgs",
     "LoreRevisionGraphBranchPushOptions",
     "LoreRevisionGraphBranchPushArgs",
+    "LoreRevisionGraphRevisionFindKeyArgs",
+    "LoreRevisionGraphRevisionFindValueArgs",
 ]
 
 [export.rename]
@@ -456,6 +461,13 @@ include = [
 "LoreRepositoryCreateEventData" = "lore_repository_create_event_data_t"
 "LoreRepositoryDeleteArgs" = "lore_repository_delete_args_t"
 "LoreRepositoryRenameArgs" = "lore_repository_rename_args_t"
+"LoreRepositoryPrefetchArgs" = "lore_repository_prefetch_args_t"
+"LoreRepositoryPrefetchBeginEventData" = "lore_repository_prefetch_begin_event_data_t"
+"LoreRepositoryPrefetchCountData" = "lore_repository_prefetch_count_data_t"
+"LoreRepositoryPrefetchEndEventData" = "lore_repository_prefetch_end_event_data_t"
+"LoreRepositoryPrefetchItemFailedEventData" = "lore_repository_prefetch_item_failed_event_data_t"
+"LoreRepositoryPrefetchManyFailedEventData" = "lore_repository_prefetch_many_failed_event_data_t"
+"LoreRepositoryPrefetchProgressEventData" = "lore_repository_prefetch_progress_event_data_t"
 "LoreRepositoryFlushArgs" = "lore_repository_flush_args_t"
 "LoreRepositoryGcArgs" = "lore_repository_gc_args_t"
 "LoreRepositoryReleaseArgs" = "lore_repository_release_args_t"
@@ -631,6 +643,7 @@ include = [
 "LoreRevisionTreeCommitCompleteEventData" = "lore_revision_tree_commit_complete_event_data_t"
 "LoreRevisionTreeCloseCompleteEventData" = "lore_revision_tree_close_complete_event_data_t"
 "LoreRevisionTreeListChildrenBeginEventData" = "lore_revision_tree_list_children_begin_event_data_t"
+"LoreRevisionTreeLinkEventData" = "lore_revision_tree_link_event_data_t"
 "LoreRevisionGraphBranchEventData" = "lore_revision_graph_branch_event_data_t"
 "LoreRevisionGraphInstanceEventData" = "lore_revision_graph_instance_event_data_t"
 "LoreRevisionGraphRevisionEventData" = "lore_revision_graph_revision_event_data_t"
@@ -643,12 +656,21 @@ include = [
 "LoreScopeRenameArgs" = "lore_scope_rename_args_t"
 "LoreScopeArchiveArgs" = "lore_scope_archive_args_t"
 "LoreScopeEventData" = "lore_scope_event_data_t"
+"LoreScopeLiveLatestEventData" = "lore_scope_live_latest_event_data_t"
+"LoreScopePurgeArgs" = "lore_scope_purge_args_t"
 "LoreBranchScopeEventData" = "lore_branch_scope_event_data_t"
 "LoreRevisionTree" = "lore_revision_tree_t"
 "LoreRevisionTreeLoadArgs" = "lore_revision_tree_load_args_t"
 "LoreRevisionTreeCloseArgs" = "lore_revision_tree_close_args_t"
 "LoreRevisionTreeResolvePathArgs" = "lore_revision_tree_resolve_path_args_t"
 "LoreRevisionTreeListChildrenArgs" = "lore_revision_tree_list_children_args_t"
+"LoreRevisionTreeLinkListArgs" = "lore_revision_tree_link_list_args_t"
+"LoreRevisionTreeLinkAddArgs" = "lore_revision_tree_link_add_args_t"
+"LoreRevisionTreeLinkAddEntry" = "lore_revision_tree_link_add_entry_t"
+"LoreArray_lore_revision_tree_link_add_entry" = "lore_revision_tree_link_add_entry_array_t"
+"LoreRevisionTreeLinkUpdateArgs" = "lore_revision_tree_link_update_args_t"
+"LoreRevisionTreeLinkUpdateEntry" = "lore_revision_tree_link_update_entry_t"
+"LoreArray_lore_revision_tree_link_update_entry" = "lore_revision_tree_link_update_entry_array_t"
 "LoreRevisionTreeNodeInfoArgs" = "lore_revision_tree_node_info_args_t"
 "LoreRevisionTreeInfoArgs" = "lore_revision_tree_info_args_t"
 "LoreRevisionTreeNodePathArgs" = "lore_revision_tree_node_path_args_t"
@@ -689,6 +711,8 @@ include = [
 "LoreRevisionGraphBranchSyncArgs" = "lore_revision_graph_branch_sync_args_t"
 "LoreRevisionGraphBranchPushOptions" = "lore_revision_graph_branch_push_options_t"
 "LoreRevisionGraphBranchPushArgs" = "lore_revision_graph_branch_push_args_t"
+"LoreRevisionGraphRevisionFindKeyArgs" = "lore_revision_graph_revision_find_key_args_t"
+"LoreRevisionGraphRevisionFindValueArgs" = "lore_revision_graph_revision_find_value_args_t"
 "LoreString" = "lore_string_t"
 "LoreArray_instance_id" = "lore_instance_id_array_t"
 "LoreStringArray" = "lore_string_array_t"
@@ -696,6 +720,8 @@ include = [
 "LoreArray_u32" = "lore_uint32_array_t"
 "LoreArray_lore_branch_point" = "lore_branch_point_array_t"
 "LoreArray_lore_metadata_type" = "lore_metadata_type_array_t"
+"LoreArray_lore_repository_instance_mount_state" = "lore_repository_instance_mount_state_array_t"
+"LoreArray_lore_repository_instance_vfs" = "lore_repository_instance_vfs_array_t"
 "LoreArray_lore_string" = "lore_string_array_t"
 "LoreArray_lore_trace_location" = "lore_trace_location_array_t"
 "LoreNodeStagedAction" = "lore_node_staged_action_t"

@@ -16,6 +16,7 @@ use dashmap::DashSet;
 use lore_base::types::Address;
 use lore_base::types::Fragment;
 use lore_error_set::ForwardAny;
+use lore_error_set::ForwardStrict;
 use lore_error_set::WrapInternal;
 use lore_error_set::error_set;
 use lore_storage::StoreMatch;
@@ -58,7 +59,6 @@ use crate::fs::swfs::paths::SwfsPath;
 use crate::fs::swfs::paths::at_or_below;
 use crate::fs::swfs::paths::rest_below_exactly;
 use crate::fs::swfs::record_diff;
-use crate::fs::swfs::renamed_at_risk::give_renamed_files_at_risk_bytes_of_their_own;
 use crate::fs::swfs::served_tree::MountChange;
 use crate::fs::swfs::served_tree::Served;
 use crate::fs::swfs::served_tree::ServedCursor;
@@ -77,6 +77,7 @@ use crate::fs::swfs::view::SwfsView;
 use crate::fs::swfs::view::compare_content;
 use crate::fs::swfs::view::file_not_found;
 use crate::immutable;
+use crate::immutable::ImmutableError;
 use crate::immutable::stored_content;
 use crate::lore_debug;
 use crate::lore_error;
@@ -127,42 +128,21 @@ impl SwfsFilesystem {
         // Held until the operation has finalized, so no other command freezes the mount, or thaws
         // it, while this one reads it (ADR-00026).
         let operation = self.mount.lock_operation().await?;
-        // Before the freeze, so what it rewrites SWFS holds as its own by the time the operation
-        // reads it, and while this operation holds the mount, so no other moves the source the
-        // files are read from meanwhile.
-        give_renamed_files_at_risk_bytes_of_their_own(
-            self.mount.resources().renamed(),
-            self.mount.resources().mount_path(),
-            MountIo::global(),
-        )
-        .await;
         let callbacks_at_start = self.mount.resources().callbacks().mark();
-        let moves_kept_before = self.mount.resources().renamed().mark();
         let operation = self
             .mount
             .freeze(SwfsExecutionToken {}, operation)
             .await
             .forward_any::<FsError>("Freezing SWFS file system")?;
         match self.read_frozen().await {
-            Ok(snapshot) => {
-                // A move SWFS no longer lists as renamed, as after a thaw named its destination or
-                // a directory above it, is read from the source at the destination since, before
-                // the operation reads it. Moves kept since the freeze began are left to the next.
-                self.mount
-                    .resources()
-                    .renamed()
-                    .prune_unlisted(moves_kept_before, |destination| {
-                        snapshot.lists_renamed(destination)
-                    });
-                Ok(SwfsOperation::new(
-                    self.mount.clone(),
-                    snapshot,
-                    callbacks_at_start,
-                    Some(operation),
-                    OsFilesystem::begin_operation(&self.os),
-                    MountIo::global(),
-                ))
-            }
+            Ok(snapshot) => Ok(SwfsOperation::new(
+                self.mount.clone(),
+                snapshot,
+                callbacks_at_start,
+                Some(operation),
+                OsFilesystem::begin_operation(&self.os),
+                MountIo::global(),
+            )),
             // Thawed before the failure is returned, which otherwise leaves the mount frozen with
             // no operation to thaw it.
             Err(error) => {
@@ -264,35 +244,40 @@ const COPY_WINDOW: usize = 2 * lore_storage::FRAGMENT_SIZE_THRESHOLD;
 /// read. Without a cache session the content is read instead, which fails where a fragment can
 /// be had from neither the store nor a remote.
 ///
+/// # Errors
+///
+/// The [`ImmutableError`] of the fetch or the read that failed, so that a caller reports its
+/// cause.
+///
 /// Not an `async fn`, which would hold a second copy of its arguments.
 #[allow(clippy::manual_async_fn)]
 #[lore_macro::test_pub]
 pub(crate) fn cache_contents<'a>(
     repository: &'a Arc<RepositoryContext>,
     address: Address,
-) -> impl Future<Output = Result<u64, FsError>> + 'a {
+) -> impl Future<Output = Result<u64, ImmutableError>> + 'a {
     async move {
         if address.is_zero() {
             return Ok(0);
         }
-        let Ok((session, permits)) = immutable::cache_session(repository).await else {
+        let Ok(session) = immutable::cache_session(repository).await else {
             let options = immutable::read_options_from_repository(repository);
             let content = immutable::read(repository.clone(), address, None, options)
                 .await
-                .forward_any::<FsError>("reading file contents into the store")?;
+                .forward::<ImmutableError>("reading file contents into the store")?;
             return Ok(content.len() as u64);
         };
-        immutable::cache_through(repository.clone(), session, permits, vec![address], true)
+        immutable::cache_through(repository.clone(), Some(session), vec![address], true)
             .await
-            .into_result()
-            .forward_any::<FsError>("caching file contents")?;
+            .and_then(immutable::Cached::into_result)
+            .forward::<ImmutableError>("caching file contents")?;
         let held = repository
             .immutable_store()
             .get_metadata(repository.id, address)
             .await
-            .forward_any::<FsError>("reading the size of cached file contents")?;
+            .forward_any::<ImmutableError>("reading the size of cached file contents")?;
         if held.match_made == StoreMatch::MatchNone {
-            return Err(FsError::internal(
+            return Err(ImmutableError::internal(
                 "the store holds no entry for file contents it cached",
             ));
         }
@@ -838,8 +823,7 @@ impl SwfsOperation {
             snapshot,
             resources.served_tree(),
             trusted,
-        )
-        .with_kept_moves(resources.renamed().clone());
+        );
         let served_at_begin = resources.served_tree();
         Self {
             view,
@@ -3160,7 +3144,9 @@ impl InstanceOperation for SwfsOperation {
         } else {
             self.refuse_a_directory_over_a_file(&path.parent_path())?;
         }
-        cache_contents(&repository, node.address).await?;
+        cache_contents(&repository, node.address)
+            .await
+            .forward_any::<FsError>("caching a node's contents")?;
 
         if node.is_directory() {
             self.record_written(path);
@@ -3187,7 +3173,9 @@ impl InstanceOperation for SwfsOperation {
                 address,
             },
         );
-        let size_content = cache_contents(&repository, address).await?;
+        let size_content = cache_contents(&repository, address)
+            .await
+            .forward_any::<FsError>("caching file contents")?;
 
         self.record_written(path);
         // The content is whole in the store, which is what a clone reports transferring

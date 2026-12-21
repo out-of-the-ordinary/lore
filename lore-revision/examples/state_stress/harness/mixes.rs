@@ -162,7 +162,8 @@ pub enum Op {
     /// A served create, then the served removal of the file made.
     ServedCreateRemove(&'static str),
     /// A served create of a file in a directory, then its rename over the file at the path given,
-    /// one the revision holds, whose path it takes over (H20).
+    /// one the revision holds, whose path it takes over (the hazard A committed directory left
+    /// dirty).
     ServedCreateReplacing(&'static str, &'static str),
     /// A served rename of a file to a free name in a directory.
     ServedRename(&'static str, &'static str),
@@ -179,6 +180,13 @@ pub enum Op {
     ServedRmdir(&'static str, Must),
     /// A served mark of a directory.
     ServedMark(&'static str),
+    /// A served claim of a directory, then, where it turned the directory dirty, the log of its
+    /// attach to its parent, as FUSE takes over a directory the view hides; one raced is of a
+    /// directory an RMDIR may take first.
+    ServedClaim(&'static str, Must),
+    /// A served create of a file in a directory, then the log of its attach there, as FUSE logs a
+    /// node it took over.
+    ServedRelist(&'static str),
     /// A served copy-up of a file below its directory, which a rename may take away first.
     CopyUp(&'static str, &'static str),
     /// A settle of a directory against the committed tree, waiting a while between comparing and
@@ -317,8 +325,9 @@ impl Op {
     }
 
     /// Whether its production callers may drop it part way, so [`Variant::Drop`] may: each of its
-    /// calls is of a cancellable kind ([`crate::harness::catalogue::Kind`]); not `lore dirty`'s
-    /// add, nor the C API delete's levels and pends, which run in a task the call awaits.
+    /// calls is of a cancellable kind ([`crate::harness::catalogue::Kind`]), or a relist, which
+    /// ends in one poll; not `lore dirty`'s add, nor the C API delete's levels and pends, which run
+    /// in a task the call awaits.
     pub fn cancellable(self) -> bool {
         !matches!(
             self,
@@ -472,8 +481,7 @@ impl Modelled for Mixed {
 /// What failed a mix's run, by class: `op`, an operation's task panicked, as one does that answers
 /// what its mix leaves it no room to; `log`, a record or a point with no task; `calls`, a record
 /// held by no call or by two; `model`, the model's replay of the log; `checkpoint`, the checkpoint
-/// at the run's end. A panic anywhere else fails the run as a panic. So does an operation's in a
-/// build that aborts on a panic, as the release build does, where the process ends with it.
+/// at the run's end. A panic anywhere else fails the run as a panic.
 #[derive(Clone, Debug)]
 pub struct Failure {
     pub class: &'static str,
@@ -996,6 +1004,23 @@ async fn run_op(tree: &Tree, task: usize, op: Op, published: &tokio::sync::watch
             let marked = ops::served_mark_dir(tree, at(dir)).await;
             must(marked, || format!("{op:?} marks"));
         }
+        Op::ServedClaim(path, must_answer) => {
+            let claimed = ops::served_claim(tree, at(path)).await;
+            must(must_answer == Must::Race || claimed.is_some(), || {
+                format!("{op:?} answers")
+            });
+            if claimed == Some(true) {
+                let parent = path.rsplit_once('/').map_or(ROOT_NODE, |(dir, _)| at(dir));
+                ops::served_relist(tree, at(path), parent).await;
+            }
+        }
+        Op::ServedRelist(dir) => {
+            let Some(node) = ops::served_create(tree, at(dir), &name).await else {
+                must(false, || format!("{op:?} attaches"));
+                return;
+            };
+            ops::served_relist(tree, node, at(dir)).await;
+        }
         Op::CopyUp(path, dir) => {
             ops::served_copy_up(tree, at(path), at(dir)).await;
         }
@@ -1333,7 +1358,7 @@ pub fn drain(tree: Arc<Tree>) -> Pin<Box<dyn Future<Output = ()> + Send>> {
 
 /// The quiescent reclaim, at a point between bursts of operations where nothing runs, as a stage
 /// or a commit sweeps before its save and a VFS provider where it pauses its requests, settles and
-/// swaps (C15): on a served State the provider's sweep, retaining a set drawn from `seed` of the
+/// swaps: on a served State the provider's sweep, retaining a set drawn from `seed` of the
 /// nodes neither live nor free in blocks in memory, as the kernel still references some; on
 /// another the sweep, its drain first. What it freed.
 pub async fn reclaim(tree: &Tree, seed: u64) -> DiscardCounts {
@@ -1403,12 +1428,19 @@ pub fn retained_drawn(tree: &Tree, seed: u64) -> Vec<NodeID> {
 
 /// The served mix: one swap-plan holder first, then creates, creates removed, creates renamed over
 /// a revision's file, renames of a file and of a directory holding local content, renames refused
-/// a directory holding none, marks and copy-ups, creates and a rename contending for one name, a
-/// create beside an RMDIR, an RMDIR alone, and a rename leaving `h` clean children other than its
-/// committed ones; `rounds` of the first, at most [`ROUNDS`].
+/// a directory holding none, marks, claims and copy-ups, creates relisted, creates and a rename
+/// contending for one name, claims contending for `h`, a create and a claim beside an RMDIR, an
+/// RMDIR alone, and a rename leaving `h` clean children other than its committed ones; `rounds` of
+/// the first, at most [`ROUNDS`].
 pub fn served_mix(holder: Op, rounds: usize) -> Vec<Op> {
     let mut ops = vec![holder];
     for round in 0..rounds.min(ROUNDS) {
+        let (claimed, must_claim) = [
+            ("h", Must::Make),
+            ("a", Must::Make),
+            ("c/d", Must::Make),
+            ("e", Must::Race),
+        ][round];
         ops.extend([
             Op::ServedCreate("a", Must::Make),
             Op::ServedCreateRemove("b"),
@@ -1417,6 +1449,8 @@ pub fn served_mix(holder: Op, rounds: usize) -> Vec<Op> {
             Op::ServedMoveDirectory("c/d", ["a", "b", "c", "a"][round]),
             Op::ServedMoveNotLocal("g", ["a", "b", "c", "a"][round]),
             Op::ServedMark(["c", "c/d", "a", "b"][round]),
+            Op::ServedClaim(claimed, must_claim),
+            Op::ServedRelist(["a", "b", "a", "b"][round]),
             Op::CopyUp("b/y", "b"),
         ]);
     }
@@ -1424,6 +1458,7 @@ pub fn served_mix(holder: Op, rounds: usize) -> Vec<Op> {
         Op::ServedCreateAs("a", "same"),
         Op::ServedCreateAs("a", "same"),
         Op::ServedRenameAs("b/y", "a", "same"),
+        Op::ServedClaim("h", Must::Make),
         Op::ServedCreate("e", Must::Race),
         Op::ServedRmdir("e", Must::Race),
         Op::ServedRmdir("f", Must::Make),
@@ -1461,9 +1496,10 @@ pub async fn served(repository: Arc<RepositoryContext>) -> Tree {
 
 /// The listing mix: in `a` and `b`, walks of every kind, marked listings and the reads by their
 /// marks, the has-children reads, the collections of the dirty paths, and listing readers' creates
-/// and renames, beside served creates, removals and renames in and out of them; four tasks
-/// contending for one name in `a`; the name and path reads of `a/x` and `b/y`, which renames move
-/// between them. No task removes a listed directory.
+/// and renames, beside served creates, creates relisted, removals and renames in and out of them,
+/// the relists logged where the listings watch the chains; four tasks contending for one name in
+/// `a`; the name and path reads of `a/x` and `b/y`, which renames move between them. No task
+/// removes a listed directory.
 pub fn listing_mix() -> Vec<Op> {
     let mut ops = Vec::new();
     for dir in ["a", "b"] {
@@ -1477,6 +1513,7 @@ pub fn listing_mix() -> Vec<Op> {
             Op::ServedRename("a/x", dir),
             Op::ListingCreate(dir),
             Op::ListingRename("b/y", dir),
+            Op::ServedRelist(dir),
         ]);
     }
     ops.extend([

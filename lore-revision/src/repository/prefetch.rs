@@ -44,9 +44,12 @@ use crate::node::NodeBlockFormat;
 use crate::repository::RepositoryContext;
 use crate::state::State;
 use crate::state::StateError;
+use crate::state::block::NODE_NAME_MAX_SIZE;
 use crate::state::block::read_stored_node_block;
 use crate::state::stored_name_table;
 use crate::util::path::RelativePath;
+
+pub mod command;
 
 /// The environment variable that selects [`TreePrefetch`] for a [`plan`] given none.
 const TREE_PREFETCH_ENV: &str = "LORE_TREE_PREFETCH_DEPTH";
@@ -182,7 +185,7 @@ pub async fn plan(tree: Option<TreePrefetch>, recording: Option<&str>) -> Prefet
 
 /// The setting [`TREE_PREFETCH_ENV`] names in this process's environment; the default
 /// ([`TreePrefetch::Blocks`]) where it is unset or names none.
-fn tree_prefetch_from_env() -> TreePrefetch {
+pub(crate) fn tree_prefetch_from_env() -> TreePrefetch {
     let Ok(value) = std::env::var(TREE_PREFETCH_ENV) else {
         return TreePrefetch::default();
     };
@@ -204,30 +207,37 @@ const PREFETCH_FILE_LIMIT: usize = 128 << 20;
 /// every byte at once; `None`, logged, where the file cannot be read or exceeds
 /// [`PREFETCH_FILE_LIMIT`].
 async fn read_recording(source: &str) -> Option<Recording> {
-    let read = async {
-        let file = lore_io::IoDriver::global()
-            .open(source, &lore_io::OpenOptions::new().read(true))
-            .await?;
-        let len = file.metadata().await?.len();
-        match usize::try_from(len) {
-            Ok(len) if len <= PREFETCH_FILE_LIMIT => file.read_exact_at(len, 0).await,
-            _ => Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                format!("{len} bytes exceeds the {PREFETCH_FILE_LIMIT} byte prefetch file limit"),
-            )),
-        }
-    };
-    let bytes = match read.await {
-        Ok(bytes) => bytes,
-        Err(error) => {
+    load_recording(source)
+        .await
+        .inspect_err(|error| {
             lore_warn!(
                 "Prefetch file {source} was not read, nothing is prefetched from it: {error}"
             );
-            return None;
-        }
-    };
+        })
+        .ok()
+}
+
+/// The recording at `source`, taken in one positional read of the whole file, as the parse needs
+/// every byte at once.
+///
+/// # Errors
+///
+/// The read's error where the file cannot be read, and an invalid-input error where it exceeds
+/// [`PREFETCH_FILE_LIMIT`].
+pub async fn load_recording(source: &str) -> std::io::Result<Recording> {
+    let file = lore_io::IoDriver::global()
+        .open(source, &lore_io::OpenOptions::new().read(true))
+        .await?;
+    let len = file.metadata().await?.len();
+    let bytes = match usize::try_from(len) {
+        Ok(len) if len <= PREFETCH_FILE_LIMIT => file.read_exact_at(len, 0).await,
+        _ => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("{len} bytes exceeds the {PREFETCH_FILE_LIMIT} byte prefetch file limit"),
+        )),
+    }?;
     let (paths, blocks) = parse_recording(&bytes);
-    Some(Recording {
+    Ok(Recording {
         source: PathBuf::from(source),
         paths,
         blocks,
@@ -322,8 +332,8 @@ pub async fn warm_blocks(
 /// It reads nothing where `repository` cannot fetch, as a context without a remote or one reading
 /// the remote alone cannot ([`immutable::may_cache`]), or where `stopped` is cancelled at the
 /// start. Once `stopped` is cancelled it compares and starts no more blocks and gives up a connect
-/// in progress, and the fetches in flight leave their name tables unfetched. A warm-up that fails
-/// has its fetches in flight aborted, and one that does not logs what it warmed in one line.
+/// in progress, and the fetches in flight leave their name tables unfetched. A warm-up waits for its
+/// fetches in flight to end, and one that does not fail logs what it warmed in one line.
 #[lore_macro::test_pub]
 pub(crate) fn warm_differing_blocks(
     repository: Arc<RepositoryContext>,
@@ -615,12 +625,14 @@ impl WarmFetch {
         address: Address,
         cache_fragmented: bool,
     ) -> impl Future<Output = immutable::Cached> {
-        immutable::cache_through(
-            self.repository.clone(),
-            self.session.clone(),
-            self.permits.clone(),
-            vec![address],
-            cache_fragmented,
+        futures::FutureExt::map(
+            immutable::cache_through(
+                self.repository.clone(),
+                Some((self.session.clone(), self.permits.clone())),
+                vec![address],
+                cache_fragmented,
+            ),
+            |cached| cached.unwrap_or_else(immutable::Cached::failed),
         )
     }
 }
@@ -666,10 +678,9 @@ impl InFlight {
         }
     }
 
-    /// Ends the fetches in flight, so that no fetch task outlives the warm-up: where `started`
-    /// holds, waits for every one to end and answers it with what every fetch warmed, or the first
-    /// fetch task that failed; where `started` failed, aborts them and waits for their tasks to end
-    /// before answering its error.
+    /// Ends the fetches in flight, so that no fetch task outlives the warm-up: waits for every one
+    /// to end, then answers the error of `started` where it failed, else the first fetch task that
+    /// failed, else `started` with what every fetch warmed.
     ///
     /// Not an `async fn`, which would hold a second copy of its arguments.
     #[allow(clippy::manual_async_fn)]
@@ -678,13 +689,6 @@ impl InFlight {
         started: Result<T, StateError>,
     ) -> impl Future<Output = Result<(T, WarmedBlocks), StateError>> {
         async move {
-            let started = match started {
-                Ok(started) => started,
-                Err(error) => {
-                    self.blocks.shutdown().await;
-                    return Err(error);
-                }
-            };
             let mut failed = None;
             while let Some(done) = self.blocks.join_next().await {
                 match done {
@@ -694,6 +698,7 @@ impl InFlight {
                     }
                 }
             }
+            let started = started?;
             if let Some(error) = failed {
                 Err(error).internal("Block warm-up task failed")?;
             }
@@ -1197,7 +1202,9 @@ fn fetch_block(
                     && !shared.stopped.is_cancelled()
                     && shared.name_tables.lock().insert(name_table)
                 {
-                    let options = immutable::read_options_from_repository(&repository).with_cache();
+                    let options = immutable::read_options_from_repository(&repository)
+                        .with_cache()
+                        .with_max_content_size(NODE_NAME_MAX_SIZE as u64);
                     let address = Address::zero_context_hash(name_table);
                     match immutable::read(repository, address, None, options).await {
                         Ok(_) => PrefetchTracker::add(&tracker.name_tables_fetched, 1),

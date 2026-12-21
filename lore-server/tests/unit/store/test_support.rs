@@ -1,5 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
+// Some of these serve only the tests of the crate's other unit test binary.
+#![allow(dead_code)]
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -243,14 +245,17 @@ impl lore_storage::MutableStore for FailingLoadStore {
     }
 }
 
-/// Holds each load of a gated key, after the first loads it lets through, until the test calls
-/// [`LoadGate::open`]. A held load counts as in flight until it returns or is cancelled, so a test
-/// can see how many loads run at once and whether cancelled loads are released.
+/// Allows the initial loads of a gated key through, then holds subsequent loads until the test
+/// calls [`LoadGate::open`]. A held load counts as in flight until it returns or is cancelled, so a
+/// test can check how many loads run at once and whether cancellation removes them from the
+/// in-flight count. A held load counts as released only if it resumes after the gate opens; a
+/// cancelled load never counts as released.
 pub struct LoadGate {
     gated: std::collections::HashSet<lore_base::types::Hash>,
     passing: std::sync::atomic::AtomicUsize,
     open: tokio::sync::watch::Sender<bool>,
     in_flight: tokio::sync::watch::Sender<usize>,
+    released: tokio::sync::watch::Sender<usize>,
     max_in_flight: std::sync::atomic::AtomicUsize,
 }
 
@@ -263,6 +268,7 @@ impl LoadGate {
             passing: std::sync::atomic::AtomicUsize::new(passing),
             open: tokio::sync::watch::Sender::new(false),
             in_flight: tokio::sync::watch::Sender::new(0),
+            released: tokio::sync::watch::Sender::new(0),
             max_in_flight: Default::default(),
         }
     }
@@ -283,6 +289,16 @@ impl LoadGate {
     /// Waits until the number of gated loads in flight satisfies `predicate`.
     pub async fn wait_for_in_flight(&self, predicate: impl FnMut(&usize) -> bool) {
         self.in_flight
+            .subscribe()
+            .wait_for(predicate)
+            .await
+            .expect("the gate owns the sender");
+    }
+
+    /// Waits until the number of held loads that resumed after the gate opened satisfies
+    /// `predicate`.
+    pub async fn wait_for_released(&self, predicate: impl FnMut(&usize) -> bool) {
+        self.released
             .subscribe()
             .wait_for(predicate)
             .await
@@ -310,6 +326,7 @@ impl LoadGate {
             .wait_for(|open| *open)
             .await
             .expect("the gate owns the sender");
+        self.released.send_modify(|count| *count += 1);
     }
 }
 
@@ -441,11 +458,13 @@ impl lore_storage::MutableStore for GatedLoadStore {
     }
 }
 
-/// An [`ImmutableStore`] that holds each payload read of a gated hash at its [`LoadGate`], while
-/// every other operation delegates to the wrapped store.
+/// An [`ImmutableStore`] that holds each payload read of a gated hash at its [`LoadGate`] and fails
+/// each payload read of a `failing` hash. It delegates every other operation to the wrapped store.
 pub struct GatedGetStore {
     inner: Arc<dyn ImmutableStore>,
     gate: LoadGate,
+    /// Hashes whose payload reads fail after a gated read is held.
+    failing: std::collections::HashSet<lore_base::types::Hash>,
 }
 
 impl GatedGetStore {
@@ -453,9 +472,34 @@ impl GatedGetStore {
         inner: Arc<dyn ImmutableStore>,
         gated: impl IntoIterator<Item = lore_base::types::Hash>,
     ) -> Arc<Self> {
+        Self::failing_after_held(inner, gated, [])
+    }
+
+    /// A store that lets the first `passing` reads of its gated hashes through, and holds the reads
+    /// after them.
+    pub fn passing_first(
+        inner: Arc<dyn ImmutableStore>,
+        gated: impl IntoIterator<Item = lore_base::types::Hash>,
+        passing: usize,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            inner,
+            gate: LoadGate::new(gated, passing),
+            failing: Default::default(),
+        })
+    }
+
+    /// Also fails each payload read of a `failing` hash after a gated read is held, so a test can
+    /// fail one lookup while another is known to be waiting.
+    pub fn failing_after_held(
+        inner: Arc<dyn ImmutableStore>,
+        gated: impl IntoIterator<Item = lore_base::types::Hash>,
+        failing: impl IntoIterator<Item = lore_base::types::Hash>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             inner,
             gate: LoadGate::new(gated, 0),
+            failing: failing.into_iter().collect(),
         })
     }
 }
@@ -503,6 +547,10 @@ impl ImmutableStore for GatedGetStore {
         partition: Partition,
         address: Address,
     ) -> Result<StoreGetData, StoreError> {
+        if self.failing.contains(&address.hash) {
+            self.gate.wait_for_in_flight(|held| *held > 0).await;
+            return Err(StoreError::internal("failed read"));
+        }
         self.gate.pass(address.hash).await;
         self.inner.clone().get(partition, address).await
     }
@@ -702,13 +750,13 @@ impl lore_storage::MutableStore for ListOmittingStore {
         key_type: lore_base::types::KeyType,
         consistency: lore_storage::ReadConsistency,
     ) -> Result<lore_storage::KeyValueStream, StoreError> {
-        let listed: Vec<_> = futures::StreamExt::collect(
+        let listed: Vec<_> = futures::TryStreamExt::try_collect(
             self.inner
                 .clone()
                 .list(partition, key_type, consistency)
                 .await?,
         )
-        .await;
+        .await?;
         let (stream, sender) = lore_storage::KeyValueStream::new();
         for (key, value) in listed {
             if !self.omitted.contains(&key) {
@@ -851,6 +899,40 @@ pub async fn test_store_create() -> Result<
     ),
     StoreError,
 > {
+    stores_create(lore_storage::local::immutable_store::ImmutableStoreSettings::default()).await
+}
+
+/// [`test_store_create`], its immutable store answering every fragment it holds as durably
+/// stored, as a server's store does.
+pub async fn durable_test_store_create() -> Result<
+    (
+        Arc<dyn ImmutableStore>,
+        Arc<dyn lore_storage::MutableStore>,
+        Arc<lore_revision::interface::ExecutionContext>,
+    ),
+    StoreError,
+> {
+    stores_create(
+        lore_storage::local::immutable_store::ImmutableStoreSettings {
+            implicit_durable_stored: true,
+            ..Default::default()
+        },
+    )
+    .await
+}
+
+/// An in-memory immutable store with `settings` and a mutable store over it, and an execution
+/// context.
+async fn stores_create(
+    settings: lore_storage::local::immutable_store::ImmutableStoreSettings,
+) -> Result<
+    (
+        Arc<dyn ImmutableStore>,
+        Arc<dyn lore_storage::MutableStore>,
+        Arc<lore_revision::interface::ExecutionContext>,
+    ),
+    StoreError,
+> {
     let execution =
         lore_server::util::setup_execution("test", String::default(), String::default());
 
@@ -861,7 +943,7 @@ pub async fn test_store_create() -> Result<
                 /* No max capacity, eviction, max size, or compaction */
                 ImmutableStoreCreateOptions::none(),
                 false, /* Do not deserialize buckets */
-                lore_storage::local::immutable_store::ImmutableStoreSettings::default(),
+                settings,
             )
             .await?;
             let mutable: Arc<dyn lore_storage::MutableStore> =
@@ -916,6 +998,33 @@ pub async fn store_branch_metadata(
         .expect("the metadata pointer stores");
     assert_eq!(previous, current, "the metadata pointer swaps");
     hash
+}
+
+/// A leaf of [`lore_storage::test_util::LEAF_SIZE`] bytes that `seed` makes distinct, stored in
+/// `repository` where `store` is set ([`lore_storage::test_util::put_leaf`]).
+pub async fn put_leaf(
+    repository: &lore_revision::repository::RepositoryContext,
+    seed: u64,
+    store: bool,
+) -> lore_storage::Hash {
+    lore_storage::test_util::put_leaf(&repository.immutable_store(), repository.id, seed, store)
+        .await
+}
+
+/// A fragment list of `entries`, each a hash and its offset, declaring `size_content` bytes,
+/// stored in `repository` ([`lore_storage::test_util::put_list`]).
+pub async fn put_list(
+    repository: &lore_revision::repository::RepositoryContext,
+    entries: &[(lore_storage::Hash, u64)],
+    size_content: u64,
+) -> Address {
+    lore_storage::test_util::put_list(
+        &repository.immutable_store(),
+        repository.id,
+        entries,
+        size_content,
+    )
+    .await
 }
 
 /// A [`lore_storage::MutableStore`] in which another writer stores a value of `racing` under the
@@ -1345,4 +1454,114 @@ pub fn server_context(
             lore_revision::state::allow_all_repositories(),
         ),
     )
+}
+
+/// A [`lore_storage::MutableStore`] that simulates a concurrent change. On the first request to
+/// swap a key from `from`, it changes that key from `from` to `to` before attempting the
+/// requested swap. The caller's swap therefore finds the key already changed. Every other
+/// operation delegates to the wrapped store.
+pub struct MovingSwapStore {
+    inner: Arc<dyn lore_storage::MutableStore>,
+    from: lore_base::types::Hash,
+    to: lore_base::types::Hash,
+    moved: std::sync::atomic::AtomicBool,
+}
+
+impl MovingSwapStore {
+    pub fn wrapping(
+        inner: Arc<dyn lore_storage::MutableStore>,
+        from: lore_base::types::Hash,
+        to: lore_base::types::Hash,
+    ) -> Arc<dyn lore_storage::MutableStore> {
+        Arc::new(Self {
+            inner,
+            from,
+            to,
+            moved: std::sync::atomic::AtomicBool::new(false),
+        })
+    }
+}
+
+#[async_trait::async_trait]
+impl lore_storage::MutableStore for MovingSwapStore {
+    /// Joins the claim of the store this one wraps.
+    async fn hold_for_command(
+        self: std::sync::Arc<Self>,
+    ) -> std::result::Result<
+        Option<lore_storage::local::store_lock::StoreGuard>,
+        lore_storage::StoreError,
+    > {
+        lore_storage::MutableStore::hold_for_command(self.inner.clone()).await
+    }
+
+    fn stored_typed_key(
+        &self,
+        key: lore_base::types::Hash,
+        key_type: lore_base::types::KeyType,
+    ) -> lore_base::types::Hash {
+        self.inner.stored_typed_key(key, key_type)
+    }
+
+    /// Joins the claim of the store this one wraps.
+    fn try_join_claim(&self) -> Option<lore_storage::local::store_lock::StoreGuard> {
+        self.inner.try_join_claim()
+    }
+
+    async fn load(
+        self: Arc<Self>,
+        partition: lore_base::types::Partition,
+        key: lore_base::types::Hash,
+        key_type: lore_base::types::KeyType,
+    ) -> Result<lore_base::types::Hash, StoreError> {
+        self.inner.clone().load(partition, key, key_type).await
+    }
+
+    async fn store(
+        self: Arc<Self>,
+        partition: lore_base::types::Partition,
+        key: lore_base::types::Hash,
+        value: lore_base::types::Hash,
+        key_type: lore_base::types::KeyType,
+    ) -> Result<(), StoreError> {
+        self.inner
+            .clone()
+            .store(partition, key, value, key_type)
+            .await
+    }
+
+    async fn compare_and_swap(
+        self: Arc<Self>,
+        partition: lore_base::types::Partition,
+        key: lore_base::types::Hash,
+        expected: lore_base::types::Hash,
+        value: lore_base::types::Hash,
+        key_type: lore_base::types::KeyType,
+    ) -> Result<lore_base::types::Hash, StoreError> {
+        if expected == self.from && !self.moved.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            self.inner
+                .clone()
+                .compare_and_swap(partition, key, self.from, self.to, key_type)
+                .await?;
+        }
+        self.inner
+            .clone()
+            .compare_and_swap(partition, key, expected, value, key_type)
+            .await
+    }
+
+    async fn list(
+        self: Arc<Self>,
+        partition: lore_base::types::Partition,
+        key_type: lore_base::types::KeyType,
+        consistency: lore_storage::ReadConsistency,
+    ) -> Result<lore_storage::KeyValueStream, StoreError> {
+        self.inner
+            .clone()
+            .list(partition, key_type, consistency)
+            .await
+    }
+
+    async fn flush(self: Arc<Self>, options: FlushOptions) -> Result<(), StoreError> {
+        self.inner.clone().flush(options).await
+    }
 }

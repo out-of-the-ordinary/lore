@@ -634,17 +634,30 @@ macro_rules! lore_spawn_blocking {
     }};
 }
 
-/// Drains a set of tasks to completion and collect the first encountered error.
+/// Drains a set of tasks to completion and answers the first error to end, if any. Given a
+/// closure as a third argument, hands it the value of each task that succeeds. The error is boxed
+/// while the drain goes on, as it is rare and would otherwise enlarge the state the caller's
+/// future holds during the drain.
 #[macro_export]
 macro_rules! lore_drain_tasks {
-    ($tasks:expr, $join_err:expr) => {{
+    ($tasks:expr, $join_err:expr) => {
+        $crate::lore_drain_tasks!($tasks, $join_err, |_| {})
+    };
+    ($tasks:expr, $join_err:expr, $on_value:expr) => {{
         {
-            let mut __failure = None;
+            #[allow(unused_mut)]
+            let mut __on_value = $on_value;
+            let mut __failure: Option<Box<_>> = None;
             while let Some(__res) = $tasks.join_next().await {
-                __failure = __failure.or(__res.map_err(|_| $join_err).flatten().err());
+                match __res.map_err(|_| $join_err).flatten() {
+                    Ok(__value) => __on_value(__value),
+                    Err(e) => {
+                        __failure.get_or_insert_with(|| Box::new(e));
+                    }
+                }
             }
             match __failure {
-                Some(e) => Err(e),
+                Some(e) => Err(*e),
                 None => Ok(()),
             }
         }
@@ -1606,6 +1619,28 @@ pub async fn runtime_flush_guarded() {
         };
         while tasks.join_next().await.is_some() {}
     }
+}
+
+/// Awaits all guarded tasks to completion, as [`runtime_flush_guarded`] does, unless the call the
+/// current task serves is cancelled first. At a cancel the tasks it has not joined go back to the
+/// guarded set in one guarded task that joins them, so they run to their end, and shutdown and a
+/// later flush wait for them.
+///
+/// # Errors
+///
+/// `Cancelled` at a cancel.
+pub async fn runtime_flush_guarded_unless_cancelled() -> Result<(), crate::error::Cancelled> {
+    let Some(guarded) = RUNTIME_GUARD.get() else {
+        return Ok(());
+    };
+    let mut tasks = std::mem::take(&mut *guarded.lock());
+    let joined =
+        crate::cancellation::unless_cancelled(async { while tasks.join_next().await.is_some() {} })
+            .await;
+    if joined.is_err() && !tasks.is_empty() {
+        runtime_spawn_guarded(async move { while tasks.join_next().await.is_some() {} });
+    }
+    joined
 }
 
 /// Drives `future` to completion from a synchronous caller, wherever that caller

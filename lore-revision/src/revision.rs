@@ -21,10 +21,10 @@ use std::collections::HashSet;
 use std::str::FromStr;
 use std::sync::Arc;
 
+use lore_base::error::Cancelled;
 use lore_base::lore_spawn;
 use lore_error_set::prelude::*;
 use lore_storage::options::ReadOptions;
-use lore_transport::RevisionListIdentifier;
 use serde::Serialize;
 use smallvec::SmallVec;
 use tokio::join;
@@ -41,6 +41,7 @@ use crate::errors::Oversized;
 use crate::errors::RevisionNotFound;
 use crate::errors::absent_unless;
 use crate::errors::absent_unless_refused;
+use crate::errors::slowed_or_cancelled;
 use crate::event;
 use crate::filter::Filter;
 use crate::filter::FilterMode;
@@ -51,6 +52,7 @@ use crate::lore_debug;
 use crate::lore_warn;
 use crate::metadata;
 use crate::metadata::Metadata;
+use crate::metadata::MetadataError;
 use crate::node::INVALID_NODE;
 use crate::node::Node;
 use crate::node::NodeDelta;
@@ -272,23 +274,25 @@ pub struct Diff3Summary {
 /// revision list leaves the states of a segment in the local store without the metadata they
 /// name, so a revision read out of that cache offline has nothing to take those fields from,
 /// which is ordinary rather than damage.
-pub(crate) async fn reported_metadata(
-    repository: Arc<RepositoryContext>,
+///
+/// `read` reads the blob, and is not polled for a zero hash. Not an `async fn`, which would hold
+/// `read` twice: the answer is `read` with its output mapped.
+pub(crate) fn reported_metadata(
     metadata_hash: Hash,
-) -> Option<Metadata> {
-    if metadata_hash.is_zero() {
-        return None;
-    }
-
-    match Metadata::deserialize(repository, metadata_hash).await {
-        Ok(metadata) => Some(metadata),
-        Err(err) => {
-            lore_warn!(
-                "Reporting revision without branch, date and message, metadata {metadata_hash} could not be read: {err}"
-            );
-            None
-        }
-    }
+    read: impl Future<Output = Result<Metadata, MetadataError>>,
+) -> impl Future<Output = Option<Metadata>> {
+    futures::FutureExt::map(
+        futures::future::OptionFuture::from((!metadata_hash.is_zero()).then_some(read)),
+        move |read| match read? {
+            Ok(metadata) => Some(metadata),
+            Err(err) => {
+                lore_warn!(
+                    "Reporting revision without branch, date and message, metadata {metadata_hash} could not be read: {err}"
+                );
+                None
+            }
+        },
+    )
 }
 
 /// A filter whose view scopes target's walk to what `source_changes` touch:
@@ -297,7 +301,10 @@ pub(crate) async fn reported_metadata(
 /// [`FilterInstance::add_path_inclusion`](crate::filter::FilterInstance::add_path_inclusion).
 /// Were the blanket exclusion refused, the filter would be empty, and target's
 /// walk would run unscoped and without the repository's view and ignore rules.
-fn filter_from_source_changes(source_changes: &[NodeChange]) -> Filter {
+///
+/// A change below a link is left out: the linked repository merges on its own, and the
+/// conflicts of this diff can only spell nodes of `repository`.
+fn filter_from_source_changes(source_changes: &[NodeChange], repository: RepositoryId) -> Filter {
     let mut filter = match Filter::excluding_all_from_view() {
         Ok(filter) => filter,
         Err(err) => {
@@ -305,7 +312,10 @@ fn filter_from_source_changes(source_changes: &[NodeChange]) -> Filter {
             return Filter::default();
         }
     };
-    for change in source_changes {
+    for change in source_changes
+        .iter()
+        .filter(|change| change.resolved_side().mapping.repository.id == repository)
+    {
         filter.view.add_path_inclusion(change.path());
         if let Some(from_path) = change.move_source() {
             filter.view.add_path_inclusion(from_path);
@@ -406,11 +416,24 @@ pub enum LinkSettlement {
     /// only changed files, is a [`CarriedFolder`] rather than a conflict at the mount, as a branch
     /// merge of the repository the working tree holds carries such changes into the link.
     CarryingFolders,
+    /// [`Self::Tree`], for a diff that is shown rather than applied: every link whose node either
+    /// side changes is reported at its mount, whether or not the walk descends into it, and two
+    /// sides that each remount a link to another node of one pin conflict, where [`Self::Tree`]
+    /// leaves them to the link merge.
+    Display,
 }
 
 impl LinkSettlement {
     fn settles_rows(self) -> bool {
-        self != Self::Tree
+        matches!(self, Self::Rows | Self::CarryingFolders)
+    }
+
+    fn walk_flags(self) -> state::DiffFlags {
+        if self == Self::Display {
+            state::DiffFlags::NotesLinkNodes
+        } else {
+            state::DiffFlags::empty()
+        }
     }
 }
 
@@ -500,13 +523,14 @@ pub async fn diff3_with_source_cap(
         ))
     });
     let mut source_walk = state::ChangeStream::spawn(async move |changes| {
-        state::diff(
+        state::diff_flagged(
             source_walker_repo.clone(),
             source_walker_state_base,
             source_walker_repo,
             source_walker_state_source,
             source_walker_path,
             source_walker_graft,
+            link_settlement.walk_flags(),
             &changes,
             FilterMode::View,
         )
@@ -548,7 +572,7 @@ pub async fn diff3_with_source_cap(
     let mut conflicting_mounts: Vec<RelativePath> = Vec::new();
 
     let target_filter = if source_changes.len() < SOURCE_FILTER_THRESHOLD {
-        Arc::new(filter_from_source_changes(&source_changes))
+        Arc::new(filter_from_source_changes(&source_changes, repository.id))
     } else {
         repository.filter.clone()
     };
@@ -564,7 +588,7 @@ pub async fn diff3_with_source_cap(
     let walker_path = path.clone();
     let walker_state_target = state_target.clone();
     let target_walk = state::ChangeStream::spawn(async move |changes| {
-        state::diff(
+        state::diff_flagged(
             walker_repo.clone(),
             walker_state_base,
             walker_repo,
@@ -572,6 +596,7 @@ pub async fn diff3_with_source_cap(
             walker_path,
             // Adoption is a source-side decision.
             None,
+            link_settlement.walk_flags(),
             &changes,
             FilterMode::View,
         )
@@ -625,6 +650,7 @@ pub async fn diff3_with_source_cap(
             &mut joined_conflicts,
             (&repository, &state_target),
             include_same,
+            link_settlement,
         )
         .await?;
         let target_replacements = sorted_replacements(target_replacements);
@@ -955,9 +981,8 @@ fn stands_unwalked(
     merges: MergesAcross,
 ) -> bool {
     merges == MergesAcross::NoneAboveBase
-        && [&source.from, &source.to, &target.from, &target.to]
-            .iter()
-            .all(|side| side.mapping.repository.id == repository)
+        && source.belongs_to(repository)
+        && target.belongs_to(repository)
 }
 
 #[lore_macro::test_pub]
@@ -1404,14 +1429,33 @@ fn edits(change: &NodeChange) -> bool {
 }
 
 /// Whether the two sides' changes of one file or link both change what it holds, a file's content
-/// or a link's pin, and leave it different.
-fn edits_both(source: &NodeChange, target: &NodeChange) -> bool {
+/// or a link's pin, and leave it different, or both change what a link mounts and leave it at one
+/// pin that [`settle_links_at_one_pin`] finds in conflict.
+async fn edits_both(
+    source: &NodeChange,
+    target: &NodeChange,
+    link_settlement: LinkSettlement,
+) -> Result<bool, StateError> {
+    if let Some(settled) = settle_links_at_one_pin(source, target, link_settlement).await? {
+        return Ok(matches!(settled, AtPath::Conflict)
+            && tokio::try_join!(remounts(source), remounts(target))? == (true, true));
+    }
     let holds = NodeFlags::File | NodeFlags::Link;
-    source.to.flags.intersects(holds)
+    Ok(source.to.flags.intersects(holds)
         && target.to.flags.intersects(holds)
         && edits(source)
         && edits(target)
-        && source.to.address.hash != target.to.address.hash
+        && source.to.address.hash != target.to.address.hash)
+}
+
+/// Whether `change` leaves a link mounting other than what it left: another pin, or another node
+/// of one pin.
+async fn remounts(change: &NodeChange) -> Result<bool, StateError> {
+    if !change.from.is_link() || change.from.address != change.to.address {
+        return Ok(true);
+    }
+    let (from, to) = tokio::try_join!(change.from.get_node(), change.to.get_node())?;
+    Ok(!from.mounts_same_source(&to))
 }
 
 /// The target's mounts, `target_mounts`, that win against the source's changes below them: those
@@ -1583,23 +1627,32 @@ fn mode_against_target(source: &NodeChange, target: &NodeChange) -> (Option<u16>
 
 /// What is left to apply of the source's move where the target made the same move: the source's
 /// edit, as a change of the node where the target holds it, standing where the source's change
-/// stands, with the mode the merge gives it. `None` where the source left the node as it
-/// was or as the target holds it, or moved a directory, unless `include_same` asks for the changes
-/// the two sides make alike.
-fn onto_target_move(
+/// stands, with the mode the merge gives it. A remount of a link to another node of the pin the
+/// target leaves it at is an edit where [`settle_links_at_one_pin`] finds the two in conflict.
+/// `None` where the source left the node as it was or as the target holds it, or moved a
+/// directory, unless `include_same` asks for the changes the two sides make alike.
+async fn onto_target_move(
     source: &NodeChange,
     target: &NodeChange,
     include_same: bool,
-) -> Option<NodeChange> {
-    let edited = edits(source) && source.to.address.hash != target.to.address.hash;
+    link_settlement: LinkSettlement,
+) -> Result<Option<NodeChange>, StateError> {
+    let edited = if edits(source) && source.to.address.hash != target.to.address.hash {
+        true
+    } else {
+        matches!(
+            settle_links_at_one_pin(source, target, link_settlement).await?,
+            Some(AtPath::Conflict)
+        ) && remounts(source).await?
+    };
     let (mode, mode_differs) = mode_against_target(source, target);
     if !edited && !mode_differs && !include_same {
-        return None;
+        return Ok(None);
     }
     let mut change = source.clone();
     change.action = FileAction::Keep;
     onto_target_node(&mut change, target, source.path(), !edited, mode);
-    Some(change)
+    Ok(Some(change))
 }
 
 /// What becomes of the source's change of a path where the target's change stands at the same
@@ -1618,8 +1671,8 @@ enum AtPath {
 /// Settles `source` with `target`, the target's change at the path `source` stands at. A change
 /// that only replaces a file's ID ([`is_file_id_only_churn`]) gives way. A change of a file's
 /// mode alone gives the mode to the file the other side's change leaves, and gives way to
-/// a delete or a replacement of the file. Two changes of a link that leave it at one pin give way
-/// to the target's, which leaves what each mounts to a link merge where one runs. Any other pair
+/// a delete or a replacement of the file. Two changes that leave a link at one pin settle as
+/// [`settle_links_at_one_pin`] settles them. Any other pair
 /// conflicts where [`is_conflict`] says so, and leaves the file the mode [`change::merged_mode`]
 /// gives it, on the target's node where the two leave one content, so the realize finds the file
 /// holding it. A pair that leaves the path alike lets the source's change stand only for
@@ -1628,11 +1681,13 @@ async fn settle_at_path(
     source: &NodeChange,
     target: &NodeChange,
     include_same: bool,
+    link_settlement: LinkSettlement,
 ) -> Result<AtPath, StateError> {
-    if is_file_id_only_churn(source)
-        || (source.to.is_link() && target.to.is_link() && source.to.address == target.to.address)
-    {
+    if is_file_id_only_churn(source) {
         return Ok(AtPath::GivesWay);
+    }
+    if let Some(settled) = settle_links_at_one_pin(source, target, link_settlement).await? {
+        return Ok(settled);
     }
     let (mode, mode_differs) = mode_against_target(source, target);
     if changes_mode_alone(source) {
@@ -1660,6 +1715,28 @@ async fn settle_at_path(
     Ok(AtPath::Stands(change))
 }
 
+/// Settles `source` and `target` where each leaves a link at one pin. The source's gives way where
+/// the two mount one source, and in any diff but a display, which leaves what each mounts to a
+/// link merge where one runs. The two conflict otherwise. `None` for any other pair.
+async fn settle_links_at_one_pin(
+    source: &NodeChange,
+    target: &NodeChange,
+    link_settlement: LinkSettlement,
+) -> Result<Option<AtPath>, StateError> {
+    if !(source.to.is_link() && target.to.is_link() && source.to.address == target.to.address) {
+        return Ok(None);
+    }
+    if link_settlement != LinkSettlement::Display {
+        return Ok(Some(AtPath::GivesWay));
+    }
+    let (source_node, target_node) = tokio::try_join!(source.to.get_node(), target.to.get_node())?;
+    Ok(Some(if source_node.mounts_same_source(&target_node) {
+        AtPath::GivesWay
+    } else {
+        AtPath::Conflict
+    }))
+}
+
 /// Whether `change` changes its node where it stands, at another path than the node stood at only
 /// because a rename of a directory above the node changed the path, rather than moving the node.
 fn is_carried(change: &NodeChange) -> bool {
@@ -1672,24 +1749,25 @@ fn is_carried(change: &NodeChange) -> bool {
 /// against a source change of its mode alone and conflicts with any other. An edit of a
 /// file the source edits too conflicts, and a source change that leaves the content as it was takes
 /// the target's. The file takes the mode [`change::merged_mode`] gives it.
-fn settle_with_target_change(
+async fn settle_with_target_change(
     source: &mut NodeChange,
     target: &NodeChange,
     conflicts: &mut Vec<(NodeChange, NodeChange)>,
-) -> Settled {
+    link_settlement: LinkSettlement,
+) -> Result<Settled, StateError> {
     if is_file_id_only_churn(source) {
-        return Settled::GivesWay;
+        return Ok(Settled::GivesWay);
     }
     if target.action == FileAction::Delete || replaces(target) {
         if changes_mode_alone(source) {
-            return Settled::GivesWay;
+            return Ok(Settled::GivesWay);
         }
         push_conflict(conflicts, source.clone(), target.clone());
-        return Settled::Conflict;
+        return Ok(Settled::Conflict);
     }
-    if edits_both(source, target) {
+    if edits_both(source, target, link_settlement).await? {
         push_conflict(conflicts, source.clone(), target.clone());
-        return Settled::Conflict;
+        return Ok(Settled::Conflict);
     }
     let mode = change::merged_mode(source, target);
     if source.from.address.hash == source.to.address.hash {
@@ -1698,7 +1776,7 @@ fn settle_with_target_change(
     } else if let Some(mode) = mode {
         source.to.mode = mode;
     }
-    Settled::Stands
+    Ok(Settled::Stands)
 }
 
 /// Whether `change` renames a directory only in case.
@@ -2108,11 +2186,18 @@ impl Joined {
         self.source_consumed[index] = true;
         let source_change = &source_changes[index];
         if moves_alike(source_change, &target_change) {
-            if edits_both(source_change, &target_change) {
+            if edits_both(source_change, &target_change, self.link_settlement).await? {
                 push_conflict(&mut self.conflicts, source_change.clone(), target_change);
                 return Ok(());
             }
-            if let Some(change) = onto_target_move(source_change, &target_change, include_same) {
+            if let Some(change) = onto_target_move(
+                source_change,
+                &target_change,
+                include_same,
+                self.link_settlement,
+            )
+            .await?
+            {
                 self.changes.push(change);
             }
             if renames_directory(&target_change) {
@@ -2123,7 +2208,14 @@ impl Joined {
         {
             // The link's row settles what differs between the two.
         } else {
-            match settle_at_path(source_change, &target_change, include_same).await? {
+            match settle_at_path(
+                source_change,
+                &target_change,
+                include_same,
+                self.link_settlement,
+            )
+            .await?
+            {
                 AtPath::Conflict => {
                     push_conflict(&mut self.conflicts, source_change.clone(), target_change);
                 }
@@ -2154,11 +2246,12 @@ async fn settle_moved(
     index: usize,
     target: &NodeChange,
     include_same: bool,
+    link_settlement: LinkSettlement,
 ) -> Result<(), StateError> {
     if source_gone[index] || holds_node(target, &sources[index]) {
         return Ok(());
     }
-    match settle_at_path(&sources[index], target, include_same).await? {
+    match settle_at_path(&sources[index], target, include_same, link_settlement).await? {
         AtPath::Conflict => {
             push_conflict(conflicts, sources[index].clone(), target.clone());
             source_gone[index] = true;
@@ -2200,6 +2293,7 @@ async fn settle_moved(
 /// `target` is the target revision's tree and its repository, in which
 /// [`MovePairing::take_directory_deletes_from_target`] looks up the node of each directory delete
 /// it takes from the target.
+#[allow(clippy::too_many_arguments)]
 async fn pair_moved_nodes(
     sources: &mut Vec<NodeChange>,
     targets: &mut Vec<NodeChange>,
@@ -2208,6 +2302,7 @@ async fn pair_moved_nodes(
     conflicts: &mut Vec<(NodeChange, NodeChange)>,
     target: (&Arc<RepositoryContext>, &Arc<State>),
     include_same: bool,
+    link_settlement: LinkSettlement,
 ) -> Result<(), StateError> {
     if target_moves.is_empty()
         && renamed_alike.is_empty()
@@ -2224,10 +2319,11 @@ async fn pair_moved_nodes(
         renamed_alike,
         conflicts,
         include_same,
+        link_settlement,
     );
-    pairing.pair_source_moves();
+    pairing.pair_source_moves().await?;
     pairing.carry_target_changes().await?;
-    let mut retargeted = pairing.pair_target_moves();
+    let mut retargeted = pairing.pair_target_moves().await?;
     pairing.take_directory_deletes_from_target(target).await?;
     pairing.follow_target_directory_moves(&mut retargeted);
     pairing.check_retargeted(retargeted).await?;
@@ -2248,6 +2344,7 @@ struct MovePairing<'a> {
     target_gone: Vec<bool>,
     target_move_paired: Vec<bool>,
     include_same: bool,
+    link_settlement: LinkSettlement,
     renames: Option<Box<DirectoryRenames>>,
 }
 
@@ -2259,6 +2356,7 @@ impl<'a> MovePairing<'a> {
         renamed_alike: Vec<NodeChange>,
         conflicts: &'a mut Vec<(NodeChange, NodeChange)>,
         include_same: bool,
+        link_settlement: LinkSettlement,
     ) -> Self {
         change::sort_by_path(sources);
         change::sort_by_path(targets);
@@ -2274,6 +2372,7 @@ impl<'a> MovePairing<'a> {
             target_moves,
             conflicts,
             include_same,
+            link_settlement,
         }
     }
 
@@ -2322,7 +2421,7 @@ impl<'a> MovePairing<'a> {
     ///   join settles it.
     /// - A source change a rename carried, against a target move, is left to
     ///   [`Self::pair_target_moves`].
-    fn pair_source_moves(&mut self) {
+    async fn pair_source_moves(&mut self) -> Result<(), StateError> {
         for index in 0..self.sources.len() {
             let from = relocation_source(&self.sources[index]);
             if from.is_empty() {
@@ -2343,10 +2442,16 @@ impl<'a> MovePairing<'a> {
                         Settled::Conflict
                     } else {
                         let target = &self.target_moves[other];
-                        settle_with_target_change(&mut self.sources[index], target, self.conflicts)
+                        settle_with_target_change(
+                            &mut self.sources[index],
+                            target,
+                            self.conflicts,
+                            self.link_settlement,
+                        )
+                        .await?
                     }
                 } else if moves_to_one_place(source, target) {
-                    self.settle_same_move(index, other)
+                    self.settle_same_move(index, other).await?
                 } else {
                     push_conflict(self.conflicts, source.clone(), target.clone());
                     if let Some(renames) = self.renames.as_deref_mut() {
@@ -2360,7 +2465,9 @@ impl<'a> MovePairing<'a> {
                     &mut self.sources[index],
                     &self.targets[other],
                     self.conflicts,
+                    self.link_settlement,
                 )
+                .await?
             } else {
                 Settled::Stands
             };
@@ -2371,6 +2478,7 @@ impl<'a> MovePairing<'a> {
                 renames.mark_source_conflict(self.sources, index);
             }
         }
+        Ok(())
     }
 
     /// Settles the source's change at `index` with the target's move at `other`, which put one node
@@ -2378,21 +2486,26 @@ impl<'a> MovePairing<'a> {
     /// conflict where both edit the file, and otherwise what is left of the source's change is what
     /// [`onto_target_move`] leaves, standing where the source's change stands, so the source's
     /// changes keep their order by path, and the target's move's other half is taken up.
-    fn settle_same_move(&mut self, index: usize, other: usize) -> Settled {
+    async fn settle_same_move(
+        &mut self,
+        index: usize,
+        other: usize,
+    ) -> Result<Settled, StateError> {
         let (source, target) = (&self.sources[index], &self.target_moves[other]);
-        if edits_both(source, target) {
+        if edits_both(source, target, self.link_settlement).await? {
             push_conflict(self.conflicts, source.clone(), target.clone());
-            return Settled::Conflict;
+            return Ok(Settled::Conflict);
         }
-        let left = onto_target_move(source, target, self.include_same);
+        let left =
+            onto_target_move(source, target, self.include_same, self.link_settlement).await?;
         self.take_move_half(other);
-        match left {
+        Ok(match left {
             Some(change) => {
                 self.sources[index] = change;
                 Settled::Stands
             }
             None => Settled::GivesWay,
-        }
+        })
     }
 
     /// Takes up the target's change where the target's move at `index` put its node, the move's
@@ -2435,6 +2548,7 @@ impl<'a> MovePairing<'a> {
                     at,
                     &target,
                     self.include_same,
+                    self.link_settlement,
                 )
                 .await?;
             }
@@ -2487,9 +2601,9 @@ impl<'a> MovePairing<'a> {
     ///   gives the file. The target's change where the move put the node, the move's other half,
     ///   goes with the change that follows.
     /// - Any other source change gives way to the move.
-    fn pair_target_moves(&mut self) -> Vec<usize> {
+    async fn pair_target_moves(&mut self) -> Result<Vec<usize>, StateError> {
         if self.target_moves.is_empty() {
-            return Vec::new();
+            return Ok(Vec::new());
         }
         let carried = relocated_indices(self.sources, is_carried);
         let mut followed = Vec::new();
@@ -2527,7 +2641,7 @@ impl<'a> MovePairing<'a> {
                 let below = indices_below(self.sources, self.sources[other].path().as_str());
                 self.source_gone[other] = true;
                 self.source_gone[below].fill(true);
-            } else if replaces(source) || edits_both(source, target) {
+            } else if replaces(source) || edits_both(source, target, self.link_settlement).await? {
                 push_conflict(self.conflicts, source.clone(), target.clone());
                 self.source_gone[other] = true;
             } else if self.include_same
@@ -2545,7 +2659,7 @@ impl<'a> MovePairing<'a> {
                 self.source_gone[other] = true;
             }
         }
-        followed
+        Ok(followed
             .into_iter()
             .map(|(other, index, destination)| {
                 let target = &self.target_moves[index];
@@ -2558,7 +2672,7 @@ impl<'a> MovePairing<'a> {
                 self.take_move_half(index);
                 other
             })
-            .collect()
+            .collect())
     }
 
     /// Where the source change at `other` follows the target move at `index` to: the move's
@@ -2709,6 +2823,7 @@ impl<'a> MovePairing<'a> {
                 index,
                 &self.targets[other],
                 self.include_same,
+                self.link_settlement,
             )
             .await?;
         }
@@ -2981,6 +3096,7 @@ async fn drop_kept_file_ids(changes: &mut Vec<NodeChange>) -> Result<(), StateEr
 
 /// For each of the `count` changes `change_at` gives, whether it changes a file's ID alone and the
 /// revision that last changed the side's file is in the history of the revision it starts from.
+#[lore_macro::test_pub]
 async fn kept_file_ids<'a>(
     count: usize,
     change_at: impl Fn(usize) -> &'a NodeChange,
@@ -2995,7 +3111,9 @@ async fn kept_file_ids<'a>(
     let mut changed = ChangedNodes::default();
     let mut resident = ResidentBlock::default();
     let mut unreadable = 0usize;
+    let cancellation = CancellationCheck::current();
     for index in churn {
+        cancellation.check()?;
         let change = change_at(index);
         let side = &change.to.mapping;
         let changed_here = changed.of(side).await?.is_some();
@@ -3021,7 +3139,11 @@ async fn kept_file_ids<'a>(
         {
             found
         } else {
-            bases.push(BaseHistory::new(base.repository.clone(), &base.state));
+            bases.push(BaseHistory::new(
+                base.repository.clone(),
+                &base.state,
+                cancellation.clone(),
+            ));
             bases.len() - 1
         };
         let key = (base.state.revision(), revision);
@@ -3227,8 +3349,11 @@ async fn held_names(
 
 /// The history of a 3-way diff's base, walked through both parents as far as [`Self::holds`] asks
 /// and kept across the diff's questions, unlike [`branch::search_common_ancestor_from_merges`].
+#[lore_macro::test_pub]
 struct BaseHistory {
     repository: Arc<RepositoryContext>,
+    /// The cancellation of the call the diff serves.
+    cancellation: CancellationCheck,
     revision: Hash,
     number: u64,
     reached: HashSet<Hash>,
@@ -3236,11 +3361,17 @@ struct BaseHistory {
 }
 
 impl BaseHistory {
-    fn new(repository: Arc<RepositoryContext>, state_base: &State) -> Self {
+    #[lore_macro::test_pub]
+    fn new(
+        repository: Arc<RepositoryContext>,
+        state_base: &State,
+        cancellation: CancellationCheck,
+    ) -> Self {
         let revision = state_base.revision();
         let number = state_base.revision_number();
         BaseHistory {
             repository,
+            cancellation,
             revision,
             number,
             reached: HashSet::from([revision]),
@@ -3254,6 +3385,7 @@ impl BaseHistory {
 
     /// Whether `revision` is the base or reached from it through either parent. A revision numbers
     /// one above its higher parent: the walk stops once none left to read numbers above `revision`.
+    #[lore_macro::test_pub]
     async fn holds(&mut self, revision: Hash) -> Result<bool, StateError> {
         if self.reached.contains(&revision) {
             return Ok(true);
@@ -3263,6 +3395,7 @@ impl BaseHistory {
             return Ok(false);
         }
         loop {
+            self.cancellation.check()?;
             let Some(&(above, _, _)) = self.unread_parents.peek() else {
                 return Ok(false);
             };
@@ -3560,31 +3693,24 @@ pub enum ResolveSearchLocation {
 ///
 /// `backup_source` is a latest another source has already produced. A usable one
 /// means the resolution can still succeed without this result, so every failure
-/// here becomes `Ok(None)` and the caller falls through to that source. With no
-/// usable `backup_source` this result is the last one that can answer, and a
-/// failure `propagate` selects has to reach the caller rather than arrive as a
-/// missing revision.
+/// here but a cancel becomes `Ok(None)` and the caller falls through to that
+/// source. With no usable `backup_source` this result is the last one that can
+/// answer, and a failure `propagate` selects has to reach the caller rather than
+/// arrive as a missing revision.
 ///
 /// A zero `backup_source` counts as none, leaving this result as the sole
 /// answer.
 #[track_caller]
-fn absent_unless_sole_source<T, Source: ErrorSet>(
+fn absent_unless_sole_source<T, Source: ErrorSet + FfiError>(
     result: Result<T, Source>,
     backup_source: Option<Hash>,
     propagate: impl FnOnce(&Source) -> bool,
     context: &str,
 ) -> Result<Option<T>, StateError> {
     if backup_source.is_some_and(|hash| !hash.is_zero()) {
-        return Ok(result.ok());
+        return absent_unless(result, |err| err.ffi_code() == Cancelled::FFI_CODE, context);
     }
     absent_unless(result, propagate, context)
-}
-
-/// Whether a failed search by number has to reach the caller rather than read as a missing
-/// revision: a throttled search would answer differently on retry, and a cancelled one is not
-/// wanted at all.
-fn stops_resolution(err: &find::FindError) -> bool {
-    err.is_slow_down() || err.is_cancelled()
 }
 
 /// A revision resolved from a specifier, with the branch it is taken on.
@@ -3617,7 +3743,7 @@ async fn recorded_branch(
 /// share. Naming a branch is what picks that revision's other side, and it is
 /// answered from the branch's own metadata, so it is taken first and costs no
 /// read of the revision.
-async fn resolved_branch(
+pub(crate) async fn resolved_branch(
     repository: Arc<RepositoryContext>,
     revision: Hash,
     named: Option<(BranchId, Hash)>,
@@ -3760,7 +3886,7 @@ fn branch_target(suffix: &str, original_input: &str) -> Result<BranchTarget, Sta
 /// The latests a lookup on `branch` can anchor on, as `(remote, local)`.
 ///
 /// A remote that is throttled or can't be reached answers no latest, which the local latest covers.
-/// A remote that refuses the caller fails the lookup.
+/// A remote that refuses the caller fails the lookup, and so does a cancel of the call.
 async fn branch_latests(
     repository: Arc<RepositoryContext>,
     branch: BranchId,
@@ -3769,7 +3895,7 @@ async fn branch_latests(
 ) -> Result<(Option<Hash>, Option<Hash>), StateError> {
     let remote_latest = if should_search_remote
         && let Some(remote) = absent_unless_refused::<_, _, StateError>(
-            repository.remote().await,
+            repository.remote_unless_cancelled().await,
             "connecting to the remote",
         )? {
         absent_unless_refused::<_, _, StateError>(
@@ -3786,7 +3912,7 @@ async fn branch_latests(
         absent_unless_sole_source(
             branch::load_latest(repository.clone(), branch).await,
             remote_latest,
-            branch::BranchError::is_slow_down,
+            slowed_or_cancelled,
             "loading branch latest",
         )?
     } else {
@@ -3801,7 +3927,8 @@ async fn branch_latests(
 /// The two sides only disagree between syncs. A remote that is ahead and
 /// convergent has revisions this instance has not seen yet and answers for
 /// both; anything else keeps the local one, which is the revision the working
-/// tree was realized against.
+/// tree was realized against, also where the two can't be compared. A cancelled
+/// comparison fails the lookup.
 async fn branch_latest(
     repository: Arc<RepositoryContext>,
     branch: BranchId,
@@ -3843,6 +3970,11 @@ async fn branch_latest(
                         local
                     }
                 }
+                Err(err) if err.is_cancelled() => {
+                    return Err(err).forward_any::<StateError>(
+                        "finding the branch point of the local and remote latest",
+                    );
+                }
                 Err(err) => {
                     lore_debug!(
                         "Failed to find branch point between local {local} and remote {remote}, falling back to local: {err}"
@@ -3861,10 +3993,9 @@ async fn branch_latest(
 /// has no such revision.
 ///
 /// The remote answers from its revision list where it can, since that costs one
-/// request against a walk of every revision in between. The number the list
-/// labels an item with picks it, and the item's state, which its signature fixes,
-/// confirms it, as [`find::verified_state`] reads it. Where no item is picked or
-/// confirmed, whichever latest the list did not answer from anchors that walk.
+/// request against a walk of every revision in between, as [`find::listed_number`]
+/// reads it. A refusal of the caller there fails the resolution. Where the list
+/// does not answer, the remote latest and then the local latest anchor that walk.
 ///
 /// Numbering starts at one, so zero names no revision and is refused before any
 /// lookup rather than after walking the whole history to find nothing.
@@ -3891,40 +4022,11 @@ async fn resolve_revision_number(
     let mut revision = Hash::default();
 
     if should_search_remote
-        && let Some(connection) = absent_unless_refused::<_, _, StateError>(
-            repository.remote().await,
-            "connecting to the remote",
-        )?
-        && let Some(revision_service) = absent_unless_refused::<_, _, StateError>(
-            connection.revision(repository.id).await,
-            "connecting to the remote revision service",
-        )?
-        && let Some(response) = absent_unless_refused::<_, _, StateError>(
-            revision_service
-                .revision_list(
-                    RevisionListIdentifier {
-                        branch,
-                        number: revision_number,
-                    }
-                    .into(),
-                )
-                .await,
-            "listing the remote revisions",
-        )?
+        && let Some(listed) = find::listed_number(&repository, branch, revision_number)
+            .await
+            .forward::<StateError>("asking the remote for the revision by number")?
     {
-        // A page the remote serves from a cached segment holds the number at any
-        // position, not first.
-        if let Some(item) = response
-            .items
-            .iter()
-            .find(|item| item.number == revision_number)
-            && find::verified_state(item)
-                .is_some_and(|state| state.revision_number == revision_number)
-        {
-            revision = item.signature;
-            lore_debug!("response revision {}", revision);
-        }
-        find::cache_revision_list_states(repository.clone(), &response.items).await;
+        revision = listed;
     }
 
     if revision.is_zero()
@@ -3936,7 +4038,7 @@ async fn resolve_revision_number(
         let found = absent_unless_sole_source(
             find::revision_by_number(repository.clone(), branch, head, revision_number).await,
             local_latest,
-            stops_resolution,
+            slowed_or_cancelled,
             "finding revision by number",
         )?;
         if let Some(found_revision) = found {
@@ -3947,7 +4049,7 @@ async fn resolve_revision_number(
         && let Some(head) = local_latest
         && let Some(found_revision) = absent_unless::<_, _, StateError>(
             find::revision_by_number(repository.clone(), branch, head, revision_number).await,
-            stops_resolution,
+            slowed_or_cancelled,
             "finding revision by number",
         )?
     {
@@ -4021,6 +4123,7 @@ pub async fn resolve_in_branch(
 
 /// The branch a revision specifier that names no branch is taken on.
 #[derive(Clone, Copy, Debug)]
+#[lore_macro::test_pub]
 pub(crate) enum ImpliedBranch {
     /// The branch the instance is on.
     Current,
@@ -4039,6 +4142,7 @@ pub(crate) enum ImpliedBranch {
 ///
 /// The read of [`ImpliedBranch::Default`] is boxed: a cold path, taken only by
 /// another repository's specifier that names no branch.
+#[lore_macro::test_pub]
 pub(crate) async fn resolve_revision(
     repository: Arc<RepositoryContext>,
     signature: impl AsRef<str>,

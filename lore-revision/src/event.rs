@@ -99,6 +99,7 @@ use crate::event::revision_tree::LoreRevisionTreeCloseCompleteEventData;
 use crate::event::revision_tree::LoreRevisionTreeCommitCompleteEventData;
 use crate::event::revision_tree::LoreRevisionTreeDeleteCompleteEventData;
 use crate::event::revision_tree::LoreRevisionTreeInfoEventData;
+use crate::event::revision_tree::LoreRevisionTreeLinkEventData;
 use crate::event::revision_tree::LoreRevisionTreeListChildrenBeginEventData;
 use crate::event::revision_tree::LoreRevisionTreeLoadedEventData;
 use crate::event::revision_tree::LoreRevisionTreeMetadataClearCompleteEventData;
@@ -190,6 +191,11 @@ use crate::repository::clone::LoreRepositoryCloneProgressEventData;
 use crate::repository::create::LoreRepositoryCreateEventData;
 use crate::repository::info::LoreRepositoryDataEventData;
 use crate::repository::list::LoreRepositoryListEntryEventData;
+use crate::repository::prefetch::command::LoreRepositoryPrefetchBeginEventData;
+use crate::repository::prefetch::command::LoreRepositoryPrefetchEndEventData;
+use crate::repository::prefetch::command::LoreRepositoryPrefetchItemFailedEventData;
+use crate::repository::prefetch::command::LoreRepositoryPrefetchManyFailedEventData;
+use crate::repository::prefetch::command::LoreRepositoryPrefetchProgressEventData;
 use crate::repository::status::LoreRepositoryStatusCountEventData;
 use crate::repository::status::LoreRepositoryStatusFileEventData;
 use crate::repository::status::LoreRepositoryStatusRevisionEventData;
@@ -239,6 +245,7 @@ use crate::revision::sync::LoreRevisionSyncProgressEventData;
 use crate::revision::sync::LoreRevisionSyncRevisionEventData;
 use crate::revision::sync::LoreRevisionSyncTargetEventData;
 use crate::scope::remote::LoreScopeEventData;
+use crate::scope::remote::LoreScopeLiveLatestEventData;
 use crate::shared_store::LoreSharedStoreCreateEventData;
 use crate::shared_store::LoreSharedStoreInfoEventData;
 use crate::shared_store::LoreSharedStoreListEventData;
@@ -1409,6 +1416,23 @@ pub enum LoreEvent {
     /// One file's unmergeability, and what decided it: one a show reports, or one a set gave a
     /// decision, with the state the set leaves.
     FileUnmergeable(LoreFileUnmergeableEventData),
+    /// A scope was purged.
+    ScopePurge(LoreScopeEventData),
+    /// The live latest count of a scope, which a scope info reports after the scope.
+    ScopeLiveLatest(LoreScopeLiveLatestEventData),
+    /// A prefetch resolved its revision and starts fetching.
+    RepositoryPrefetchBegin(LoreRepositoryPrefetchBeginEventData),
+    /// The progress of a running prefetch.
+    RepositoryPrefetchProgress(LoreRepositoryPrefetchProgressEventData),
+    /// A prefetch failed to fetch one item.
+    RepositoryPrefetchItemFailed(LoreRepositoryPrefetchItemFailedEventData),
+    /// A prefetch ended, whether or not every item was fetched.
+    RepositoryPrefetchEnd(LoreRepositoryPrefetchEndEventData),
+    /// A prefetch has failed to fetch more items than it reports one by one, and counts the
+    /// rest.
+    RepositoryPrefetchManyFailed(LoreRepositoryPrefetchManyFailedEventData),
+    /// One link of a revision tree.
+    RevisionTreeLink(LoreRevisionTreeLinkEventData),
 }
 
 /// Encodes as the event it refers to, so that a sender can encode an event it only borrows.

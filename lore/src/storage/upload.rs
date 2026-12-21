@@ -13,6 +13,7 @@
 //! - Local payload missing → `ADDRESS_NOT_FOUND`.
 //! - Otherwise: load payload from local, then `store_fragment(.., remote_session=Some(..))`
 //!   which uploads the bytes and sets `PayloadStoredDurable` on the local entry on success.
+//! - An upload the remote does not take → `INTERNAL`.
 
 use std::sync::Arc;
 
@@ -34,6 +35,7 @@ use lore_storage::read::load_fragment;
 use lore_storage::store_types::StoreMatch;
 use lore_storage::write::store_fragment;
 
+use crate::call::armed;
 use crate::call_delegation::dispatch_call;
 use crate::interface::LoreEventCallback;
 use crate::interface::LoreGlobalArgs;
@@ -41,6 +43,7 @@ use crate::storage::call::storage_call;
 use crate::storage::handle::LoreStore;
 use crate::storage::invalid_item;
 use crate::storage::store::StoreInternal;
+use crate::storage::unstarted_item;
 
 /// One upload item — the `(partition, address)` of locally-stored content to push to remote.
 #[repr(C)]
@@ -101,7 +104,7 @@ async fn upload_local(
     let handle = args.handle;
     let per_call = crate::storage::store::PerCallFlags::from_globals(&globals);
     let stats = globals.stats();
-    storage_call(
+    armed(storage_call(
         globals,
         callback,
         handle,
@@ -128,16 +131,23 @@ async fn upload_local(
 
             let mut reuse = crate::storage::store::SessionReuse::default();
 
-            crate::storage::fan_out_items!(items, "upload", stats = stats, |item| {
-                let session = reuse.session_for(&store, item.partition, true);
-                let store = store.clone();
-                async move { upload_item(store, &item, session).await }
-            })
+            crate::storage::fan_out_items!(
+                items,
+                "upload",
+                stats = stats,
+                |item| {
+                    let session = reuse.session_for(&store, item.partition, true);
+                    let store = store.clone();
+                    async move { upload_item(store, &item, session).await }
+                },
+                unstarted = |item| emit_complete(item, 0, Err(unstarted_item())),
+            )
         },
-    )
+    ))
     .await
 }
 
+/// Uploads `item` and sends its terminal event.
 async fn upload_item(
     store: Arc<StoreInternal>,
     item: &LoreStorageUploadItem,
@@ -209,7 +219,16 @@ async fn upload_item(
         permit,
     )
     .await
-    .map(|_| ());
+    .and_then(|stored| {
+        if stored.stored_durable {
+            Ok(())
+        } else {
+            Err(StorageError::internal(format!(
+                "the remote did not take {} in partition {}",
+                item.address, item.partition
+            )))
+        }
+    });
     emit_complete(item, 0, stored)
 }
 

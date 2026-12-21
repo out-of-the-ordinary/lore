@@ -130,13 +130,15 @@ Lore normally writes this table for you when you clone with `--use-shared-store`
 
 ### Location
 
-`cli.toml` lives in the OS user config directory — **not** in any project's `.lore/` folder. Lore resolves the directory with the [`directories`](https://docs.rs/directories) crate's `config_local_dir()`, under an application directory named for Lore. On a typical Linux setup that's `~/.config/lore/cli.toml`. The directory differs by platform:
+`cli.toml` lives in the OS user config directory, under an application directory named for Lore — **not** in any project's `.lore/` folder. On a typical Linux setup that's `~/.config/lore/cli.toml`. The directory differs by platform:
 
 | Platform | `cli.toml` location |
 | --- | --- |
 | Linux | `~/.config/lore/cli.toml` (or `$XDG_CONFIG_HOME/lore/cli.toml`) |
 | macOS | `~/Library/Application Support/com.epicgames.lore/cli.toml` |
 | Windows | `%LOCALAPPDATA%\Epic Games\lore\config\cli.toml` |
+
+On Windows, Lore keeps its configuration and its data, such as logs and shared stores, below the folder `%LOCALAPPDATA%` names. Where the variable is unset, empty or not an absolute path, Lore asks Windows for the Local AppData folder instead. The two are the same folder unless the environment sets the variable to another one. A command carried out by the service uses the service's value.
 
 The file is optional; when it's absent, Lore uses the defaults below.
 
@@ -242,8 +244,15 @@ How the service mounts [SWFS](../glossary.md#swfs) instances, on Windows. Every 
 | `prefetch_mode` | integer, 0 to 2 | `1` | When SWFS fetches a directory's small files ahead of their first read: `0` never, `1` when the first of them is read, `2` also when the directory is listed. |
 | `prefetch_max_jobs` | integer, 0 to 64 | `64` | Directories whose files a mount fetches ahead at once. SWFS takes `0` as 16. |
 | `prefetch_spread` | boolean | `true` | Whether, with `prefetch_mode = 1`, a first read in a second directory of one parent fetches the small files of every listed directory below that parent. |
+| `driver_cache_mb` | integer, 0 to 65536 | `0` | The most memory the SWFS driver keeps of a mount's file data, in MiB. It is memory that cannot be paged out, taken at the mount's first read or write. With `0` SWFS sizes it from the machine's spare memory. A mount fails when this is more than half of the machine's physical memory. |
+| `driver_cache_idle_minutes` | integer, 0 to 255 | `0` | Minutes the driver keeps that file data once nothing reads or writes the mount, after which it frees all of it. `255` keeps it for as long as the instance is mounted. With `0` the driver frees it after one minute. |
+| `driver_listing_cache_mb` | integer, 0, or 256 to 65536 | `0` | The most memory the driver keeps of a mount's directory listings, in MiB. It is memory that cannot be paged out, taken as directories are listed and given back as they go unused. With `0` it is 1024, which holds about a million files and directories: a tree with more is listed from the service again each time something walks it. |
+| `driver_listing_idle_seconds` | integer, 0, or 5 to 86400 | `0` | Seconds the driver keeps the listing of a directory nobody has open after its last use. With `0` it is 300. |
+| `mapped_write_notify_ms` | integer, 0 to 4294967295 | `0` | Milliseconds between the reports Lore gets of a file's writes through a memory-mapped view, as a linker makes them. SWFS takes a value below 1000 as 1000. With `0` Lore is told of the file's first write since the last operation and not of the mapped writes after it, which don't move the file's write time. Needs `EpicVFS` 0.49.1. |
 
-Each mount keeps its threads and memory in the service whether or not it is in use, so `mount_limit` multiplies the thread counts: 66 threads a mount and 4,224 in all by default, and up to 128 a mount and 32,768 in all at the top of every range. The SWFS driver attaches 256 mounts across the whole machine, and a process that asks for one more hangs, so leave room below 256 for other programs that mount through the driver.
+Each mount keeps its threads and memory in the service whether or not it is in use, so `mount_limit` multiplies the thread counts: 66 threads a mount and 4,224 in all by default, and up to 128 a mount and 32,768 in all at the top of every range. The SWFS driver attaches 256 mounts across the whole machine, and a mount past that fails with an error that says the driver has no room, so leave room below 256 for other programs that mount through the driver.
+
+The driver's caches are each mount's own too, and nothing limits their sum: with `driver_cache_mb = 8192`, four mounts that are read from hold up to 32 GiB that the machine cannot page out, and with `driver_cache_idle_minutes = 255` they hold it until they are unmounted. A negative value for one of the five driver keys is taken as `0`. An `EpicVFS` driver that predates a key ignores it.
 
 ```toml
 [service.swfs]
@@ -286,13 +295,16 @@ The Python test suite sets this per run, so running it leaves a service you have
 
 ## Environment variables
 
-`LORE_SERVICE_EXECUTABLE`, `LORE_USE_SERVICE` and `LORE_SERVICE_SOCKET` choose the Lore service that carries out commands; the [`[service]` table](#service-table) and [Giving a run its own service](#giving-a-run-its-own-service) describe them. The variables below decide how a process reaches its remote, and how much fragment data it holds in memory.
+`LORE_SERVICE_EXECUTABLE`, `LORE_USE_SERVICE` and `LORE_SERVICE_SOCKET` choose the Lore service that carries out commands; the [`[service]` table](#service-table) and [Giving a run its own service](#giving-a-run-its-own-service) describe them. The variables below decide how a process reaches its remote, how its gRPC connections close, how many QUIC storage commands it holds queued or in flight, how much fragment data it holds in memory, and whether a `lore` command writes its log file.
 
 | Variable | Effect |
 | --- | --- |
 | `LORE_UDS_SOCKET` | Names the socket of a machine server. Every gRPC channel the process opens goes through it, and a `lore-unix` remote requires it. |
+| `LORE_TCP_ZERO_LINGER` | Ends the TCP connections of the process's gRPC channels with a reset when set to `1`, or `true` in any letter case, so their ports aren't left in `TIME_WAIT`. For test machines, not production. |
 | `LORE_QUIC_CONGESTION_ALGORITHM` | Names the congestion controller a QUIC storage connection runs when the process establishes it, as the CLI or a program using the storage API does: `bbr3`, the default in this fork, `bbr` or `cubic`. |
+| `LORE_QUIC_INFLIGHT_COMMAND_LIMIT` | Sets the most commands one QUIC storage connection of the process holds queued or in flight. 10000 by default. |
 | `LORE_FRAGMENT_BUDGET_MIB` | Sets, in MiB, the process's fragment budget: how much fragment data it holds in memory at once across its writes, its streamed reads and its reads into a file. 1024 by default. |
+| `LORE_LOG_FILE` | Turns off the log file a `lore` command writes, with `0`, `false`, `no` or `off`, as the global `--no-log-file` option does. |
 
 `LORE_UDS_SOCKET` holds the absolute path of a socket a machine server listens on, typically one bind-mounted into a container (see [Container sockets](lore-server-config.md#container-sockets)). With it set, every gRPC channel the process opens, the authentication service's included, connects through the socket in plaintext and keeps the host it would have dialed as the request's authority, which the machine server forwards the request by. A `lore-unix` remote also sends its storage requests through the socket, over one storage connection per process. The process sizes its network threads for that one connection. OIDC login requests, which are HTTP, still go to the network.
 
@@ -302,12 +314,27 @@ The Python test suite sets this per run, so running it leaves a service you have
 - Each process reads the variable once, from its own environment. The relay does not pass it to the Lore service, so set it for the service as well.
 - A Lore server refuses to start with the variable set in its own environment, since the variable would send the server's own gRPC into a socket (see [Container sockets](lore-server-config.md#container-sockets)).
 
+`LORE_TCP_ZERO_LINGER` is for a test machine whose clients open many short-lived connections to a server on the same machine, such as a test suite that runs thousands of `lore` commands. Each command's process opens gRPC connections of its own, and the side that closes a TCP connection first holds its port in `TIME_WAIT` for a while afterward: two minutes on Windows. With enough commands a minute, the machine runs out of ports for new connections. With the variable set, the process sets `SO_LINGER` to zero on the TCP connection of each gRPC channel it opens, so closing the connection ends it with a reset (RST) and no FIN, which frees the port at once.
+
+- `1`, or `true` in any letter case, turns it on. Unset, blank or any other value leaves the connections to close as usual.
+- A reset discards data the connection hasn't sent yet, and the server reads the end of the connection as an error. Don't set it for production use.
+- The process's connect timeout for a gRPC connection, 5 seconds, then bounds the name lookup, the TCP connect and the TLS handshake together, rather than the TCP connect alone.
+- It changes only the TCP connections of gRPC channels. QUIC storage connections use UDP and leave no port in `TIME_WAIT`. A process that names a socket in `LORE_UDS_SOCKET` connects its gRPC channels through the socket, and the variable changes nothing there.
+- Each process reads the variable once, from its own environment. The relay does not pass it to the Lore service, so set it for the service as well.
+- A Lore server reads it for the gRPC connections its `remote` store opens, to its upstream and to the authentication service it names. Its other gRPC connections close as usual.
+
 `LORE_QUIC_CONGESTION_ALGORITHM` decides how the process paces what it sends on its QUIC storage connections, which is the data of a put; the data of a get is paced by the server, as its endpoint's `congestion_algorithm` sets (see [QUIC endpoints](lore-server-config.md#quic-endpoints)). BBR paces at its estimate of the path's bandwidth, which packet loss alone doesn't lower. Cubic shrinks its window when it detects loss, which suits a path that drops datagrams under load, such as a full socket buffer on the way, where BBR retransmits what is dropped and so sends more bytes than the data holds.
 
 - Unset or blank, the process uses BBRv3. Any value other than `bbr3`, `bbr` or `cubic` makes each connection the process establishes fail with an error naming the variable.
 - A connection already established is reused as it is.
 - Each process reads the variable once, from its own environment, the first time it establishes a storage connection. The relay does not pass it to the Lore service, so set it for the service as well.
 - A Lore server doesn't read it. The connections a `remote` store establishes to its upstream run the controller its `congestion_algorithm` key names (see [Remote store mode](lore-server-config.md#remote-store-mode)).
+
+`LORE_QUIC_INFLIGHT_COMMAND_LIMIT` bounds the commands each QUIC storage connection of the process holds queued or in flight: a command past the limit waits until an earlier one on the connection is answered. It is the trade-off between memory and throughput. A larger limit lets one connection keep the server busy with more commands at once, and holds more of them in the process's memory while they wait for the server, which a server applying back pressure leaves queued. A smaller one holds less memory, and one connection keeps the server less busy. It doesn't change gRPC storage.
+
+- Unset or blank, the limit is 10000. A value of 0 is raised to 1, a value above the most a connection can count, 2305843009213693951 on a 64-bit system, is lowered to that, and a value that isn't a whole number, such as a negative one, leaves the default in place. Each of these three logs a warning.
+- Each process reads the variable once, from its own environment, the first time it creates a QUIC storage connection, and the limit applies to every QUIC storage connection the process creates. The storage connection of a `lore-unix` remote doesn't follow it. The relay does not pass it to the Lore service, so set it for the service as well.
+- A Lore server reads it too: the connections a `remote` store establishes to its upstream follow it. The connections of a replicated store don't.
 
 The variables below control the pre-commit hook.
 
@@ -322,6 +349,13 @@ For a clone that writes past the file cache ([`direct_write` on Windows](#direct
 
 - Unset or blank, the budget is 1024 MiB. A value below 4 is raised to 4, a value above 524287 is lowered to 524287, and a value that isn't a whole number, such as a negative one, leaves the default in place. Each of these three logs a warning.
 - Each process reads the variable once, the first time it needs the budget, and the budget is shared by every command the process runs. A command the Lore service runs uses the service's own budget, set from the environment the service started in.
+
+`LORE_LOG_FILE` decides whether a `lore` command writes its log file: the lines it logs at debug level and above, appended to `lore.log`, which rotates daily, in the directory that `lore logfile info` prints. The global `--no-log-file` option turns the file off for one command, whatever the variable says.
+
+- Unset, blank or any other value, the command writes the file. `0`, `false`, `no` and `off`, in upper or lower case, turn it off.
+- What the command prints, `--log-level` and `--debug` included, stays the same. A command other than `lore service run` that writes no log file also skips formatting the lines below its level.
+- Each `lore` process reads the variable once, when it starts. A command passes neither the variable nor the option to a running Lore service, which writes the lines of the commands it carries out to its log file, if it has one. A service that a command starts takes the variable from that command's environment, but not the option: to start one without the file, set the variable, or run `lore service run --no-log-file`.
+- A program that links the Lore library sets up its log file with `lore_log_configure`. Neither applies to it.
 
 ## Examples
 

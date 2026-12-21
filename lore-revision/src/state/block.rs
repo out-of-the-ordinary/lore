@@ -45,6 +45,8 @@ use crate::repository::RepositoryContext;
 use crate::repository::is_reserved_node_name;
 use crate::state::State;
 use crate::state::StateError;
+use crate::state::node::discard::SLOT_WORDS;
+use crate::state::node::discard::free_list_slots;
 use crate::util::path::resolves_elsewhere;
 
 /// Identifier of a node within a revision tree.
@@ -114,9 +116,10 @@ bitflagsops!(NodeBlockFlags, u32);
 /// The state they described belongs to this process, not to the block, so it is
 /// held as plain fields on [`NodeBlockRuntimeData`] instead, or, for a repack a
 /// freed slot deferred, not held at all: a repack keeps every name but a free
-/// slot's (C3). Nothing writes these bits any more; they stay declared so their
-/// values are not given a stored meaning by a later change, and so a block from
-/// a store written before the split can be cleared of them on the way in.
+/// slot's (the contract's Slots). Nothing writes these bits any more; they stay
+/// declared so their values are not given a stored meaning by a later change,
+/// and so a block from a store written before the split can be cleared of them
+/// on the way in.
 ///
 /// Keeping them out of [`NodeBlockData`] is what lets `State::serialize` write a
 /// block straight from its lock: with nothing to clear first, it no longer has
@@ -217,6 +220,12 @@ bitflagsops!(NodeFlags, u16);
 impl NodeFlags {
     pub fn is_directory(&self) -> bool {
         !(self.contains(NodeFlags::File) || self.contains(NodeFlags::Link))
+    }
+
+    /// Whether a node of these flags is a directory or a link, as
+    /// [`Node::is_directory_or_link`] says.
+    pub fn is_directory_or_link(&self) -> bool {
+        !self.contains(NodeFlags::File)
     }
 
     pub fn node_type(&self) -> LoreNodeType {
@@ -560,11 +569,16 @@ impl Node {
         !self.is_file() && !self.is_link()
     }
 
+    /// Whether this node is a directory or a link, which mounts a directory.
+    pub fn is_directory_or_link(&self) -> bool {
+        !self.is_file()
+    }
+
     /// Whether the filter is asked about a path a command names as a directory, where the tree
-    /// holds `node` there: unless it is a file, a link counting as the directory it mounts, and
+    /// holds `node` there: as [`is_directory_or_link`](Self::is_directory_or_link) says, and
     /// where the tree holds nothing.
     pub fn asked_as_directory(node: Option<&Node>) -> bool {
-        node.is_none_or(|node| !node.is_file())
+        node.is_none_or(Node::is_directory_or_link)
     }
 
     pub fn node_type(&self) -> LoreNodeType {
@@ -955,6 +969,23 @@ pub struct NodeBlockData {
 impl ReadBoxFromImmutable for NodeBlockData {}
 block_payload_on_tree_heap!(NodeBlockData, ZeroHeapAlloc, CloneHeapAlloc);
 
+impl NodeBlockData {
+    /// The slots on the free list, from its head along each slot's sibling link. The walk takes
+    /// at most the stored unused count and at most [`BLOCK_NODE_COUNT`] steps, the most a list of
+    /// distinct slots holds, and ends at a link that leaves the block, such as [`INVALID_NODE`]. A
+    /// list that cycles yields its slots again, up to the step bound.
+    pub fn free_list(&self) -> impl Iterator<Item = usize> + '_ {
+        let mut at = self.node_unused as usize;
+        (0..(self.node_unused_count as usize).min(BLOCK_NODE_COUNT)).map_while(move |_| {
+            let slot = at;
+            (slot < BLOCK_NODE_COUNT).then(|| {
+                at = self.node[slot].sibling as usize;
+                slot
+            })
+        })
+    }
+}
+
 /// A block of nodes, 45184 bytes - 128 byte metadata, 512 nodes (96 bytes each)
 #[repr(C)]
 #[derive(Clone, IntoBytes, FromBytes, Immutable)]
@@ -1254,9 +1285,11 @@ pub enum PatchKind {
     Detached,
 }
 
-/// One change to a directory's child chain: `node`, under `name_hash`, attached or detached.
-/// `block` is the node's block, weak so a patch pins nothing and forms no cycle: a VFS listing
-/// reads an attached node's record from it with no State lock.
+/// One change to a directory's child chain: `node`, under `name_hash`, attached or detached, or
+/// an attach of a child the chain holds already, logged for a listing that left it out
+/// ([`crate::state::ServedNodes::node_relist`]). `block` is the node's block, weak so a patch
+/// pins nothing and forms no cycle: a VFS listing reads an attached node's record from it with
+/// no State lock.
 #[derive(Clone, Debug)]
 pub struct ChainPatch {
     pub name_hash: u64,
@@ -1455,8 +1488,9 @@ struct NodeBlockRuntimeData {
     /// until a save threads the block onto the chain; or the chain's head, or a block full again,
     /// whose mark the save spends.
     first_unused_node: bool,
-    /// The block's edit sequence, bumped by every [`NodeBlockWriter::mark_dirty`]: a save
-    /// records it with the image it writes, and keeps the block dirty where it moved since (H4).
+    /// The block's edit sequence, bumped by every [`NodeBlockWriter::mark_dirty`]: a save records
+    /// it with the image it writes, and keeps the block dirty where it moved since, so no edit is
+    /// lost to a save.
     edits: u64,
     /// The edit sequence of the image the last save took ([`NodeBlockSaving::image`]),
     /// compared once the save is done; in memory only.
@@ -1465,7 +1499,7 @@ struct NodeBlockRuntimeData {
     /// allocation, until one is listed. Never shrinks, nor does a log's ring (Limitations, Chain
     /// logs, in `state::node`).
     chain_logs: Box<[ChainLogSlot]>,
-    /// The block may hold a detached slot, for the next sweep to scan it (C15): set where a slot
+    /// The block may hold a detached slot, for the next sweep to scan it: set where a slot
     /// in it turns detached or is taken, and on a block loaded from the store, which may hold
     /// slots an earlier session left; in memory only.
     unswept: bool,
@@ -1616,8 +1650,7 @@ mod probe {
     }
 
     /// An owned guard's hold, which may close on another thread. Unless it is a save's, it is
-    /// counted in the open owned holds of the task that took it, which may not park holding one
-    /// (C13).
+    /// counted in the open owned holds of the task that took it, which may not park holding one.
     pub(super) struct OwnedHold {
         slots: Arc<Slots>,
         slot: usize,
@@ -1788,7 +1821,8 @@ pub struct NodeBlock {
     listing_pins: AtomicU64,
     /// Whether the State holds this block registered for its next save
     /// ([`Self::claim_registration`]): set by the registration that pushes it, cleared by the
-    /// save's release under the block's read lock where the block reads clean (C14).
+    /// save's release under the block's read lock where the block reads clean (the contract's
+    /// Persistence).
     registered: AtomicBool,
     /// Under `state-hooks`, what names the block to the scheduler, and who holds its lock.
     #[cfg(feature = "state-hooks")]
@@ -2101,7 +2135,7 @@ mod words {
 
 /// Under `state-hooks`, the node blocks this thread holds a guard of, by install index, so a
 /// guard taken out of order panics before it can deadlock: blocks lock in ascending index, each
-/// once (C13). An owned reader, which may be released on another thread, is not tracked.
+/// once. An owned reader, which may be released on another thread, is not tracked.
 #[cfg(feature = "state-hooks")]
 mod lock_order {
     use std::cell::RefCell;
@@ -2175,7 +2209,7 @@ mod lock_order {
 }
 
 /// Under `state-hooks`, the node block guards this thread holds, which a task may not hold at a
-/// scheduling point (C13). Owned guards are not among them.
+/// scheduling point. Owned guards are not among them.
 #[cfg(feature = "state-hooks")]
 pub(crate) fn block_guards_held() -> usize {
     lock_order::held()
@@ -2228,7 +2262,7 @@ impl NodeBlockOwnedReader {
 
 /// A save's hold on a node block from its name table's write to its image, so the image's
 /// records name only what the table it points at holds: an edit landing between the two would
-/// store a name the table lacks, under an edit sequence the image records (H4). An upgradable
+/// store a name the table lacks, under an edit sequence the image records. An upgradable
 /// read, held across the table's write as an [`NodeBlockOwnedReader`] would be: it shuts out
 /// writers, not readers.
 pub struct NodeBlockSaving {
@@ -2641,7 +2675,7 @@ impl NodeBlock {
     }
 
     /// Clears the block's dirty flag once a save wrote the image [`NodeBlockSaving::image`]
-    /// took, unless an edit marked the block since, which keeps it dirty for the next save (H4),
+    /// took, unless an edit marked the block since, which keeps it dirty for the next save,
     /// or it freed a slot while full, which keeps it registered until a save threads it onto
     /// the unused chain: the mark is in memory only, and a clean block may be dropped.
     pub(in crate::state) fn release_saved(&self) {
@@ -3575,24 +3609,27 @@ impl NodeBlockReader<'_> {
             && self.lock.data.node_count == BLOCK_NODE_COUNT as u32
     }
 
+    /// Whether the slot at `node_index` holds a node: below the node count and off the free list
+    /// ([`NodeBlockData::free_list`]).
     pub fn is_node_in_use(&self, node_index: usize) -> bool {
-        if node_index >= self.lock.data.node_count as usize {
-            return false;
-        }
+        node_index < self.lock.data.node_count as usize
+            && !self.lock.data.free_list().any(|slot| slot == node_index)
+    }
 
-        // Check if one of the unused nodes
-        let mut unused_count = self.lock.data.node_unused_count;
-        let mut unused = self.lock.data.node_unused;
-        while unused != INVALID_NODE && unused_count > 0 {
-            let unused_index = Node::index(unused);
-            if unused_index == node_index {
-                return false;
+    /// The slots in use, as [`Self::is_node_in_use`] tells each, a bit for each slot: the slots
+    /// below the node count, less those on the free list ([`free_list_slots`]). Walks the free
+    /// list once for the whole block, where [`Self::is_node_in_use`] walks it once for each slot.
+    pub fn nodes_in_use(&self) -> [u64; SLOT_WORDS] {
+        let free = free_list_slots(&self.lock.data);
+        let node_count = (self.lock.data.node_count as usize).min(BLOCK_NODE_COUNT);
+        let mut in_use = [0u64; SLOT_WORDS];
+        for (word, bits) in in_use.iter_mut().enumerate() {
+            let first = word * 64;
+            if node_count > first {
+                *bits = (u64::MAX >> (64 - (node_count - first).min(64))) & !free[word];
             }
-            unused = self.lock.data.node[unused_index].sibling;
-            unused_count -= 1;
         }
-
-        true
+        in_use
     }
 }
 
@@ -3646,7 +3683,7 @@ impl NodeBlockWriter<'_> {
     }
 
     /// The bytes of the name of the node at `node_index`, read through this guard: a holder of
-    /// the block's write lock never takes a [`NodeNameLock`] on it, which would deadlock (C13).
+    /// the block's write lock never takes a [`NodeNameLock`] on it, which would deadlock.
     /// Unvalidated, for a comparison; `None` where the name table does not hold them, as when
     /// it is not loaded.
     pub(crate) fn node_name_bytes(&self, node_index: usize) -> Option<&[u8]> {
@@ -3680,7 +3717,7 @@ impl NodeBlockWriter<'_> {
     }
 
     /// Flags the block for the next sweep: a slot in it turned detached, or was taken and is in
-    /// flight until its publish (C15).
+    /// flight until its publish.
     #[inline]
     pub fn mark_unswept(&mut self) {
         self.lock.unswept = true;
@@ -4001,18 +4038,14 @@ impl NodeBlockRuntimeData {
         }
         let mut new_name = HeapBuf::with_capacity_in(lock.name.capacity(), lock.name.allocator());
 
-        let node_count = lock.data.node_count as usize;
-        // A broken list ends at the first slot it reaches that is not Discarded, which keeps its
-        // name with every slot past it.
+        let node_count = (lock.data.node_count as usize).min(BLOCK_NODE_COUNT);
+        // A broken list ends at the first slot it reaches that is not Discarded or not below the
+        // node count, which keeps its name with every slot past it.
         let mut free = [0u64; BLOCK_NODE_COUNT / 64];
-        let mut at = lock.data.node_unused as usize;
-        // Bounded by the slots too, so a broken count cannot loop over a cycle of Discarded slots.
-        for _ in 0..lock.data.node_unused_count.min(node_count as u32) {
-            if at >= node_count || lock.data.node[at].flags & NodeFlags::Discarded == 0 {
-                break;
-            }
+        for at in lock.data.free_list().take_while(|&at| {
+            at < node_count && lock.data.node[at].flags & NodeFlags::Discarded != 0
+        }) {
             free[at / 64] |= 1 << (at % 64);
-            at = lock.data.node[at].sibling as usize;
         }
         for node_index in 0..node_count {
             if free[node_index / 64] & (1 << (node_index % 64)) != 0 {
@@ -4555,8 +4588,9 @@ mod test_util {
     impl NodeBlockWriter<'_> {
         /// Rewrites the name table, where a name appended to it flagged a repack, with the names of
         /// every slot but the free ones, those on the block's free list. A Discarded slot off the
-        /// list keeps its name: a detached record keeps it for its life (C3), and a slot an attach
-        /// holds is Discarded from its grab to its publish (H8), its name already stored.
+        /// list keeps its name: a detached record keeps it for its life (the contract's Slots), and
+        /// a slot an attach holds is Discarded from its grab to its publish, its name already
+        /// stored.
         pub fn node_name_repack(&mut self) {
             if self.lock.wants_repack() {
                 self.lock.repack_names();

@@ -22,7 +22,7 @@ All workers in a run share a single `loreserver` launched by `gw0`; secondary wo
 
 ### Build Mode (optional, `debug` or `release`)
 
-Pass the literal token `debug` or `release` to set the Cargo build profile. If omitted, the mode is `release`, for a filtered run and a full run alike, as `docs/developing/code-standards/testing.md` describes in *Build profile*: the release profile compiles incrementally, and one build serves every test run.
+Pass the literal token `debug` or `release` to set the Cargo build profile. If omitted, the mode is `release`, for a filtered run and a full run alike, as `docs/developing/code-standards/testing.md` describes in *Build profile*: the release profile compiles incrementally and without link-time optimization, and one build serves every test run.
 
 ### Test Filter (optional)
 
@@ -62,11 +62,13 @@ Run the Cargo build for the resolved `BUILD_MODE`:
 
 ```bash
 # release
-cargo build --release -p lore-client -p lore-server --bin lore --bin loreserver
+cargo build --release --target-dir target/smoke -p lore-client -p lore-server --bin lore --bin loreserver
 
 # debug
-cargo build -p lore-client -p lore-server --bin lore --bin loreserver
+cargo build --target-dir target/smoke -p lore-client -p lore-server --bin lore --bin loreserver
 ```
+
+The binaries build into a target directory of their own, `target/smoke`, as `docs/developing/code-standards/testing.md` describes in *Build profile*, so that the build can run beside a build of the unit tests in `target`. Where `CARGO_TARGET_DIR` names the target directory, pass `--target-dir "$CARGO_TARGET_DIR/smoke"`.
 
 If the build fails:
 - Analyze the compiler errors
@@ -77,13 +79,13 @@ If the build fails:
 
 Once the build succeeds, run the smoke tests. Optionally append `-n ${WORKERS}` if workers was specified, and `-k "${TEST_FILTER}"` if a test filter was provided. Do not pass `--lore-remote-*-port` or `--lore-remote-url` — the harness allocates ports dynamically.
 
-Use the binaries from `./target/${BUILD_MODE}/` (i.e. `./target/release/` or `./target/debug/`).
+Name the binaries with `BINARIES`. For a release build it is `smoke`, which names the binaries in `./target/smoke/release/`, or in `smoke/release` inside `CARGO_TARGET_DIR` where that names the target directory. For a debug build, pass each binary's path in its place: `--lore-server-binary=./target/smoke/debug/loreserver` and `--lore-client-binary=./target/smoke/debug/lore`, with `"$CARGO_TARGET_DIR/smoke"` in place of `./target/smoke` where that names the target directory. On Windows those two paths end in `.exe`; `smoke` adds it by itself.
 
 **Base command (sequential, all smoke tests):**
 ```bash
 uv run pytest scripts/test -m=smoke --log-cli-level=INFO \
-  --lore-server-binary=./target/${BUILD_MODE}/loreserver \
-  --lore-client-binary=./target/${BUILD_MODE}/lore
+  --lore-server-binary=${BINARIES} \
+  --lore-client-binary=${BINARIES}
 ```
 
 **With workers (parallel execution):** append `-n ${WORKERS}`
@@ -93,15 +95,15 @@ uv run pytest scripts/test -m=smoke --log-cli-level=INFO \
 Example: no filter, no workers:
 ```bash
 uv run pytest scripts/test -m=smoke --log-cli-level=INFO \
-  --lore-server-binary=./target/release/loreserver \
-  --lore-client-binary=./target/release/lore
+  --lore-server-binary=smoke \
+  --lore-client-binary=smoke
 ```
 
 Example: 4 workers, filter `test_replication`:
 ```bash
 uv run pytest scripts/test -m=smoke --log-cli-level=INFO \
-  --lore-server-binary=./target/release/loreserver \
-  --lore-client-binary=./target/release/lore \
+  --lore-server-binary=smoke \
+  --lore-client-binary=smoke \
   -n 4 \
   -k "test_replication"
 ```
@@ -119,9 +121,10 @@ If either build or tests fail:
 ## Notes
 
 - Always build before running tests to ensure binaries are up-to-date
-- The smoke tests require both `loreserver` and `lore` binaries from `./target/${BUILD_MODE}/`
+- The smoke tests require both `loreserver` and `lore` binaries from `./target/smoke/${BUILD_MODE}/`
+- To run the full unit suite as well, use `python3 scripts/build-both.py --unit --smoke -- -m smoke`, which runs both builds at once and then both suites, as `testing.md` describes in *Build profile*
 - **The default build mode is `release`**, with or without a filter, as `testing.md` describes. Pass `debug` to override it.
 - Tests marked `swfs` need the EpicVFS driver (Windows only). If the machine lacks the driver, use `-m "smoke and not swfs"` in place of `-m=smoke`.
 - Read relevant code standards from `docs/developing/code-standards/` when fixing issues
 - **Use a 20-minute timeout** for both build and test commands as they can take a while
-- **Do not use `head` or `tail`** to view build or test output. Instead, redirect output to a timestamped temp file (e.g., `cargo build --release -p lore-client -p lore-server --bin lore --bin loreserver 2>&1 | tee /tmp/smoke-build-20260303-1425.log`) and use the Read tool to inspect the results. The timestamp disambiguates concurrent runs.
+- **Do not use `head` or `tail`** to view build or test output. Instead, redirect output to a timestamped temp file (e.g., `cargo build --release --target-dir target/smoke -p lore-client -p lore-server --bin lore --bin loreserver 2>&1 | tee /tmp/smoke-build-20260303-1425.log`) and use the Read tool to inspect the results. The timestamp disambiguates concurrent runs.

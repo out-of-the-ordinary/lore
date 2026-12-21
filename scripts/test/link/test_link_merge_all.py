@@ -5,15 +5,22 @@ import os
 
 import pytest
 from error_types import (
+    OVERSIZED,
     ImproperArgumentsError,
+    LinkPinsDivergeError,
+    LocalChanges,
+    LoreException,
     NotInProgress,
     NotSupportedError,
     UnresolvedConflictError,
 )
 from link_helpers import (
+    DEFAULT_LINK_MOUNT,
+    LINK_FILE_EDITS,
     LINK_MOVES,
     LINKS_TO_ONE_REPOSITORY,
     MERGE_LINKS,
+    MOUNTED_TWICE,
     NESTED_LINK,
     SUBTREE_LINK,
     add_a_link,
@@ -23,17 +30,20 @@ from link_helpers import (
     assert_link_on_branch,
     assert_linked_main_merged_settings,
     assert_merge_settled,
+    assert_mounted_twice_merged,
     assert_nothing_staged,
     assert_pinned_alike,
     build_link_chain,
     build_nested_link_repos_at,
     change_through_both_links,
     delete_commit_push,
+    diff3_pairs,
     diverge,
     diverge_both_mounts,
     diverge_one_repository_two_links_reach,
     diverge_pins_of_both_mounts,
     diverged_link_branches,
+    link_holding_a_link_added_on_branch,
     link_pin,
     link_pin_at,
     link_pins,
@@ -46,16 +56,20 @@ from link_helpers import (
     mapped_links_in_mapped_links,
     merge_a_branch_moving_a_link,
     merge_a_branch_removing_a_link,
+    merge_main_into_feature,
     merge_with_a_conflict_in_a_nested_link,
     merged_link_row,
     mount_listing,
     mount_part_inside_the_second_link_on_feature,
     mounted_files,
+    move_linked_main_inside,
     parent_with_a_link_merging_into_a_failure,
     push_revision,
+    queries_of_branch,
     remount,
     remove_link,
     repo_holding_links,
+    repositories_mounted_twice,
     resolve_the_conflict_inside_the_removed_link,
     resolve_the_only_conflict,
     setup_link_merge_conflict,
@@ -66,11 +80,15 @@ from link_helpers import (
 )
 from lore_parsers import parse_status_json
 from test_utils import (
+    CALLER_ENTRY_SIZE,
     assert_in_sync,
     has_pending_merge,
+    hold_large_metadata,
+    metadata_value,
     read_text,
     registered_links,
     revision_metadata_keys,
+    staged_revision,
 )
 
 from lore import Lore
@@ -195,17 +213,11 @@ def test_link_merge_all_refuses_a_conflict_outside_a_subtree_link(new_lore_repo)
 
 
 @pytest.mark.smoke
-@pytest.mark.parametrize(
-    "link, outer",
-    [(None, ""), (SUBTREE_LINK, ""), (None, "outer")],
-    ids=["all", "link", "nested"],
-)
-def test_link_merge_all_refuses_deleting_the_subtree_a_link_mounts(
-    new_lore_repo, link, outer
-):
-    """A merge, of every link or of the link alone, whose linked branch deletes the directory
-    holding the subtree a link mounts is refused before it stages anything, leaving the working
-    tree and the pin as they were. `outer` nests the link in a link mounted there."""
+@pytest.mark.parametrize("outer", ["", "outer"], ids=["link", "nested"])
+def test_link_merge_all_refuses_deleting_the_subtree_a_link_mounts(new_lore_repo, outer):
+    """A merge of the link alone whose linked branch deletes the directory holding the subtree
+    the link mounts is refused before it stages anything, leaving the working tree and the pin as
+    they were. `outer` nests the link in a link mounted there."""
     linked_files = {
         "content/assets/a.txt": "a base\n",
         "config/settings.txt": "settings base\n",
@@ -232,7 +244,9 @@ def test_link_merge_all_refuses_deleting_the_subtree_a_link_mounts(
     pin_before = link_pin(parent, linked.get_id())
 
     with pytest.raises(NotSupportedError):
-        parent.branch_merge_start("feature", message="Merge feature", link=link)
+        parent.branch_merge_start(
+            "feature", message="Merge feature", link=f"{p}{SUBTREE_LINK}"
+        )
 
     assert_nothing_staged(parent)
     assert link_pin(parent, linked.get_id()) == pin_before
@@ -1409,7 +1423,9 @@ def test_link_merge_all_of_a_branch_moving_a_link_to_another_path_with_incoming_
     urc.push()
 
     assert registered_links(urc) == {"libs/new": link_repo.get_id()}
-    exposed = ["feature.txt", "linked.txt", "main.txt", "shared.txt"]
+    exposed = sorted(
+        ["linked.txt", "main.txt", "shared.txt"] + ([] if pinned else ["feature.txt"])
+    )
     for repo in [urc, urc.clone()]:
         assert not repo.path_exists("libs/old"), "the merge should remove the old mount"
         assert mount_listing(repo, "libs/new") == exposed, (
@@ -1786,14 +1802,18 @@ def test_link_merge_all_merges_a_nested_link(new_lore_repo, link):
         branch="feature",
     )
 
+    output = urc.branch_merge_start(
+        "feature", message="Merge feature", link=None if link == "mine" else link, level="debug"
+    )
     if link == "mine":
-        urc.branch_merge_start("feature", message="Merge feature")
         assert urc.unresolved_paths() == {f"{outer}/b-root.txt"}
         urc.branch_merge_resolve_mine()
         urc.commit("Merge feature")
-    else:
-        urc.branch_merge_start("feature", message="Merge feature", link=link)
     urc.push()
+    asked = {"vendor/b": [repo_b, repo_c], NESTED_LINK: [repo_c]}.get(link, [urc, repo_b, repo_c])
+    assert queries_of_branch(output, urc.branch_info("feature").id) == {
+        repo.get_id(): 1 for repo in asked
+    }
 
     b_root = {"mine": "main\n", NESTED_LINK: "content from repository B\n"}
     for repo in [urc, urc.clone()]:
@@ -2523,17 +2543,20 @@ def test_link_merge_all_pin_conflict_in_a_nested_link(
 @pytest.mark.smoke
 @pytest.mark.parametrize("shape", LINKS_TO_ONE_REPOSITORY)
 def test_link_merge_all_merges_a_repository_two_links_reach_once(new_lore_repo, shape):
-    """A repository two links reach at one pin is merged once: its main takes one merge revision,
-    which both links pin and both mounts hold, in a clone too, and a second merge leaves it as it
-    is."""
-    urc, d, _ = links_to_one_repository(new_lore_repo, shape)
+    """A repository two links reach at one pin is merged once, asked for the merged branch once:
+    its main takes one merge revision, which both links pin and both mounts hold, in a clone too,
+    and a second merge leaves it as it is."""
+    urc, d, holders = links_to_one_repository(new_lore_repo, shape)
     first, second = LINKS_TO_ONE_REPOSITORY[shape]
     diverge_one_repository_two_links_reach(urc, shape)
     d_main = d.branch_info("main").remote_latest
 
-    urc.branch_merge_start("feature", message="Merge feature")
+    output = urc.branch_merge_start("feature", message="Merge feature", level="debug")
     urc.push()
 
+    assert queries_of_branch(output, urc.branch_info("feature").id) == {
+        repo.get_id(): 1 for repo in (urc, d, *holders)
+    }
     d.branch_switch("main")
     merged = d.revision_info()
     assert merged.merge.split()[0] == d_main
@@ -2650,6 +2673,90 @@ def test_link_merge_all_refuses_a_link_the_merged_branch_adds_on_another_branch(
 
     assert_nothing_staged(urc)
     assert [d.branch_info(b).remote_latest for b in ("main", "feature")] == latests
+
+
+@pytest.mark.smoke
+def test_link_merge_all_lands_a_link_added_beside_a_pin_the_target_chose(new_lore_repo):
+    """Main rolls back the links to a repository with `link update --pin`, and the merged branch,
+    which left them, adds another link to it. The added link lands at main's rolled-back pin, with
+    no merge of the repository, and the merge commits and pushes all three mounts there."""
+    urc, d, _ = links_to_one_repository(new_lore_repo, "subtrees")
+    rolled_back = link_pin(urc, d.get_id())
+    newer = push_revision(d, "Newer d", {"a/d.txt": "newer\n"})
+    update_link(urc, "libs/a", pin=newer)
+    urc.branch_create("feature")
+    add_a_link(urc, d, "c", "libs/c", message="Link d a third time")
+    urc.branch_switch("main")
+    update_link(urc, "libs/a", pin=rolled_back)
+    latest = d.branch_info("main").remote_latest
+
+    urc.branch_merge_start("feature", message="Merge feature")
+    urc.push()
+
+    assert d.branch_info("main").remote_latest == latest
+    for repo in [urc, urc.clone()]:
+        assert [link_pin_at(repo, mount) for mount in ("libs/a", "libs/b", "libs/c")] == [
+            rolled_back
+        ] * 3
+        assert_files_hold(
+            repo, {"libs/a/d.txt": "base\n", "libs/b/d.txt": "base\n", "libs/c/d.txt": "base\n"}
+        )
+
+
+@pytest.mark.smoke
+@pytest.mark.parametrize("main", ["leaves", "moves"])
+def test_link_merge_all_refuses_a_link_added_to_a_repository_whose_pin_a_branch_chose(
+    new_lore_repo, main
+):
+    """The merged branch rolls back the links to a repository with `link update --pin` and adds
+    another link to it. The added link can't land beside the other links' rows, which name their
+    branch, so the merge is refused before anything is written."""
+    urc, d, _ = links_to_one_repository(new_lore_repo, "subtrees")
+    rolled_back = link_pin(urc, d.get_id())
+    newer = push_revision(d, "Newer d", {"a/d.txt": "newer\n"})
+    update_link(urc, "libs/a", pin=newer)
+    urc.branch_create("feature")
+    update_link(urc, "libs/a", pin=rolled_back)
+    add_a_link(urc, d, "c", "libs/c", message="Link d a third time")
+    urc.branch_switch("main")
+    if main == "moves":
+        urc.write_commit_push("Change d on main", {"libs/a/main.txt": "main\n"})
+    pin = link_pin(urc, d.get_id())
+    latest = d.branch_info("main").remote_latest
+
+    with pytest.raises(LinkPinsDivergeError):
+        urc.branch_merge_start("feature", message="Merge feature")
+
+    assert_nothing_staged(urc)
+    assert link_pin(urc, d.get_id()) == pin
+    assert d.branch_info("main").remote_latest == latest
+
+
+@pytest.mark.smoke
+def test_link_merge_all_refuses_a_pin_chosen_under_one_holder_and_worked_under_another(
+    new_lore_repo,
+):
+    """Two holders link one repository. The merged branch rolls the pin back under one and works
+    through the other, so one link would take a merge of the repository and the other its row's
+    pin. The merge is refused before anything is written."""
+    urc, d, _ = links_to_one_repository(new_lore_repo, "nested")
+    first, second = LINKS_TO_ONE_REPOSITORY["nested"]
+    rolled_back = link_pin_at(urc, first)
+    change_through_both_links(urc, "nested", {"d.txt": "newer\n"})
+    urc.branch_create("feature")
+    update_link(urc, first, pin=rolled_back)
+    urc.write_commit_push(
+        "Change d through the second link", {f"{second}/feature.txt": "feature\n"}
+    )
+    urc.branch_switch("main")
+    change_through_both_links(urc, "nested", {"main.txt": "main\n"})
+    latest = d.branch_info("main").remote_latest
+
+    with pytest.raises(ImproperArgumentsError):
+        urc.branch_merge_start("feature", message="Merge feature")
+
+    assert_nothing_staged(urc)
+    assert d.branch_info("main").remote_latest == latest
 
 
 @pytest.mark.smoke
@@ -3037,3 +3144,420 @@ def test_link_merge_all_pin_conflict_in_mapped_links_of_a_mapped_link(new_lore_r
 
     n.branch_switch("main")
     assert {link_pin_at(n, mount) for mount in ("f1/pn", "f2/pn")} == {pins["three"]}
+
+
+@pytest.mark.smoke
+def test_link_merge_all_of_repositories_mounted_twice_works_out_each_diff_as_for_one_mount(
+    new_lore_repo,
+):
+    """A merge of three repositories each mounted twice, one conflicting, one changed under one
+    mount and holding a nested link, and one moved on main alone, merges each once: both mounts of
+    each pin one revision, every mount holds both branches' changes, the conflict is marked at its
+    mount, and a clone of the pushed merge holds the same. Each repository's diff is worked out
+    three times, as that of the repository mounted once. Local changes under mounts the merge
+    changes refuse it at the first such link, the second mount of a repository included, starting
+    no merge and keeping the changes and the pins."""
+    urc = make_repo(new_lore_repo, {"a.txt": "base\n"})
+    shape = repositories_mounted_twice(
+        lambda files: make_repo(new_lore_repo, files, "Initial linked content"), urc
+    )
+    sources = {
+        name: linked.branch_info("main").remote_latest
+        for name, linked in shape.linked.items()
+    } | {"nested": shape.nested.branch_info("main").remote_latest}
+    pins = shape.pins(urc)
+    urc.write_files({"conflicting/a/d.txt": "local\n", "main-only/b/d.txt": "local\n"})
+
+    with pytest.raises(LocalChanges, match="conflicting/a/d.txt"):
+        urc.branch_merge_start("main", message="Merge main")
+    urc.write_files({"conflicting/a/d.txt": "feature\n"})
+    with pytest.raises(LocalChanges, match="main-only/b/d.txt"):
+        urc.branch_merge_start("main", message="Merge main")
+
+    assert not has_pending_merge(urc)
+    assert read_text(urc, "main-only/b/d.txt") == "local\n"
+    assert shape.pins(urc) == pins
+    urc.write_files({"main-only/b/d.txt": "base\n"})
+
+    output = urc.branch_merge_start("main", message="Merge main", level="debug")
+
+    diffs = diff3_pairs(output)
+    worked_out = {
+        name: sum(n for (diffed, _), n in diffs.items() if diffed == source)
+        for name, source in sources.items()
+    }
+    assert worked_out == dict.fromkeys([*MOUNTED_TWICE, "nested"], 3)
+    assert urc.unresolved_paths() == {"conflicting/a/d.txt"}
+    assert_conflict_marked(urc, "conflicting/a/d.txt")
+    urc.branch_merge_resolve_theirs(["conflicting/a/d.txt"])
+    urc.commit("Merge main")
+    urc.push()
+    for repo in (urc, urc.clone(branch="feature")):
+        pins = shape.pins(repo)
+        assert all(len(pinned) == 1 for pinned in pins.values()), pins
+        assert_mounted_twice_merged(repo)
+
+
+@pytest.mark.smoke
+@pytest.mark.parametrize("link", [None, DEFAULT_LINK_MOUNT], ids=["whole", "link alone"])
+def test_link_merge_sets_the_metadata_on_the_linked_merge_revision(new_lore_repo, link):
+    """--metadata reaches the revision a merge creates in a linked repository and the parent's
+    revision, as a commit with metadata sets it on each revision it creates."""
+    parent, link_repo = make_parent_with_link(new_lore_repo)
+    diverge(
+        parent,
+        {f"{DEFAULT_LINK_MOUNT}/feature.txt": "feature\n"},
+        {f"{DEFAULT_LINK_MOUNT}/main.txt": "main\n"},
+    )
+
+    parent.branch_merge_start(
+        "feature-branch",
+        message="Merge feature",
+        link=link,
+        metadata={"merged-by": "caller.merger@example.com", "change-request": "CR-9"},
+    )
+    parent.push()
+
+    for repo in (link_repo.clone(), parent):
+        for key, value in (
+            ("merged-by", "caller.merger@example.com"),
+            ("change-request", "CR-9"),
+        ):
+            got = metadata_value(repo.revision_metadata_get(key))
+            assert got == value, f"{key}: expected {value!r}, got {got!r}"
+
+
+def diverged_link_alone(new_lore_repo, stop: str) -> tuple[Lore, Lore, str]:
+    """A parent and its linked repository whose branches diverge inside the link, so that a merge
+    of the link alone stops on a conflict where `stop` is "conflict" and merges cleanly otherwise.
+    Returns (parent, link_repo, link_path)."""
+    if stop == "conflict":
+        return setup_link_merge_conflict(new_lore_repo, files=SHARED_LINK_FILE_CONFLICT)
+    parent, link_repo = make_parent_with_link(new_lore_repo)
+    diverge(
+        parent,
+        {f"{DEFAULT_LINK_MOUNT}/feature.txt": "feature\n"},
+        {f"{DEFAULT_LINK_MOUNT}/main.txt": "main\n"},
+    )
+    return parent, link_repo, DEFAULT_LINK_MOUNT
+
+
+@pytest.mark.smoke
+@pytest.mark.parametrize("stop", ["conflict", "no-commit"])
+def test_link_merge_of_a_link_alone_that_does_not_commit_leaves_no_metadata_on_the_parent(
+    new_lore_repo, stop
+):
+    """`branch merge start --link` with --metadata that stops on a conflict or runs with
+    --no-commit leaves none of the entries on the parent's staged state, and after
+    `merge abort --link` a following commit in the parent records none of them."""
+    parent, _link_repo, link_path = diverged_link_alone(new_lore_repo, stop)
+
+    parent.branch_merge_start(
+        "feature-branch",
+        message="Merge feature",
+        link=link_path,
+        no_commit=stop == "no-commit",
+        metadata={"change-request": "CR-9"},
+    )
+
+    assert "change-request" not in revision_metadata_keys(parent)
+    parent.branch_merge_abort(link=link_path)
+    parent.write_commit_push("Unrelated change", {"unrelated.txt": "unrelated\n"})
+    assert "change-request" not in revision_metadata_keys(parent)
+
+
+@pytest.mark.smoke
+@pytest.mark.parametrize("given", [False, True], ids=["plain", "with metadata"])
+@pytest.mark.parametrize("stop", ["conflict", "no-commit"])
+def test_link_merge_of_a_link_alone_that_does_not_commit_records_the_metadata_only_when_the_commit_is_given_it(
+    new_lore_repo, stop, given
+):
+    """After `branch merge start --link` with --metadata that stops on a conflict or runs with
+    --no-commit, the commit of the whole instance that finishes the merge records the entries on
+    the parent's revision and on the linked revision only when it is given them."""
+    parent, link_repo, link_path = diverged_link_alone(new_lore_repo, stop)
+    entries = {"change-request": "CR-9"}
+
+    parent.branch_merge_start(
+        "feature-branch",
+        message="Merge feature",
+        link=link_path,
+        no_commit=stop == "no-commit",
+        metadata=entries,
+    )
+    if stop == "conflict":
+        conflict_file = f"{link_path}/{SHARED_LINK_FILE_CONFLICT[0]['path']}"
+        parent.write_files({conflict_file: "resolved content\n"})
+        parent.branch_merge_resolve(conflict_file)
+    parent.commit("Finish the link merge", metadata=entries if given else None)
+    parent.push()
+
+    for repo in (link_repo.clone(), parent):
+        message = repo.revision_metadata_get("message").strip()
+        assert message == "Finish the link merge", message
+        if given:
+            got = metadata_value(repo.revision_metadata_get("change-request"))
+            assert got == "CR-9", got
+        else:
+            assert "change-request" not in revision_metadata_keys(repo)
+
+
+@pytest.mark.smoke
+def test_link_merge_of_a_link_alone_refuses_metadata_the_parent_cannot_hold(
+    new_lore_repo,
+):
+    """`branch merge start --link` refuses --metadata that fits on the linked merge revision but
+    takes the parent's staged metadata over the size limit, leaving the working tree and the
+    staged state as they were."""
+    parent, _link_repo = make_parent_with_link(new_lore_repo)
+    diverge(
+        parent,
+        {f"{DEFAULT_LINK_MOUNT}/feature.txt": "feature\n"},
+        {f"{DEFAULT_LINK_MOUNT}/main.txt": "main\n"},
+    )
+    hold_large_metadata(parent)
+    staged = staged_revision(parent)
+
+    with pytest.raises(LoreException) as refused:
+        parent.branch_merge_start(
+            "feature-branch",
+            message="Merge feature",
+            link=DEFAULT_LINK_MOUNT,
+            metadata={"caller": "c" * CALLER_ENTRY_SIZE},
+        )
+
+    assert refused.value.returncode == OVERSIZED, refused.value
+    assert staged_revision(parent) == staged
+    assert not os.path.exists(
+        os.path.join(parent.path, DEFAULT_LINK_MOUNT, "feature.txt")
+    )
+    assert read_text(parent, f"{DEFAULT_LINK_MOUNT}/main.txt") == "main\n"
+
+
+@pytest.mark.smoke
+def test_link_merge_of_a_link_alone_with_nothing_to_merge_ignores_metadata_the_parent_cannot_hold(
+    new_lore_repo,
+):
+    """`branch merge start --link` of a link that already holds the merged branch changes nothing
+    and succeeds with --metadata that would take the parent's staged metadata over the size limit,
+    since it creates no parent revision."""
+    parent, _link_repo = make_parent_with_link(new_lore_repo)
+    diverge(
+        parent,
+        {f"{DEFAULT_LINK_MOUNT}/feature.txt": "feature\n"},
+        {f"{DEFAULT_LINK_MOUNT}/main.txt": "main\n"},
+    )
+    parent.branch_merge_start(
+        "feature-branch", message="Merge feature", link=DEFAULT_LINK_MOUNT
+    )
+    parent.push()
+    hold_large_metadata(parent)
+    staged = staged_revision(parent)
+
+    parent.branch_merge_start(
+        "feature-branch",
+        message="Merge feature again",
+        link=DEFAULT_LINK_MOUNT,
+        metadata={"caller": "c" * CALLER_ENTRY_SIZE},
+    )
+
+    assert staged_revision(parent) == staged
+
+
+@pytest.mark.smoke
+def test_link_merge_refuses_metadata_over_the_size_limit_before_writing_a_link(
+    new_lore_repo,
+):
+    """A whole merge whose parent revision's metadata would exceed the size limit, while the
+    linked merge revision's fits, refuses before it writes the linked repository's merge, which it
+    writes ahead of the parent's, leaving the working tree and the staged state as they were."""
+    parent, _link_repo = make_parent_with_link(new_lore_repo)
+    parent.branch_create("feature-branch")
+    parent.write_commit_push(
+        "Feature link change", {f"{DEFAULT_LINK_MOUNT}/feature.txt": "feature\n"}
+    )
+    hold_large_metadata(parent)
+    parent.write_commit_push("Feature parent change", {"feature.txt": "feature\n"})
+    parent.branch_switch("main")
+    parent.write_commit_push(
+        "Main changes", {f"{DEFAULT_LINK_MOUNT}/main.txt": "main\n"}
+    )
+    staged = staged_revision(parent)
+
+    with pytest.raises(LoreException) as refused:
+        parent.branch_merge_start(
+            "feature-branch",
+            message="Merge feature",
+            inherit_metadata=["*"],
+            metadata={"caller": "c" * CALLER_ENTRY_SIZE},
+        )
+
+    assert refused.value.returncode == OVERSIZED, refused.value
+    assert staged_revision(parent) == staged
+    assert not os.path.exists(
+        os.path.join(parent.path, DEFAULT_LINK_MOUNT, "feature.txt")
+    )
+    assert not os.path.exists(os.path.join(parent.path, "feature.txt"))
+
+
+@pytest.mark.smoke
+def test_link_merge_stopped_by_a_conflict_in_a_link_keeps_the_metadata_for_the_commit(
+    new_lore_repo,
+):
+    """A whole merge with --metadata that stops on a conflict in a linked repository keeps the
+    entries, and the commit that finishes it records them on the parent's revision and on the
+    linked revision it creates."""
+    urc, link_repo, link_path = setup_link_merge_conflict(
+        new_lore_repo, files=SHARED_LINK_FILE_CONFLICT
+    )
+    urc.branch_merge_start(
+        "feature-branch", message="Merge feature", metadata={"change-request": "CR-9"}
+    )
+    conflict_file = f"{link_path}/shared-link-file.txt"
+    urc.write_files({conflict_file: "resolved content\n"})
+    urc.branch_merge_resolve(conflict_file)
+    urc.commit("Merge feature with the link conflict resolved")
+    urc.push()
+
+    for repo in (link_repo.clone(), urc):
+        got = metadata_value(repo.revision_metadata_get("change-request"))
+        assert got == "CR-9", got
+
+
+@pytest.mark.smoke
+def test_link_merge_refuses_a_link_message_taking_the_linked_revision_over_the_size_limit(
+    new_lore_repo,
+):
+    """A whole merge whose commit gives the linked revision the parent's metadata with a per-link
+    message that takes it over the size limit, while the parent's revision fits with its own
+    message, refuses before it writes, leaving the working tree and the staged state as they
+    were."""
+    parent, _link_repo = make_parent_with_link(new_lore_repo)
+    parent.branch_create("feature-branch")
+    parent.write_commit_push(
+        "Feature link change", {f"{DEFAULT_LINK_MOUNT}/feature.txt": "feature\n"}
+    )
+    hold_large_metadata(parent)
+    parent.write_commit_push("Feature parent change", {"feature.txt": "feature\n"})
+    parent.branch_switch("main")
+    parent.write_commit_push(
+        "Main changes", {f"{DEFAULT_LINK_MOUNT}/main.txt": "main\n"}
+    )
+    staged = staged_revision(parent)
+
+    with pytest.raises(LoreException) as refused:
+        parent.branch_merge_start(
+            "feature-branch",
+            message="Merge feature",
+            inherit_metadata=["*"],
+            link_messages={DEFAULT_LINK_MOUNT: "l" * CALLER_ENTRY_SIZE},
+        )
+
+    assert refused.value.returncode == OVERSIZED, refused.value
+    assert staged_revision(parent) == staged
+    assert not os.path.exists(
+        os.path.join(parent.path, DEFAULT_LINK_MOUNT, "feature.txt")
+    )
+    assert not os.path.exists(os.path.join(parent.path, "feature.txt"))
+
+
+@pytest.mark.smoke
+def test_link_merge_into_a_link_alone_sets_the_metadata_on_the_target_revision(new_lore_repo):
+    """`branch merge into --link` sets --metadata on the revision it creates on the target
+    branch."""
+    parent, _link_repo = make_parent_with_link(new_lore_repo)
+    parent.branch_create("feature-branch")
+    parent.write_commit_push(
+        "Feature changes", {f"{DEFAULT_LINK_MOUNT}/feature.txt": "feature\n"}
+    )
+
+    parent.branch_merge_into(
+        "main",
+        "Merge feature into main",
+        link=DEFAULT_LINK_MOUNT,
+        metadata={"change-request": "CR-9"},
+    )
+
+    got = metadata_value(
+        parent.revision_metadata_get("change-request", revision="main@LATEST")
+    )
+    assert got == "CR-9", got
+
+
+@pytest.mark.smoke
+def test_link_merge_into_sets_the_metadata_on_the_linked_merge_revision(new_lore_repo):
+    """`branch merge into` sets --metadata on the merge revision it creates in a linked
+    repository, as on the revision it creates on the target branch."""
+    repo, outer, inner = link_holding_a_link_added_on_branch(
+        new_lore_repo, LINK_FILE_EDITS[1], {}
+    )
+    merge_main_into_feature(repo)
+    move_linked_main_inside(outer, {"c.txt": LINK_FILE_EDITS[2]})
+
+    repo.branch_merge_into(
+        "main", "Merge feature into main", metadata={"change-request": "CR-9"}
+    )
+
+    for holder, revision in ((repo, "main@LATEST"), (inner.clone(), None)):
+        got = metadata_value(
+            holder.revision_metadata_get("change-request", revision=revision)
+        )
+        assert got == "CR-9", got
+
+
+@pytest.mark.smoke
+def test_link_merge_into_refuses_metadata_over_the_size_limit_before_committing(new_lore_repo):
+    """`branch merge into` whose revision on the target branch would hold metadata over the size
+    limit, while the merge revisions it commits ahead of it in linked repositories fit, refuses
+    before it commits any, leaving the target branch and each linked repository's branch as they
+    were."""
+    repo, outer, inner = link_holding_a_link_added_on_branch(
+        new_lore_repo, LINK_FILE_EDITS[1], {}
+    )
+    merge_main_into_feature(repo)
+    move_linked_main_inside(outer, {"c.txt": LINK_FILE_EDITS[2]})
+    hold_large_metadata(repo)
+    repo.write_commit_push("Feature parent change", {"feature.txt": "feature\n"})
+    latest = {
+        name: holder.branch_info("main").remote_latest
+        for name, holder in (("parent", repo), ("outer", outer), ("inner", inner))
+    }
+
+    with pytest.raises(LoreException) as refused:
+        repo.branch_merge_into(
+            "main",
+            "Merge feature into main",
+            inherit_metadata=["*"],
+            metadata={"caller": "c" * CALLER_ENTRY_SIZE},
+        )
+
+    assert refused.value.returncode == OVERSIZED, refused.value
+    assert {
+        name: holder.branch_info("main").remote_latest
+        for name, holder in (("parent", repo), ("outer", outer), ("inner", inner))
+    } == latest
+
+
+@pytest.mark.smoke
+def test_link_merge_all_takes_link_changes_out_of_view(new_lore_repo, scratch_dir):
+    """A merge under a view merges a link whose incoming changes are all at paths the view
+    excludes, rather than skipping it as holding no content divergence."""
+    link_path = "linked"
+    urc, _link_repo = make_parent_with_link(
+        new_lore_repo,
+        link_path,
+        {"x.bat": "base\n", "keep.txt": "base\n"},
+        {"top.txt": "base\n"},
+    )
+    view_filter = scratch_dir("viewfilter", create=True) / "view_filter.txt"
+    view_filter.write_text("*.bat\n")
+    clone = urc.clone(view=str(view_filter))
+
+    diverge(urc, {f"{link_path}/x.bat": "feature\n"}, {"top.txt": "main\n"})
+    clone.revision_sync()
+    clone.branch_merge_start("feature-branch", message="Merge feature-branch")
+    clone.push()
+    assert not clone.path_exists(f"{link_path}/x.bat")
+
+    verify = urc.clone()
+    assert verify.read_files()[f"{link_path}/x.bat"] == "feature\n"

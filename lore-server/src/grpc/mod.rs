@@ -58,6 +58,7 @@ use lore_revision::runtime::Cancellation;
 use lore_revision::scope::ScopeError;
 use lore_revision::state::StateError;
 use lore_storage::StoreError;
+use lore_storage::error::StorageError;
 use lore_telemetry::InstrumentProvider;
 use lore_transport::grpc::CORRELATION_ID_HEADER;
 use lore_transport::grpc::PARTITION_ID_KEY;
@@ -291,6 +292,32 @@ pub fn link_read_authorizer(
     })
 }
 
+/// The user agent a hook context at `point` carries for `request`: its `user-agent` header, when a
+/// hook is registered for `point` and the header holds a valid user agent
+/// ([`valid_user_agent`](crate::protocol::client_identify::valid_user_agent)). Without such a hook
+/// it reads no header, so a request no hook observes does no extra work.
+#[lore_macro::test_pub]
+pub(crate) fn hook_user_agent<T>(
+    request: &tonic::Request<T>,
+    hook_dispatcher: &HookDispatcher,
+    point: HookPoint,
+) -> Option<String> {
+    if !hook_dispatcher.has_hooks(point) {
+        return None;
+    }
+    metadata_user_agent(request.metadata(), "user-agent")
+}
+
+/// The user agent the `key` entry of `metadata` holds, when it holds a valid one
+/// ([`valid_user_agent`](crate::protocol::client_identify::valid_user_agent)).
+pub(crate) fn metadata_user_agent(
+    metadata: &tonic::metadata::MetadataMap,
+    key: &str,
+) -> Option<String> {
+    let value = metadata.get(key)?;
+    crate::protocol::client_identify::valid_user_agent(value.as_bytes()).map(str::to_owned)
+}
+
 pub fn get_user_id(extensions: &Extensions) -> String {
     let auth = extensions.get::<AuthorizationToken>();
     get_user_id_from_token_ref(auth)
@@ -332,11 +359,14 @@ pub(crate) struct BranchWriteFollowUp<P> {
 
 /// Creates `branch` in `repository`, as `lore_revision::branch::create_at` does without a dry run
 /// or linked repositories, in the scope [`new_branch_scope`] resolves from `scope`, the scope the
-/// request names, in a task that runs to its end ([`run_detached`]). The create is given that scope
-/// where it isn't the default scope, and `None` for the default scope, so a default-scope branch
+/// request names, in a task that runs to its end ([`run_detached`]). A default-scope branch
 /// stores no `scope` key, whether the request named the default scope or the branch inherited it.
 /// A create that restores the branch records the scope the request names, and keeps the branch's
-/// scope where it names none. The scope is resolved after the create's argument checks
+/// scope where it names none. A create that names no scope is refused with `FailedPrecondition`
+/// where the scope the restored branch keeps, or the scope a new branch inherits from an archived
+/// branch, is purged ([`lore_revision::branch::CreateScope::InheritedKnown`]): that check reads the
+/// scope's metadata key once, and not for the default scope or a scope inherited from a live
+/// branch. The scope is resolved after the create's argument checks
 /// ([`lore_revision::branch::check_create_arguments`]) and before it writes anything: where the
 /// scope is refused, the task answers that refusal and writes nothing. Once the create succeeds,
 /// the task sends its notification, spawns its post hooks and counts it, with what `follow_up`
@@ -360,16 +390,8 @@ pub(crate) fn create_branch_detached(
         if let Err(err) = lore_revision::branch::check_create_arguments(branch, &name) {
             return Ok(Err(err));
         }
-        let named = scope.is_some();
         let scope = new_branch_scope(&repository, scope, &stack).await?;
         let repository_id = repository.id;
-        let scope =
-            (scope != lore_revision::scope::default_scope_id(repository_id)).then_some(scope);
-        let scope = if named {
-            lore_revision::branch::CreateScope::Named(scope)
-        } else {
-            lore_revision::branch::CreateScope::Inherited(scope)
-        };
         let created = lore_revision::branch::create_at(
             repository,
             &get_write_token(),
@@ -386,6 +408,7 @@ pub(crate) fn create_branch_detached(
         .await;
         let branch = match created {
             Ok(created) => created.branch,
+            Err(err) if err.is_not_found() => return Err(purged_scope_status(&err)),
             Err(err) => return Ok(Err(err)),
         };
         follow_up
@@ -406,7 +429,8 @@ pub(crate) fn create_branch_detached(
 
 /// The scope a create with `stack` in `repository` gives its branch: `named`, where the request
 /// names one, which must be a live scope of the repository, as the default scope is, and otherwise
-/// the scope the branch inherits from `stack` ([`lore_revision::branch::inherited_scope`]).
+/// the scope the branch inherits from `stack` ([`lore_revision::branch::inherited_scope`]), which
+/// the create checks isn't purged. The default scope is given as `None`.
 ///
 /// Answers `FailedPrecondition` where `named` is an unknown or archived scope, `ResourceExhausted`
 /// where a read is throttled, and `Internal` where a read fails. Writes nothing.
@@ -414,23 +438,49 @@ async fn new_branch_scope(
     repository: &Arc<lore_revision::repository::RepositoryContext>,
     named: Option<lore_revision::scope::ScopeId>,
     stack: &[lore_base::types::BranchPoint],
-) -> Result<lore_revision::scope::ScopeId, Status> {
+) -> Result<lore_revision::branch::CreateScope, Status> {
     let Some(named) = named else {
         return lore_revision::branch::inherited_scope(repository.clone(), stack)
             .await
             .filter_slow_down()?
+            .map(lore_revision::branch::CreateScope::InheritedKnown)
             .warn_map_err(|err| Status::internal(err.to_string()));
     };
     let live = lore_revision::scope::is_live(repository.clone(), named)
         .await
         .filter_slow_down()?
         .warn_map_err(|err| Status::internal(err.to_string()))?;
-    if live {
-        Ok(named)
-    } else {
-        Err(Status::failed_precondition(format!(
+    if !live {
+        return Err(Status::failed_precondition(format!(
             "The scope {named} is not a live scope of the repository"
-        )))
+        )));
+    }
+    let named = (named != lore_revision::scope::default_scope_id(repository.id)).then_some(named);
+    Ok(lore_revision::branch::CreateScope::Named(named))
+}
+
+/// The status of a create refused with `err` because the branch would be in a purged scope, which
+/// names the scope as `err` describes it ([`described`]).
+fn purged_scope_status(err: &BranchError) -> Status {
+    Status::failed_precondition(format!(
+        "The branch's scope is gone, as it was purged ({}): name another scope to restore or \
+         create the branch, or merge the branch by its ID",
+        described(err)
+    ))
+}
+
+/// The message of `err`, followed by the last context its trace holds: the scope, for the errors
+/// the scope writes and the purged-scope check of a branch create build.
+pub(crate) fn described(err: &(impl lore_error_set::HasTrace + std::fmt::Display)) -> String {
+    match err
+        .trace()
+        .locations()
+        .iter()
+        .rev()
+        .find_map(|location| location.context())
+    {
+        Some(context) => format!("{err}: {context}"),
+        None => err.to_string(),
     }
 }
 
@@ -681,6 +731,57 @@ pub fn read_proposed_metadata(
         refuse_doubled_keys(&metadata)?;
         Ok(metadata)
     })
+}
+
+/// Refuses `proposed`, metadata a client offers to be stored in place of `current`, with
+/// `not_found` where an address value it adds names content the immutable store of `repository`
+/// does not hold whole or whose fragment lists are malformed, as
+/// [`lore_storage::defragment::check_held`] checks it without reading the content, and with
+/// `internal` where the store fails. An address value `current` holds is not checked again.
+pub async fn validate_binary_blobs(
+    repository: &lore_revision::repository::RepositoryContext,
+    current: &lore_revision::metadata::Metadata,
+    proposed: &lore_revision::metadata::Metadata,
+) -> Result<(), Status> {
+    let mut held = current.address_values();
+    held.sort_unstable();
+    let mut added = proposed.address_values();
+    added.sort_unstable();
+    added.dedup();
+    added.retain(|address| held.binary_search(address).is_err());
+
+    let store = repository.immutable_store();
+    let options = lore_revision::immutable::read_options_from_repository(repository)
+        .with_cache()
+        .with_strict_local();
+    let mut check = lore_storage::defragment::HeldCheck::default();
+    for address in added {
+        check_request_cancelled()?;
+        match lore_storage::defragment::check_held(
+            &store,
+            repository.id,
+            address,
+            options,
+            &mut check,
+        )
+        .await
+        .filter_cancelled()?
+        .filter_slow_down()?
+        {
+            Ok(()) => {}
+            Err(err) if err.is_address_not_found() || err.is_invalid_arguments() => {
+                return Err(Status::not_found(format!(
+                    "binary blob not found: {address}"
+                )));
+            }
+            Err(err) => {
+                return Err(warn_error_to_status(&err, |err| {
+                    Status::internal(format!("failed to check binary blob {address}: {err}"))
+                }));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Refuses `metadata`, which a client offers to be stored, with `invalid_argument` where it holds
@@ -994,6 +1095,7 @@ impl_filter_slow_down!(
     RepositoryMetadataError,
     ScopeError,
     StateError,
+    StorageError,
     StoreError,
 );
 
@@ -1097,7 +1199,9 @@ impl_filter_cancelled!(
     DiffError,
     LinkError,
     RepositoryError,
-    StateError
+    ScopeError,
+    StateError,
+    StorageError
 );
 
 /// Converts a failed result into `Ok(None)` when `discard` accepts the error,

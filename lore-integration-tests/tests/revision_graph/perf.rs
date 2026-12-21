@@ -19,7 +19,7 @@
 //! A benchmark prints the fastest and the median time of a call, in microseconds, for each side of
 //! a comparison; its doc says what each side reads. The allocation report counts with the
 //! `allocount.c` interposer preloaded and the system allocator selected, as
-//! `lore-revision/tests/path_allocations.rs` does, and prints no figure without them:
+//! `lore-revision/tests/standalone/path_allocations.rs` does, and prints no figure without them:
 //!
 //! ```text
 //! gcc -shared -fPIC -O2 -o /tmp/libcount.so scripts/allocations/allocount.c
@@ -176,11 +176,13 @@ async fn local_only_calls_start_no_session() {
 
 /// `revision_resolve` of the latest of a branch the remote lacks, with the `remote` flag and a
 /// fresh correlation id, reads no blob at the remote and starts no session. The same call for the
-/// default branch reads its latest's state and metadata there, and starts one.
+/// default branch, whose latest the local store lacks, reads its latest's state and metadata there,
+/// and starts one.
 #[tokio::test]
 async fn a_remote_call_that_reads_no_blob_starts_no_session() {
     let f = fixture().await;
-    seed_main(&f).await;
+    let seeded = seed_main(&f).await;
+    publish_from_another_handle(&f, f.default_branch, seeded).await;
     let connection = connection_for(&f.url, f.repository).await;
     let before = connection.storage_session_starts();
     let starts = || connection.storage_session_starts() - before;

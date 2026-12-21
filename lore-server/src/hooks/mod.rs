@@ -53,6 +53,9 @@
 //! - [`HookPoint::BranchDelete`] - When a branch is deleted
 //! - [`HookPoint::RepositoryCreate`] - When a new repository is created
 //! - [`HookPoint::Obliterate`] - When data is obliterated
+//! - [`HookPoint::Lock`] - When an acquisition grants a branch new locks (post-handlers only)
+//! - [`HookPoint::StorageUsage`] - When a usage window reports its storage totals
+//!   (post-handlers only)
 //!
 //! # Status Codes
 //!
@@ -242,6 +245,9 @@ pub mod dispatch;
 pub mod registry;
 pub mod traits;
 
+// Auto-discovered hook modules
+pub mod command;
+
 // Re-export commonly used items at the module level
 pub use context::HookContext;
 pub use context::HookContextBuilder;
@@ -268,6 +274,5 @@ pub use traits::StatusCode;
 /// * `registry` - The hook registry to register hooks with
 /// * `ctx` - Registration context providing runtime dependencies for hook factories
 pub fn register_all_hooks(registry: &mut HookRegistry, ctx: &HookRegistrationContext) {
-    // No hooks discovered - registry will be empty
-    let _ = (registry, ctx); // Suppress unused variable warnings
+    command::register(registry, ctx);
 }

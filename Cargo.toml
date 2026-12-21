@@ -7,6 +7,7 @@ members = [
     "lore-capi",
     "lore-chaos-client",
     "lore-client",
+    "lore-client/tests",
     "lore-credential",
     "lore-error-set",
     "lore-error-set-macro",
@@ -19,13 +20,16 @@ members = [
     "lore-proto",
     "lore-revision",
     "lore-server",
+    "lore-server/tests",
     "lore-storage",
     "lore-telemetry",
+    "lore-test-launcher",
     "lore-transport",
+    "lore-workspace-hack",
 ]
 
 [workspace.package]
-version = "0.15.1-nightly"
+version = "0.16.2-nightly"
 
 [workspace.lints.rust]
 future_incompatible = { level = "warn", priority = -1 }
@@ -104,6 +108,7 @@ zero_sized_map_values = "warn"
 lore = { path = "lore" }
 lore-aws = { path = "lore-aws" }
 lore-base = { path = "lore-base" }
+lore-client = { path = "lore-client" }
 lore-credential = { path = "lore-credential" }
 lore-error-set = { path = "lore-error-set" }
 lore-error-set-macro = { path = "lore-error-set-macro" }
@@ -117,6 +122,7 @@ lore-server = { path = "lore-server" }
 lore-storage = { path = "lore-storage" }
 lore-telemetry = { path = "lore-telemetry" }
 lore-transport = { path = "lore-transport" }
+lore-workspace-hack = { path = "lore-workspace-hack" }
 anstyle = "1.0.11"
 anstream = "1.0.0"
 anyhow = "1.0.103"
@@ -188,7 +194,7 @@ pin-project = "1.1.10"
 proc-macro2 = "1"
 prost = "0.14.1"
 prost-types = "0.14.1"
-quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls-ring", "bloom"] }
+quinn = { version = "=0.11.12", default-features = false, features = ["runtime-tokio", "rustls-ring", "bloom"] }
 quinn-proto = { version = "=0.11.19", default-features = false }
 quote = "1.0.40"
 rand = "0.9.2"
@@ -259,39 +265,62 @@ zerocopy = { version = "0.8.26", features = [
     "simd",
 ] }
 
-# Note: we currently control debug symbol splitting in .cargo/config.toml
+# The Windows target's rustflags in .cargo/config.toml set split-debuginfo, and take precedence over
+# every profile's setting. On macOS, `off` runs no `dsymutil` and deletes the object files of the
+# crate being linked, which in a `release-lto` build hold all of its Rust code, so a macOS
+# `release-lto` build has debug information only as the macOS note in .cargo/config.toml says.
 
 # Unoptimized builds, and the `test` profile that inherits from this one. Every
-# test target links the whole workspace, so full DWARF is copied into each of
-# them: it dominates link time, the size of the target directory and the
-# linker's peak memory. Line tables keep file and line in a backtrace, which is
-# what a failing test reports, and drop the type and variable information a
-# debugger would use.
+# test target links the whole workspace, so the debug information a link copies
+# goes into each of them: it adds to link time, the size of the target directory
+# and the linker's peak memory. Line tables keep file and line in a backtrace,
+# which is what a failing test reports, and drop the type and variable
+# information a debugger would use.
 [profile.dev]
 debug = "line-tables-only"
+# On Linux, rustc keeps most of each crate's debug information in `.dwo` files in the target
+# directory, and each binary keeps its line tables and the paths of those files. A binary run where
+# they can't be read, as on another machine or after `cargo clean`, reports file and line but not
+# inlined frames. An incremental build adds the `.dwo` files of the code it compiles and removes
+# none, so the target directory grows until `cargo clean`. On macOS, the debug information stays in
+# the object files in the target directory, which each binary names, and no `.dSYM` is made: a
+# binary run where they can't be read reports no file and line. Windows builds ignore this setting
+# and keep their debug information in a `.pdb` file.
+split-debuginfo = "unpacked"
 
-# Fast build suitable for local development
+# Tests and local builds. It builds faster than the shipped `release-lto`, and its code runs slower.
 [profile.release]
 debug = "line-tables-only"
+# Where this keeps the debug information on each platform: see `split-debuginfo` in `dev`.
+split-debuginfo = "unpacked"
 incremental = true
 debug-assertions = true
-panic = "abort"
-
-# Faster to build than the `release` profile, for rapid iteration when debugging
-[profile.iteration]
-inherits = "release"
+# Integer overflow panics, as in `dev`. Unset, Cargo turns overflow checks off here even with
+# `debug-assertions = true`.
+overflow-checks = true
+# Off, even the thin link-time optimization that rustc applies by default across the code
+# generation units of each crate: with that, a crate rebuilt after an edit generates about half of
+# its units again or more. `release-lto` sets its own. See ADR-00066.
 lto = "off"
 
-# The actual release build
+# The shipped binaries' build
 [profile.release-lto]
 inherits = "release"
 incremental = false
 opt-level = 3
 # Full debug info more than doubles the memory of the fat-LTO links, and nearly doubles their time.
 debug = "line-tables-only"
+# Overrides `release`: the shipped binaries run away from their target directory, so they keep all
+# their debug information in the binary.
+split-debuginfo = "off"
 lto = "fat"
 codegen-units = 4
 debug-assertions = false
+# Overrides `release`: integer overflow wraps in the shipped binaries.
+overflow-checks = false
+# Only here, not in `release`: tests always build with unwind, so an abort in `release` makes
+# `cargo test --release` compile every library twice, once per panic strategy. See ADR-00063.
+panic = "abort"
 
 # Package overrides. Use this if you want to generate debug info or de-optimise a specific package
 #[profile.release.package.lore-revision]
@@ -308,6 +337,7 @@ debug-assertions = false
 debug-assertions = false
 
 [patch.crates-io]
+quinn = { path = "vendor/quinn" }
 quinn-proto = { path = "vendor/quinn-proto" }
 # Fixes a `**` backtracking defect that made the filter silently under-exclude;
 # see vendor/glob-match/Cargo.toml.

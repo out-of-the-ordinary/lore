@@ -29,6 +29,7 @@ use lore::interface::LoreRepositoryListArgs;
 use lore::interface::LoreRepositoryMetadataClearArgs;
 use lore::interface::LoreRepositoryMetadataGetArgs;
 use lore::interface::LoreRepositoryMetadataSetArgs;
+use lore::interface::LoreRepositoryPrefetchArgs;
 use lore::interface::LoreRepositoryStatusArgs;
 use lore::interface::LoreRepositoryStoreImmutableQueryArgs;
 use lore::interface::LoreRepositoryVerifyFragmentArgs;
@@ -408,6 +409,23 @@ pub enum RepositoryCommands {
     /// them.
     Clone(Box<RepositoryCloneArgs>),
 
+    /// Fetch a revision's tree and file content into a local store ahead of demand
+    ///
+    /// Fetches into the store of the repository instance the command runs in, or with `--url`,
+    /// into the shared store for that remote URL, which is created if it does not exist. The
+    /// command returns when the prefetch ends. It fetches the paths a prefetch file names, or
+    /// with `--all`, the content of every file of the revision. Either way it fetches what the
+    /// revision's links mount. Inside an instance it keeps to the instance's view filter, and
+    /// `--all` also fetches what the instance's layers mount. A prefetch file's path below a
+    /// layer is fetched only in an SWFS instance that serves the revision, and is skipped
+    /// elsewhere. A path the revision does not hold is skipped.
+    ///
+    /// An item that fails to fetch does not stop the prefetch. The first items that fail are
+    /// each printed, and past a limit the rest are counted. An item that fails for a cause
+    /// already printed, as a path below a link that failed to load, is counted and not printed.
+    /// The command then exits with the error code of its highest-severity failure.
+    Prefetch(RepositoryPrefetchArgs),
+
     /// Delete a repository
     Delete(RepositoryDeleteArgs),
 
@@ -472,7 +490,12 @@ pub enum RepositoryInstanceCommands {
     /// revision, paths that now hold a different instance, and registrations whose data is missing
     /// from the local store or malformed. An SWFS instance is kept while its `.lore` remains in the
     /// external root, even when it's not mounted, and so is an instance whose external directory
-    /// can't be checked, as while the external root is unavailable.
+    /// can't be checked, as while the external root is unavailable. Paths are judged as this
+    /// machine sees them, so this can discard work: an instance in use on another machine or in
+    /// another container is removed too, and loses its current
+    /// branch, current revision and staged state. Its files stay, but it no longer opens and has
+    /// to be cloned again. Run with --dry-run first to list what would be removed and remove
+    /// nothing
     Prune,
     /// Delete the current instance: unmount (if a virtual instance), deregister from mutable store, and delete associated directories
     Delete,
@@ -1158,6 +1181,105 @@ fn format_clone_retain_replace(retain: u64, replace: u64) -> String {
     } else {
         String::default()
     }
+}
+
+/// Arguments of `lore repository prefetch`.
+#[derive(Args)]
+#[lore_macro::test_pub]
+pub struct RepositoryPrefetchArgs {
+    /// Path to a prefetch file, as `lore clone --prefetch` takes one: one repository-relative
+    /// path per line, a directory ending with `/`, `/` for the root
+    #[clap(
+        value_name = "file",
+        required_unless_present = "all",
+        conflicts_with = "all"
+    )]
+    file: Option<String>,
+
+    /// Fetch the content of every file of the revision instead of the paths a prefetch file
+    /// names
+    #[clap(long)]
+    all: bool,
+
+    /// URL of the repository to fetch, as `lore clone` takes it. Fetches into the shared store
+    /// for that URL instead of the store of the instance the command runs in
+    #[clap(long, value_name = "url")]
+    url: Option<String>,
+
+    /// Revision to fetch. Defaults to the latest revision on the remote of the instance's
+    /// current branch, or of the repository's default branch with `--url`
+    #[clap(long, value_name = "revision")]
+    revision: Option<String>,
+
+    /// Branch whose latest revision on the remote to fetch
+    #[clap(long, value_name = "branch", conflicts_with = "revision")]
+    branch: Option<String>,
+
+    /// Directory holding the shared store to fetch into, instead of the default one for the
+    /// remote
+    #[clap(long, value_name = "path", requires = "url")]
+    shared_store_path: Option<String>,
+}
+
+fn handle_repository_prefetch(globals: LoreGlobalArgs, args: &RepositoryPrefetchArgs) -> u8 {
+    let revision = match args.branch.as_ref() {
+        Some(branch) => LoreString::from(&format!("{branch}@latest")),
+        None => args.revision.as_ref().into(),
+    };
+    let prefetch_args = LoreRepositoryPrefetchArgs {
+        repository_url: args.url.as_ref().into(),
+        revision,
+        prefetch: args.file.as_ref().into(),
+        all: args.all as u8,
+        shared_store_path: args.shared_store_path.as_ref().into(),
+    };
+
+    let bar = ProgressBar::new_spinner("Prefetching...");
+    let callback = output_formatter().unwrap_or(Some(
+        (Box::new(move |event: &LoreEvent| match event {
+            LoreEvent::RepositoryPrefetchBegin(data) => {
+                println!("Prefetching revision {}", data.revision);
+            }
+            LoreEvent::RepositoryPrefetchProgress(data) => {
+                bar.set_message(format!(
+                    "Prefetching... {} fetched, {} failed",
+                    format_bytes_to_string(data.count.bytes_fetched),
+                    data.count.failed
+                ));
+            }
+            LoreEvent::RepositoryPrefetchItemFailed(data) => {
+                if data.path.is_empty() {
+                    println!("Failed: {}", data.error.message);
+                } else {
+                    println!("Failed {}: {}", data.path, data.error.message);
+                }
+            }
+            LoreEvent::RepositoryPrefetchManyFailed(data) => {
+                println!(
+                    "More than {} items failed to fetch. The rest are counted, not listed.",
+                    data.reported
+                );
+            }
+            LoreEvent::RepositoryPrefetchEnd(data) => {
+                println!(
+                    "Prefetched revision {}: {} files, {} directories, {} node blocks, {} \
+                     skipped, {} failed, {} fetched",
+                    data.revision,
+                    data.count.files,
+                    data.count.directories,
+                    data.count.blocks,
+                    data.count.skipped,
+                    data.count.failed,
+                    format_bytes_to_string(data.count.bytes_fetched)
+                );
+            }
+            LoreEvent::Complete(_) => {}
+            LoreEvent::Maintenance(data) => util::handle_maintenance_event(data),
+            _ => (),
+        }) as EventCallbackFn)
+            .with_defaults(),
+    ));
+    run_command(globals, prefetch_args.into(), callback) as u8
 }
 
 #[allow(clippy::unnecessary_unwrap)]
@@ -1867,6 +1989,7 @@ pub fn handle_repository_commands(cmd: &RepositoryCommands, globals: LoreGlobalA
         RepositoryCommands::Delete(args) => handle_repository_delete(globals, args),
         RepositoryCommands::Rename(args) => handle_repository_rename(globals, args),
         RepositoryCommands::Clone(args) => handle_repository_clone(globals, args),
+        RepositoryCommands::Prefetch(args) => handle_repository_prefetch(globals, args),
         RepositoryCommands::Verify(args) => handle_repository_verify(globals, args),
         RepositoryCommands::Dump(args) => handle_repository_dump(
             globals,
@@ -1913,10 +2036,10 @@ fn instance_stale_suffix(stale: u8) -> &'static str {
     }
 }
 
-/// Suffix for the `vfs_type` value of a `RepositoryInstance` event: the VFS of a virtual
-/// instance, and a mark on an instance whose VFS can't be read. An ordinary instance gets none,
-/// and neither does an instance whose VFS is unknown.
-fn instance_vfs_suffix(vfs: LoreRepositoryInstanceVfs) -> &'static str {
+/// Suffix for the VFS `vfs` of a listed instance: the VFS of a virtual instance, and a mark on
+/// an instance whose VFS can't be read. An ordinary instance gets none, and neither does an
+/// instance whose VFS is unknown.
+pub(super) fn instance_vfs_suffix(vfs: LoreRepositoryInstanceVfs) -> &'static str {
     match vfs {
         LoreRepositoryInstanceVfs::Unknown | LoreRepositoryInstanceVfs::None => "",
         LoreRepositoryInstanceVfs::Swfs => " swfs",
@@ -1925,10 +2048,10 @@ fn instance_vfs_suffix(vfs: LoreRepositoryInstanceVfs) -> &'static str {
     }
 }
 
-/// Suffix for the `mount_state` value of a `RepositoryInstance` event whose `vfs_type` is `vfs`.
-/// Only a virtual instance gets one: an ordinary instance has no mount, and an instance whose
-/// VFS is unknown or can't be read may be ordinary.
-fn instance_mount_suffix(
+/// Suffix for the mount state `mount_state` of a listed instance whose VFS is `vfs`. Only a
+/// virtual instance gets one: an ordinary instance has no mount, and an instance whose VFS is
+/// unknown or can't be read may be ordinary.
+pub(super) fn instance_mount_suffix(
     vfs: LoreRepositoryInstanceVfs,
     mount_state: LoreRepositoryInstanceMountState,
 ) -> &'static str {
@@ -1976,29 +2099,48 @@ fn handle_repository_instance_list(globals: LoreGlobalArgs) -> u8 {
 
 fn handle_repository_instance_prune(globals: LoreGlobalArgs) -> u8 {
     let args = lore::repository::LoreRepositoryInstancePruneArgs {};
+    let dry_run = globals.dry_run();
+    let pruned = if dry_run { "Would prune" } else { "Pruned" };
 
     let pruned_count = Arc::new(std::sync::atomic::AtomicU32::new(0));
     let pruned_count_clone = pruned_count.clone();
+    // The instances removed, which a registration whose data is lost is not.
+    let instance_count = std::sync::atomic::AtomicU32::new(0);
     let callback = output_formatter().unwrap_or(Some(
         (Box::new(move |event: &LoreEvent| match event {
             LoreEvent::Complete(_) => {
                 let count = pruned_count_clone.load(std::sync::atomic::Ordering::Relaxed);
                 if count > 0 {
-                    println!("Pruned {count} stale instance(s)");
+                    println!("{pruned} {count} stale instance(s)");
                 } else {
                     println!("No stale instances found");
+                }
+                let instances = instance_count.load(std::sync::atomic::Ordering::Relaxed);
+                if instances > 0 && dry_run {
+                    println!(
+                        "Nothing was removed. Pruning discards the current branch, current \
+                         revision and staged state of each instance listed, including one in \
+                         use elsewhere that this machine doesn't see"
+                    );
+                } else if instances > 0 {
+                    println!(
+                        "The current branch, current revision and staged state of each \
+                         instance listed are discarded. One still in use elsewhere no longer \
+                         opens: delete it and clone it again"
+                    );
                 }
             }
             LoreEvent::RepositoryInstance(data) => {
                 pruned_count_clone.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 if data.stale == 4 {
                     println!(
-                        "  Pruned a registration whose data is missing from the local store or \
-                         malformed"
+                        "  {pruned} a registration whose data is missing from the local store \
+                         or malformed"
                     );
                 } else {
+                    instance_count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     println!(
-                        "  Pruned {} {}{}",
+                        "  {pruned} {} {}{}",
                         data.instance_id,
                         data.path,
                         instance_stale_suffix(data.stale)

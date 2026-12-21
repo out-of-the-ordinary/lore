@@ -195,6 +195,13 @@ def _inherit_metadata_args(keys: list[str] | None) -> list[str]:
     return [arg for key in keys or [] for arg in ("--inherit-metadata", key)]
 
 
+def _metadata_args(metadata: dict[str, str] | None) -> list[str]:
+    """Repeat --metadata once per key, as the flag takes one <key>=<value> each."""
+    return [
+        arg for key, value in (metadata or {}).items() for arg in ("--metadata", f"{key}={value}")
+    ]
+
+
 def _link_message_args(link_messages: dict[str, str] | None) -> list[str]:
     return [
         arg
@@ -378,6 +385,7 @@ class Lore:
         search_limit: int | None = None,
         search_nearest: bool = False,
         no_gc: bool = False,
+        no_log_file: bool = False,
         non_interactive: bool = False,
         stats: int | None = None,
         event_interval: int | None = None,
@@ -415,6 +423,7 @@ class Lore:
             + (["--search-limit", str(search_limit)] if search_limit else [])
             + (["--search-nearest"] if search_nearest else [])
             + (["--no-gc"] if no_gc else [])
+            + (["--no-log-file"] if no_log_file else [])
             + (["--non-interactive"] if non_interactive else [])
             + ([f"--stats={stats}"] if stats is not None else [])
             + (
@@ -822,6 +831,9 @@ class Lore:
     def scope_archive(self, id: str, **kwargs: Unpack[GlobalOptions]):
         return self.run(["scope", "archive", id], **kwargs)
 
+    def scope_purge(self, scope: str, **kwargs: Unpack[GlobalOptions]):
+        return self.run(["scope", "purge", scope], **kwargs)
+
     def branch_switch(
         self,
         name: str | None = None,
@@ -849,6 +861,7 @@ class Lore:
         message: str | None = None,
         inherit_metadata: list[str] | None = None,
         link_messages: dict[str, str] | None = None,
+        metadata: dict[str, str] | None = None,
         **kwargs: Unpack[GlobalOptions],
     ):
         return self.run(
@@ -857,7 +870,8 @@ class Lore:
             + (["--id", repo_id] if repo_id else [])
             + (["--message", message] if message else [])
             + _inherit_metadata_args(inherit_metadata)
-            + _link_message_args(link_messages),
+            + _link_message_args(link_messages)
+            + _metadata_args(metadata),
             **kwargs,
         )
 
@@ -883,6 +897,7 @@ class Lore:
         link: str | None = None,
         ignore_links: bool = False,
         inherit_metadata: list[str] | None = None,
+        metadata: dict[str, str] | None = None,
         **kwargs: Unpack[GlobalOptions],
     ):
         return self.run(
@@ -896,7 +911,8 @@ class Lore:
             + (["--id", repo_id] if repo_id else [])
             + (["--link", link] if link else [])
             + (["--ignore-links"] if ignore_links else [])
-            + _inherit_metadata_args(inherit_metadata),
+            + _inherit_metadata_args(inherit_metadata)
+            + _metadata_args(metadata),
             **kwargs,
         )
 
@@ -910,6 +926,8 @@ class Lore:
         dry_run: bool = False,
         ignore_links: bool = False,
         link_messages: dict[str, str] | None = None,
+        inherit_metadata: list[str] | None = None,
+        metadata: dict[str, str] | None = None,
         **kwargs: Unpack[GlobalOptions],
     ):
         return self.run(
@@ -921,7 +939,9 @@ class Lore:
             + (["--link", link] if link else [])
             + (["--dry-run"] if dry_run else [])
             + (["--ignore-links"] if ignore_links else [])
-            + _link_message_args(link_messages),
+            + _link_message_args(link_messages)
+            + _inherit_metadata_args(inherit_metadata)
+            + _metadata_args(metadata),
             **kwargs,
         )
 
@@ -2615,6 +2635,7 @@ class Lore:
         layer: str | None = None,
         layer_messages: dict[str, str] | None = None,
         no_verify: bool = False,
+        metadata: dict[str, str] | None = None,
         **kwargs: Unpack[GlobalOptions],
     ):
         if message is None:
@@ -2630,7 +2651,8 @@ class Lore:
             + _link_message_args(link_messages)
             + (["--layer", layer] if layer else [])
             + layer_args
-            + (["--no-verify"] if no_verify else []),
+            + (["--no-verify"] if no_verify else [])
+            + _metadata_args(metadata),
             **kwargs,
         )
 
@@ -3207,6 +3229,7 @@ class GlobalOptionsParseable(TypedDict, total=False):
     search_limit: int
     search_nearest: bool
     no_gc: bool
+    no_log_file: bool
 
 
 class GlobalOptions(TypedDict, total=False):
@@ -3234,5 +3257,6 @@ class GlobalOptions(TypedDict, total=False):
     search_limit: int
     search_nearest: bool
     no_gc: bool
+    no_log_file: bool
     non_interactive: bool
     event_interval: int

@@ -609,7 +609,10 @@ revision involved. An application opens a storage handle and operates on content
   the same way, without its payload. A write to the remote can first ask whether the remote
   already holds each fragment at its exact address, and send no payload for one it holds: a store
   that knows nothing of content the remote has, such as one on a fresh machine, then uploads only
-  what the remote lacks, at the cost of a round trip per fragment.
+  what the remote lacks, at the cost of a round trip per fragment. A write that finds an upload
+  of the same content in flight to its partition, through the same session with the remote, waits
+  for it: it asks the remote to copy the association the upload leaves, keeps the content local
+  where the remote throttled the upload, and uploads the content itself where the upload failed.
 - *File ingest and extract.* The same handle reads a file directly into content-addressed
   fragments - chunking and hashing it through the storage subsystem's own machinery (§8) - and
   writes a stored payload straight back to a filesystem path, without the caller assembling bytes
@@ -1064,14 +1067,34 @@ use the name and let the mutable store resolve it.
 
 A scope has the same two identifiers and the same lifecycle: archiving it removes its name's
 mapping and keeps its metadata, and restoring it puts a mapping back. A scope can also be
-renamed, which claims the new name's mapping and then releases the old one.
+renamed, which claims the new name's mapping and then releases the old one. Unlike a branch, a
+scope can be purged, which can't be undone: the scope is archived, then its latest entries are
+cleared from the lock store and its metadata removed. A purge is refused while a live branch is in
+the scope, and archived branches don't block it. Before it clears anything, the purge marks the
+archived scope's metadata as being purged, with a swap that fails where a restore came first, and
+the purge is then refused with nothing cleared. A marked scope refuses a restore, so a purge that
+stops part way is finished by purging the scope again. Before each batch of entries it clears, the
+purge checks that the scope's metadata key still holds the marked metadata, so of two purges at
+once, the one that finds the scope removed by the other stops, and clears nothing more of a scope
+created again with the ID. Its removal swaps the metadata key from the marked metadata alone, so
+it never removes a scope created again with the ID. Entries and name mappings carry the scope's ID
+and no generation of the scope, so a new scope's entry written while one batch is being cleared,
+after the removal and the new create, can still be cleared, and the name of a scope created again
+under the same name between the removal's read of the metadata key and its swap can still be
+released. Nothing maps a scope to its branches, so the check reads every live branch's metadata,
+and a branch create that checks the scope while the purge runs can still put a branch in the
+purged scope. Once purged, the scope's ID is free, and creating a scope with it makes a fresh one.
 
 Every branch belongs to one scope, which the server assigns when it creates the branch. A create
 that names a scope must name a live scope of the repository. One that names none takes the scope
 of the branch's nearest ancestor the server holds, live or archived, and a branch with no such
 ancestor is in the default scope. Restoring an archived branch is a create too: it takes the scope
-it names, and keeps the branch's scope where it names none. No other write changes a branch's
-scope.
+it names, and keeps the branch's scope where it names none. A create that names no scope is
+refused where the scope it would keep, or inherit from an archived branch, has been purged. A
+scope a purge has marked still has its metadata, so a create that names no scope can still put a
+branch in it, whether the purge is running or stopped. That branch refuses the next purge until
+it is archived, and the mark refuses every restore of the scope. No other write changes a
+branch's scope.
 
 A branch created or restored on an instance reaches the server on its next push, which names the
 scope the create named, or names none, so that the server has a new branch inherit its scope and a
@@ -1166,7 +1189,11 @@ without dereferencing the table at all. Keeping names out of the node lets node 
 small and uniform regardless of file-name length.
 
 A directory's hash covers each child's name exactly as stored, so a rename that changes only case
-changes it, while lookups match children by the name hash alone.
+changes it, while lookups match children by the name hash alone. A directory therefore holds at
+most one node of each lower-case name hash, not counting a node marked deleted. A push refuses a
+revision holding two in a directory it adds or changes, and in the root. A stage fails rather than
+settle an entry on disk against either node where the entry's directory, whatever the entry's
+spelling, holds two nodes of its name not marked deleted.
 
 Fixed-size everywhere is the design driver. A node block can be mmapped from disk straight into
 memory and used without parsing or copying; node-to-node navigation is a 32-bit index lookup;
@@ -1818,7 +1845,7 @@ refused unless forced.
 
 A file becomes marked dirty in one of three ways.
 
-The first is *notification*. A `file dirty` operation marks one or more paths as modified, classifying the action from the current filesystem state - modify if the file exists and is in the committed revision, add if it exists and is not, delete if it is missing but was in the revision. Move and copy variants record their actions without filesystem checks: the caller has already decided what happened. A move onto a path another node holds marks that node deleted, or stages its deletion where it holds a staged change, as a staged move does. Marking a path costs a flag update on the staged anchor and a short walk up to the root, and a directory moved or replaced marks what it holds as well.
+The first is *notification*. A `file dirty` operation marks one or more paths as modified, classifying the action from the current filesystem state - modify if the file exists and is in the committed revision, add if it exists and is not, delete if it is missing but was in the revision. Move and copy variants record their actions without filesystem checks: the caller has already decided what happened. A move onto a path another node holds marks that node deleted, or stages its deletion where it holds a staged change, as a staged move does. A copy onto a name the directory holds, in any spelling, fails, unless the node there is marked deleted. Marking a path costs a flag update on the staged anchor and a short walk up to the root, and a directory moved or replaced marks what it holds as well.
 
 The second is *scanning*. A status scan walks the working tree, compares each file
 against the committed revision, and updates the dirty set inline - marking modified
@@ -1905,6 +1932,13 @@ to dirty+staged (user has marked it for the next revision), to clean (committed)
 Unstaging a still-modified file leaves it in the dirty set; restoring it from the
 committed revision clears both.
 
+A reset never discards staged content, in the parent or in a link at any depth: it refuses,
+naming the staged path, until the path is unstaged or committed. A merge, cherry-pick or revert
+in progress inside a link counts as staged content there. Everything else under the paths it
+names goes back to the committed revision: unstaged edits, dirty markers, dirty adds, and a
+link's own staged change, such as a pin, a row, an add, a removal or a remount, of a link
+holding no staged content.
+
 #### 15.6 Dirty across operations
 
 Dirty state outlives most operations that touch the working tree. Sync to a new
@@ -1913,7 +1947,11 @@ Branch switches preserve them by default; a forced switch that explicitly drops 
 changes also drops dirty state. Merging, cherry-picking, and reverting preserve dirty
 via additive flag updates. The principle is that the dirty set represents user work
 that has not been committed; nothing short of an explicit reset or successfully
-committing should discard it.
+committing should discard it. That holds inside a link too: a reset clears the markers it covers
+in the linked staged state and settles the link's pin, which goes back to the revision the state
+is built on, the committed pin or a staged `link update`'s pin, once nothing staged or dirty is
+left there. An add inside a link that a reset names, or an unstage leaves, stays on disk
+untracked, as the pin would otherwise hold it.
 
 Committing is the natural clearing point. A committed file is no longer dirty against
 the new committed revision, and its flags are cleared. Files that were dirty but not
@@ -2659,6 +2697,11 @@ seamless tree, the view, and the link boundary all interact through the same
 path-resolution machinery. Writes through the link path (staging, committing) work the
 same way at any depth.
 
+A change below a link belongs to the linked repository: a diff that crosses a link reports both
+of its sides in the linked tree, and an operation that applies a diff to a repository stages only
+the changes that belong to it. A path looked up through a link names a node of the linked tree,
+never one of the repository searched.
+
 `lore link add` and `lore link update` refuse a link that would form a cycle: one whose linked
 repository holds the mount or is above it, or whose pinned revision, followed through every link
 it holds up to the link depth limit, links one of those repositories. A linked repository the user
@@ -2691,16 +2734,19 @@ the parent, not whether the pin moves on its own. Two modes:
 Either way, the parent revision pins a specific revision of the linked content.
 Updating the link to a different revision is an explicit `link update` operation that
 produces a new parent revision; the previous parent revision still pins the previous
-linked revision.
+linked revision. The revision pinned must be one of the linked repository's: one its remote
+holds, or a local revision built on one or on the revision the link pins. `link update` and
+`link add` refuse any other before they change anything.
 
 A parent may link one repository at several paths, each mount exposing another folder of
 it. The mounts share one pin, branch and flags:
 `link add` of a repository the parent already links takes the pin of its other mounts, and
 `link update` and a commit through any one mount move every mount together, as unstaging
-an update does in the top-level repository. A stage, an unstage or a dirty walk through several
-mounts works on one state of the repository per parent, and pins it at each mount holding a
-change and each mount already on its uncommitted revision; the others keep the committed pin
-until the commit moves them. A commit that fails before it stores the parent's latest moves
+an update does in the top-level repository. A stage, an unstage, a reset or a dirty walk through
+several mounts works on one state of the repository per parent, and pins it at each mount holding
+a change and each mount already on its uncommitted revision; the others keep the committed pin
+until the commit moves them. A linked staged state left holding nothing staged or dirty returns its
+mounts to the revision it is built on: the committed pin, or a staged `link update`'s pin. A commit that fails before it stores the parent's latest moves
 each linked branch it moved back, so a push publishes only revisions a parent pins.
 
 A branch create also reaches nested links, so the repositories those link to get the
@@ -2728,21 +2774,36 @@ branch too, up to the link depth limit of 8. It follows four rules:
 Merging the parent carries its link changes as the parent's diff records them. A link the
 merged branch removes is removed, and its repository is not merged, unless this branch changed
 it: outside a linked repository, a link one branch removes and the other changes conflicts at
-the mount, as does a link against a folder, a file or a link to another repository. `theirs`
-takes the merged branch's side whole, landing a link as a merge brings one in; `mine` keeps
-this branch's.
+the mount, as does a link against a folder, a file or a link to another repository, whether or
+not the view excludes the mount. `theirs` takes the merged branch's side whole, landing a link as
+a merge brings one in; `mine` keeps this branch's. A caller the linked repository refuses is
+refused such a merge, at any depth of nested links, before anything is staged.
+
+A merge, cherry-pick, revert or restore of the parent stages nothing below a mount. What changes
+inside a linked repository reaches a merge only as that link's own merge or its pin. A cherry-pick
+or revert applies neither: it warns once per link whose changes it leaves, and refuses a revision
+that changes nothing outside links. A restore puts each link back at the pin of the revision it
+restores. A server-side fast-forward merge that would change a linked repository, or move a link's pin,
+branch or flags, is declined, and the user merges locally: `lore sync`, then `lore push`.
 
 One branch may replace a folder with an auto-following link while the other branch only changes,
 adds or deletes files in that folder, or adds folders to it. The merge then carries those changes
-into the link instead of conflicting at the mount, provided that:
+into the link instead of conflicting at the mount. The folders replaced with links to one
+repository are carried together into one staged revision of it, and every mount of that
+repository in the repository holding the folders is pinned at that revision, provided that:
 
-- the link is the merge's only link to its repository, and no other merge of that repository is
-  planned;
-- the revision the link lands at can be read, and holds a file or nothing at each changed file;
+- the links land at one revision, at which every other mount of the repository on either branch
+  stands too, unless the merge brings it in, and no other merge of that repository is planned;
+- no other repository on either branch links the repository, nor the branch the merge takes in of
+  a linked repository it merges, which would keep showing it without the changes;
+- the revision holds a file or nothing at each changed file;
+- no two of the links mount the same folder of the repository, or one inside another;
 - where the merge also merges the linked repository, that merge keeps the merged branch's version
   of each changed file.
 
-Otherwise the conflict stays at the mount.
+Otherwise each of those folders stays a conflict at its mount. A merge by a caller the linked
+repository refuses is refused before anything is staged, since carrying the changes, or settling
+the conflict at the mount, needs the linked repository.
 
 The link stays, and the folder's changes are three-way merged into the linked repository at the
 revision the link lands at, below the subtree the link mounts, against the folder at the merge base.
@@ -2751,10 +2812,22 @@ the link, with this branch's side as `mine` and markers where it is text. It is 
 or edited and resolved. A file the view excludes takes the merged branch's side. A resolve to the
 folder's side takes the file from that side's revision of the repository holding the link, as the
 linked repository holds no revision of the folder. A deleted or moved folder, a file moved into or
-out of it, a deleted folder below it, a link with auto-follow off, a pin this branch holds that
-can't be read, a cherry-pick and a revert keep the conflict at the mount.
+out of it, a deleted folder below it, a link with auto-follow off, a pin a link holds that is
+missing, a cherry-pick and a revert keep the conflict at the mount.
 
-The repository of an
+The carry applies at every level up to the link depth limit, past which such a folder refuses the
+merge: the merge of a linked repository carries a folder it finds replaced with a link into that
+link by the same rules, staged in the linked repository's merge before the link holding it pins the
+result. A file it leaves in conflict there is edited and resolved, as a resolve to one side doesn't
+reach into a link nested in another. A folder left in conflict inside a repository the parent links
+is resolved at its mount like one of the parent's, its working tree changed as the link holding it
+is repinned. A merge that would leave one deeper than that, or outside every subtree the working
+tree shows, where no resolve reaches it, is refused before it writes anything.
+
+A merge of the parent merges a following link's repository from the revision the merged branch
+pins, on the linked branch that revision was made on, not from the latest of the linked branch of
+the same name, which can hold more or less than the merged branch pins; `branch merge start
+--link` merges that linked branch's latest. The repository of an
 auto-following link the merged branch adds is merged into the linked branch the link lands
 on, and the link pins the result: the pin it was given names a revision of the merged
 branch's counterpart, which the target's need not hold. A link with an explicit branch keeps
@@ -2778,8 +2851,16 @@ A link's row, its pin, the branch it follows, its flags and the folder it mounts
 three ways against the common ancestor. A row only the merged branch changed lands whole. A
 row both branches changed is a conflict the merge holds open: the user settles it to either
 side's whole row with `branch merge resolve mine|theirs`, or to this branch's row with a plain
-`branch merge resolve`, and the commit is refused until then. Where both sides follow their own
-parent's branch, only the pin differs: it is left to the link's own merge, and otherwise stays.
+`branch merge resolve`, and the commit is refused until then. Where both rows follow their own
+parent's branch with the same flags, the linked repository's history decides instead. A pin moved
+by work holds the pin of the common ancestor, on its own history or through merges of the linked
+branches. Where both pins hold it, the link's own merge settles the pin. Any other move is a
+choice, such as `link update --pin` back in history, behind the latest of the linked branch it
+reads, or to another branch's revision, which no merge of the repository makes: the row merges
+three ways, pin included, and no linked revision is written. A link the merged branch adds to a
+repository whose pin a branch chose lands at this branch's pin where the merged branch's rows pin
+it as this branch's do, or as the common ancestor's did; the merge is refused otherwise, where a link the merged branch adds brings the repository in before a chosen
+link reaches it, or where a branch chose the pin of one link to a repository and not of another.
 A row's branch is read under its own parent's branch, so a row following its parent names the
 same branch on either side. A row of a nested link is held open and settled the same way, in the
 merge of the link holding it. Which side was chosen is bookkeeping for the merge in progress and
@@ -2811,6 +2892,9 @@ repositories that have changes. Two operations are scoped to a single link:
   leaves the parent's own staged changes in place. The other mounts of the link's repository
   in the repository holding it take the same merge, abort and commit. A link reached through a
   repository mounted several times is refused, and the merge of every link handles it.
+  A link whose row names another branch is refused, as its merge would land on that branch. A
+  following link rolled back on its own linked branch is merged from that pin, which leaves a
+  merge revision that doesn't hold the linked branch's latest.
 
 Both operations exist because the cascading default isn't always what the user wants.
 Working on a single linked repository at a time, with the parent quiet, matches the
@@ -2825,6 +2909,15 @@ architectural story is in §5.6; the operational point in this section is that p
 updates, auto-follow, and link-scoped operations all run subject to the access policy
 of the *linked* partition - the user must have appropriate permissions in the link's
 own partition, not just in the parent.
+
+A merge by a user a linked repository refuses settles only the links to it that one branch
+changed, without reading it, and names none of them. A link only the merged branch moved or changed
+takes its row and pin at every mount of the repository, and a link it adds lands at its pin. Where
+both branches changed a link to the repository, one removed it and the other moved it, this branch
+holds a mount of it the merged branch moves away from, or a folder on one side is a link to it on
+the other, the merge is refused before it stages anything, as `NotAuthorized`, and a user who can
+read the repository runs it. See
+[ADR-00062](../developing/decisions/00062-a-merge-without-access-to-a-linked-repository-refuses-what-it-cannot-settle.md).
 
 ### 23. Layers
 

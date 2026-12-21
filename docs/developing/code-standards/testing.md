@@ -7,7 +7,7 @@ This document defines the standard patterns for testing across the Lore codebase
 | Type | Location | Framework | Purpose |
 | --- | --- | --- | --- |
 | **Unit tests** | `tests/unit/` in each crate | Rust/tokio | Module-level testing |
-| **Integration tests** | `lore-revision/tests/` | Rust/tokio | Cross-module testing |
+| **Standalone tests** | `tests/standalone/` in each crate | Rust/tokio | Tests that need a process of their own |
 | **Smoke tests** | `scripts/test/` | Python/pytest | CLI and server testing |
 | **Load tests** | Internal infrastructure | Internal harness | Performance testing |
 
@@ -48,19 +48,48 @@ Edge cases belong in unit tests. The smoke test covers the happy path only.
 
 ### Build profile
 
-Build and run tests on the `release` profile, one test or a full suite alike. It compiles incrementally, and one build serves every test run. While iterating on a change, run only the tests it touches: a unit test by its test binary and name, and a smoke test by its node ID. Run the full unit and smoke suites once the change is done.
+Build and run tests on the `release` profile, one test or a full suite alike. It compiles incrementally and without link-time optimization, to keep a rebuild after an edit short, and the same builds serve every test run. Its code runs slower than that of `release-lto`, the shipped build's profile. An integer overflow panics in a `release` build, as in a `dev` build, and wraps in `release-lto`. While iterating on a change, run only the tests it touches: a unit test by its name, and a smoke test by its node ID. Run the full unit and smoke suites once the change is done.
 
 ```bash
-# One unit test, or the tests a name matches
+# One unit test, in whichever test binary of its package holds it
+cargo unit -p lore-telemetry observe::result::can_observe_success_no_callback -- --exact
+
+# One unit test, or the tests a name matches, by its test binary
 cargo test --release -p lore-telemetry --test unit observe::result::can_observe_success_no_callback
 
-# One smoke test
-cargo build --release -p lore-client -p lore-server --bin lore --bin loreserver
-uv run pytest "scripts/test/<file>.py::<test>" --lore-client-binary=release --lore-server-binary=release
+# One test of lore-client or lore-server, from the package that holds their tests
+cargo test --release -p lore-server-tests --test unit topology::
 
-# The full unit and smoke suites
-cargo test --release
-uv run pytest scripts/test/ --lore-client-binary=release --lore-server-binary=release
+# One smoke test, against the smoke binaries in target/smoke
+cargo build --release --target-dir target/smoke -p lore-client -p lore-server --bin lore --bin loreserver
+uv run pytest "scripts/test/<file>.py::<test>" --lore-client-binary=smoke --lore-server-binary=smoke
+
+# The full unit and smoke suites: both builds at once, then both suites
+python3 scripts/build-both.py --unit --smoke
+
+# The full unit suite, its test binaries in parallel
+cargo unit
+```
+
+The two suites need two builds: the smoke binaries without test hooks, and the unit tests with them. A test build writes no smoke binary (see [A crate that holds a smoke binary keeps its tests in a package of their own](#a-crate-that-holds-a-smoke-binary-keeps-its-tests-in-a-package-of-their-own)), so the smoke tests run what the smoke build built. Cargo locks the `release` directory of a target directory for the whole of a build, so in one target directory a second release build waits for the first. The smoke binaries therefore build into a target directory of their own, `target/smoke`.
+
+`scripts/build-both.py` runs the two builds at once, within one job limit: `--jobs`, else `CARGO_BUILD_JOBS`, else `build.jobs` in a cargo configuration file (not in a file it includes), else the processors available. Both cargo processes take their jobs from one job server that the script creates, so together they run no more jobs than one build would. `--unit` then runs `cargo unit`, which runs the test binaries of the unit tests' build, and `--smoke` runs the smoke suite against the smoke binaries, with the options after `--`, such as `-- -n 8 -k <expression>`. A test file or node ID among them, such as `-- "scripts/test/<file>.py::<test>"`, runs in place of the whole suite. `target/smoke` holds a build of every dependency of the smoke binaries, so the first build into empty target directories compiles the dependencies that the two builds share twice, once in each.
+
+The value `smoke` of `--lore-client-binary` and `--lore-server-binary` names the smoke binaries. Like `release` and `debug`, it looks in the target directory that `cargo metadata` reports from the repository's root, as the script does: `target`, unless `CARGO_TARGET_DIR`, `CARGO_BUILD_TARGET_DIR` or a `build.target-dir` in a cargo configuration file names another. The smoke binaries are then in `smoke/release` inside that directory. Where one of these names the target directory, the smoke build by hand passes `--target-dir` with `smoke` inside that directory, as in `--target-dir "$CARGO_TARGET_DIR/smoke"`, since `--target-dir` takes precedence over all three. The smoke tests of the C API load `liblore` from beside the client binary that `release`, `debug` or `smoke` names, from `release` in the target directory for a path, or from the path `LORE_LIBRARY_PATH` names, and skip without it. The smoke build builds no `liblore`: `cargo build --release --target-dir target/smoke -p lore-capi` builds it beside the smoke binaries.
+
+Where no test build shares the target directory, as in CI, a plain `cargo build --release` builds the smoke binaries into `target/release`, and the smoke suite run with its defaults, which name `release`, runs them:
+
+```bash
+cargo build --release
+uv run pytest scripts/test/
+```
+
+`cargo unit`, an alias in `.cargo/config.toml` for the workspace's `lore-test-launcher`, takes the options and test name filter of `cargo test`, and the options after `--` of the test binaries, and builds as `cargo test --release` builds. It then runs the test binaries in parallel, longest first, within one budget of test threads (`RUST_TEST_THREADS`, else the processors) shared out among the binaries running at once, while cargo runs the doc tests, each in a process of its own as under `cargo test`. It runs every binary whether or not another failed, as `cargo test --no-fail-fast` does, prints each binary's output whole, then each failed test with the command that runs it again, and exits as `cargo test` does. `cargo test --release` runs the same tests, one binary after another. The launcher's documentation in `lore-test-launcher/src/lib.rs` covers its environment variables and the files it keeps in `<target dir>/release/test-launcher/`: each binary's output in the last run, its wall time and its wall time times its threads, which order the next run and share out its threads, the report of the run, and the lock a run holds while it uses them, so a second run in the same target directory waits for the first.
+
+None of these builds turns on `lore-server`'s `failure_generator`, so the smoke tests that inject faults into the server skip: they ask the server for its features and need that one. CI builds the two binaries with it, and so does a local smoke build that should run those tests:
+
+```bash
+cargo build --release --target-dir target/smoke -p lore-client -p lore-server --features lore-server/failure_generator --bin lore --bin loreserver
 ```
 
 ### The State node operations' scenarios
@@ -100,7 +129,7 @@ cargo clippy -p lore-revision --features race-orders --all-targets -- -D warning
 
 ## 2. Rust unit tests
 
-Unit tests live in the crate's `tests/unit/` directory, not in inline `#[cfg(test)]` modules. Cargo builds the directory as one test binary, which links the library like any other user of it:
+Unit tests live in the crate's `tests/unit/` directory, not in inline `#[cfg(test)]` modules. Cargo builds the directory as one test binary, or as several where a crate splits it ([below](#a-large-crate-splits-testsunit-into-several-binaries); `lore-server-tests` builds it as two, as described below), which links the library like any other user of it:
 
 ```text
 lore-telemetry/
@@ -130,7 +159,44 @@ Set `[lib] test = false` in the crate's `Cargo.toml` once no inline test is left
 
 ### One binary, unless a test needs its own process
 
-All tests in `tests/unit/` share one process, as the tests of an inline module do. A test that needs a process of its own goes in a separate `tests/<name>.rs` file, which cargo builds as its own binary: one that changes process-wide state other tests would observe, or that exercises process-level behavior such as the library's shutdown. Keep these few. Every file directly in `tests/` is another binary to compile and link, and none of that is cached.
+All tests of a unit test binary share one process, as the tests of an inline module do. A test that needs a process of its own goes in the crate's `tests/standalone/` binary: one that changes process-wide state other tests would observe, or that exercises process-level behavior such as the library's shutdown. It starts with `lore_base::own_process!()`, which a test that mounts FUSE puts after `lore_fuse::skip_without_fuse!()`. The macro runs the test in a child process of that binary that runs it alone, and the test passes or fails as the child does (`lore_base::test_util::own_process`). A test that returns a value names the value to return once the child has passed, as in `own_process!(Ok(()))`, and the macro is not for a `#[should_panic]` test. The binary's harness is the standard one, so it lists, filters and runs tests as any test binary does, and its tests run side by side, each in its own child. A module of the binary holds the tests of one concern, and its documentation says what process-wide state or behavior they need the process for. Keep these few. A test that needs its binary built differently, not only a process of its own, is a binary of its own: `lore-server-tests`' `rpmalloc_thp` builds the server binary's source in, which sets rpmalloc's configuration for every process of the binary it's built into.
+
+Don't add a file directly to `tests/`. Every such file is another binary to compile and link against the whole workspace below the crate, and none of that is cached. A fixture shared by several modules goes in `tests/support/`, and the binary's `main.rs` declares it once, or, in a crate that splits `tests/unit/`, each root that needs it.
+
+```bash
+# One test of a crate's standalone binary, or the tests of one of its modules
+cargo test --release -p lore --test standalone service_api::
+```
+
+Every process of the binary runs its constructors. A `#[ctor::ctor]` that sets process-wide state for the tests of one module returns at once unless `lore_base::test_util::own_process::runs_test_of(module_path!())` says the process runs one of them. A test that starts the binary again to run another test names it with `own_process::test_in(module_path!(), "<test>")`.
+
+### A large crate splits `tests/unit/` into several binaries
+
+A crate whose unit test binary bounds the cold test build, or the rebuild after an edit of one of its tests, splits `tests/unit/` along module lines into several binaries that compile in parallel, sized by what they cost to compile rather than by their lines: today `lore-revision`, in eight, and `lore`, in two. Each binary is a `[[test]]` of the crate's `Cargo.toml` with its root beside `main.rs`, which stays the root of `unit`, and each module's tests are in exactly one binary. The crate's table, `scripts/unit-test-roots/<crate>.json`, names the modules each binary holds, and `scripts/unit-test-roots/generate.py` writes the roots and the `[[test]]` entries from it. Its check refuses a table, or roots, that would declare a file holding a test in two roots, or twice in one, which runs its tests twice, or in none, which runs none of them, and a target of the crate's `Cargo.toml` outside the entries it writes whose file is in `tests/unit/`, which runs a root's tests a second time. The pre-commit hook runs the check for each crate that has a table.
+
+```bash
+# Write the roots and the [[test]] entries from the table, then check them
+python3 scripts/unit-test-roots/generate.py lore-revision
+
+# Check that the roots and the entries are the table's, and that each test is in one binary
+python3 scripts/unit-test-roots/generate.py lore-revision --check
+```
+
+A new test goes in a module a binary already holds. A new module goes where its parent declares it: in the parent's file where the parent has one, else in the table, after which the roots are written again. A module whose own tests are in one binary and whose children are in others declares only the children no other binary holds, as `lore-revision`'s `revision.rs` and `fs/mod.rs` do.
+
+A fixture that tests of several binaries use goes in a `fixture` child module of the module that holds it, which the module re-exports (`pub(crate) use fixture::*;`). The table lists it among the helpers, which each binary that doesn't hold the module declares, with no test of its own. A helper allows its dead code, since each binary uses a part of it. Process-wide setup, such as the `#[ctor::ctor]` that gives the tests a global directory of their own, goes in a module that every root declares.
+
+Each binary compiles again the generic code its tests reach, the futures they await among it, so a split pays only where the binaries reach different code. Before choosing a binary count, measure at each count the cold build of the crate's unit test binaries and the rebuild after an edit of one test, at the build job counts developers and CI use: `scripts/unit-test-roots/sweep.py` writes the roots from a table of each count and measures both. Run one test by its binary (`--test unit_stage`), or let `cargo unit -p <crate> <name>` find it.
+
+### A crate that holds a smoke binary keeps its tests in a package of their own
+
+Cargo builds a package's binaries along with its integration tests, with the test build's features, into the same `target/release/` as the normal build. So the tests of `lore-client`, which holds `lore`, and of `lore-server`, which holds `loreserver`, are packages of their own in the crate's `tests/` directory: `lore-client-tests` in `lore-client/tests/` and `lore-server-tests` in `lore-server/tests/` ([ADR-00067](../decisions/00067-the-tests-of-a-crate-that-holds-a-smoke-binary-are-a-package-of-their-own.md)). They reach the crate as a library, with its `test-util` feature, so a test build never builds the smoke binaries. The crate sets `autotests = false`, so that cargo doesn't take the directory's binaries for its own. A command that selects the binaries and the tests at once, such as `cargo build --release --all-targets`, still builds the binaries with the tests' features. A crate that comes to hold a binary the smoke tests run moves its tests the same way.
+
+Name the test package to run these tests: `cargo test --release -p lore-client-tests`, or `cargo test --release -p lore-server-tests --test unit <name>` for one test. `cargo test -p lore-client` and `cargo test -p lore-server` run none of them. Each test package forwards `oodle` to its crate: `cargo test --release -p lore-server-tests --features oodle` runs the server's tests with Oodle, the tests of the Oodle ingress among them, and `cargo test --release -p lore-client-tests --features oodle` tests the client built with Oodle. A test that needs a feature of its crate is declared through a macro the crate exports with `test-util`, which expands as the crate was built, not under a `cfg` of the test package: the tests of the Oodle ingress are declared in `lore_server::cfg_oodle!`, so they compile whenever the server they link has Oodle, whichever package turned it on, `--features lore-server/oodle` included. A `cfg` of the test package would drop them without failing. A test's working directory and `CARGO_MANIFEST_DIR` are its package's, one level below its crate's.
+
+`lore-server` has no dev-dependencies, so that building an example of it, such as the `uds-bench` the container tests run, builds it without `test-util`. An example that needs a test hook turns it on through a feature of its own that it requires: `lore-server`'s `quic-peer-bench` takes its certificates from `test-util`, and builds with `cargo build --release -p lore-server --features quic-peer-bench --example quic-peer-bench`. `lore-server-tests` turns that feature on, so that a test or clippy run of the workspace still builds the example.
+
+`lore-server-tests` splits `tests/unit/` into two binaries that compile in parallel: `unit_grpc` (`unit/main_grpc.rs`) holds the tests of `grpc`, and `unit` (`unit/main.rs`) those of every other module. A fixture that the other binary's tests also use goes in a `fixture` child module of the module that holds it, which re-exports it, and the other binary's root declares it alone. A helper module that both binaries declare allows dead code, since each binary uses only some of its items: it starts with `#![allow(dead_code)]`, or `main_grpc.rs` declares it under `#[allow(dead_code, unused_imports)]`. Run a test of `grpc` from `--test unit_grpc`. The `#[ctor::ctor]` both binaries run is in `server_policies.rs`, which both roots declare.
 
 ### Test helpers
 
@@ -144,7 +210,7 @@ So is a test double that library code has to name itself, such as the type behin
 
 Look for the public way first: a trait method, a constructor, a re-export. A test that needs private access often checks an implementation detail.
 
-When a test does need an item that is not public, make it public for tests only, behind the crate's `test-util` feature, and enable the feature from the crate's own dev-dependencies:
+When a test does need an item that is not public, make it public for tests only, behind the crate's `test-util` feature, and enable the feature from the crate's own dev-dependencies, or, for `lore-client` and `lore-server`, from those of their test packages:
 
 ```toml
 [dependencies]
@@ -215,6 +281,34 @@ Used this way the feature adds access and nothing else: wider visibility, access
 
 A crate may stop or fail its own code at a test point, so that its race tests run in every unit run. Make the point a call under `#[cfg(feature = "test-util")]` that returns at once unless a test armed it. lore-storage's `park_packfile_write` and `park_store_write`, and lore-revision's `test_util::BranchStep`, are such points. Put the scheduling points that the State's node operations need under `state-stress` instead, as the scenarios above describe.
 
+### One feature set for every command
+
+Cargo picks features per command, over the packages the command selects, and a dependency built with other features gives every crate above it another identity hash (`-C metadata`): the next command compiles them all again. So each crate's `Cargo.toml` ends with a generated dev-dependency section that turns on, for every dependency of its own test build, the features the workspace's `cargo test --release` turns on, the workspace crates' `test-util` among them. `lore-client` and `lore-server` get none, since they keep no dev-dependencies (see *A crate that holds a smoke binary keeps its tests in a package of their own*); `lore-client-tests` and `lore-server-tests` get it. `cargo test --release -p <crate>` then reuses what the full suite built, and the other way round. The section changes no normal build: dev-dependencies reach only builds that include them. The generator leaves off each feature that a crate's tests need off, which `TESTS_KEPT_OFF` in `scripts/workspace-hack/generate.py` lists, with the reason for each. The generator reads each crate's test build without features, so no generated section aligns the suite of `lore-integration-tests`, which is behind `integration_tests`: `cargo test --release -p lore-integration-tests --features integration_tests` compiles its dependencies separately from the full suite's build.
+
+`lore-workspace-hack` does the same for the dependencies compiled for the host (build scripts, procedural macros and what they use), which a dev-dependency can't reach: its build-dependencies list each of them with the union of the features the commands turn on. `lore-client` and `lore-server` depend on it, and every other crate's generated section names it, so the smoke binaries, `cargo build --release` and every test build compile the host dependencies with one feature set. A host library's features change what a build script or procedural macro can call, not the code it emits. A procedural macro's own features can change the code it emits, so the generator aligns them only where `PROC_MACRO_ALLOWED` names the feature and why the emitted code behaves the same. The crate's dependencies also turn on, in the smoke binaries' build, a target feature that `cargo build --release` turns on and that changes no code, as `TARGET_ALLOWED` says for each. A feature the generator leaves alone, it lists. [ADR-00068](../decisions/00068-one-feature-set-per-dependency-through-a-workspace-hack-crate.md) records the decision and its cost.
+
+So `cargo build --release` builds the same `lore` and `loreserver` as the smoke binaries' command. Where no test build shares the target directory, as on a CI runner that builds only the binaries, a plain `cargo build --release` followed by the smoke suite with its default binary options runs the smoke tests against those binaries.
+
+A generated section isn't a declaration: it holds for x86-64 Linux only and changes when the generator runs again. A test names every crate it uses in its crate's `[dev-dependencies]`, even one the generated section lists.
+
+The sections are for x86-64 Linux, where the generator runs; on another platform they're inactive, and the commands resolve features as cargo does without them. After changing a dependency or a feature, or updating `Cargo.lock`, regenerate the sections on x86-64 Linux and check them. The check generates the sections afresh in a copy of the workspace, fails where a manifest differs, and writes nothing. The pre-commit hook `workspace-hack`, which CI runs, runs it:
+
+```bash
+python3 scripts/workspace-hack/generate.py
+python3 scripts/workspace-hack/generate.py --check
+```
+
+### Awaiting `lore`'s dispatch and the service's run
+
+A test binary compiles again every future it awaits, spawns or blocks on, and every future that future awaits inline, down to the first one boxed as `dyn Future` behind a function that is neither generic nor inlined. A test of `lore` takes the futures below in their boxed form, from the `test_util` module beside each under `lore`'s `test-util` feature, which is compiled once, in `lore`:
+
+| Future | Boxed form | Reaches |
+| --- | --- | --- |
+| `lore::call_delegation::dispatch_command` | `lore::call_delegation::test_util::dispatch_command_boxed` | The relay to the Lore service and every command's handler |
+| `lore::remote::message::MessageToServer::invoke` | `lore::remote::message::test_util::invoke_boxed` | Every command's handler |
+| `lore::service::run` | `lore::service::test_util::run` | The service's start-up and shutdown |
+| `lore::service::set_external_directory_until` | `lore::service::test_util::set_external_directory_until` | The move of the external directories, generic over its termination |
+
 ---
 
 ## 3. Rust async tests
@@ -265,8 +359,8 @@ async fn test_with_isolated_state() {
 
 **Key files:**
 
-- `lore-revision/tests/helper.rs` — `test_store_create()`, `setup_test_execution()`.
-- `lore-revision/tests/` — Cross-module integration tests.
+- `lore-revision/tests/support/helper.rs` — `test_store_create()`, `setup_test_execution()`.
+- `lore-revision/tests/standalone/` — Tests that need a process of their own, each run in a process of its own.
 - `lore-integration-tests/` — Tests against real infrastructure, without mocking
 
 ### Scratch space on disk
@@ -312,7 +406,7 @@ the Rust equivalent of the smoke tests' `--keep-test-data`. The prefix is all
 there is to identify one afterwards, so give it the test's name wherever several
 tests in a module would otherwise share it.
 
-A test that moves the external root needs its global directory and its targets on one volume, outside any Lore working tree, on a file system the move reads as local and durable. It makes them in the base `lore_io::test_util::verified_scratch_base` finds, through `verified_temp_dir` in `lore-revision/tests/helper.rs`, or with the `verified_volume` marker in the smoke tests: the system temp directory where it qualifies, else the build's temp directory, else `lore-test-scratch` beside the outermost working tree that holds the build. The last lies outside pytest's base temp directory, so the session sweep doesn't reach it: the process that chose it removes it once empty as it exits, a Rust test binary only on Unix. Where no candidate qualifies, the test fails, naming each.
+A test that moves the external root needs its global directory and its targets on one volume, outside any Lore working tree, on a file system the move reads as local and durable. It makes them in the base `lore_io::test_util::verified_scratch_base` finds, through `verified_temp_dir` in `lore-revision/tests/support/helper.rs`, or with the `verified_volume` marker in the smoke tests: the system temp directory where it qualifies, else the build's temp directory, else `lore-test-scratch` beside the outermost working tree that holds the build. The last lies outside pytest's base temp directory, so the session sweep doesn't reach it: the process that chose it removes it once empty as it exits, a Rust test binary only on Unix. Where no candidate qualifies, the test fails, naming each.
 
 In the Rust tests a candidate qualifies wherever it lies outside every working tree, whatever its file system, and the base is a directory of the test process's own inside it, which the process trusts from then on through `lore_io::test_util::trust_scratch`. That arms the test point `lore_io::test_util::is_trusted_scratch`: the base reads as local, and passes the rule on a new root's parent and the rule that a root is the user's alone. The tests therefore run under any umask, on any file system that passes the capability probe of a move. A test of the locality check or of those rules uses a path outside the base: `/dev/shm` for a file system Lore hasn't verified, or a `TempDir` whose access the test sets. On Windows the process leaves its base behind, empty, as it does `lore-test-scratch`. The smoke tests run the shipped binary, which has no test point, so on Linux their candidate also has to be on a file system Lore verifies.
 
@@ -407,8 +501,8 @@ Tests require Python 3.13 or 3.14. Use `uv` to manage dependencies and run tests
 # Install dependencies
 uv sync
 
-# Run all smoke tests with local server
-uv run pytest scripts/test/ --lore-client-binary=release --lore-server-binary=release
+# Run all smoke tests with local server, against the smoke binaries in target/smoke
+uv run pytest scripts/test/ --lore-client-binary=smoke --lore-server-binary=smoke
 
 # Run only tests marked as smoke
 uv run pytest scripts/test/ -m smoke
@@ -423,12 +517,14 @@ uv run pytest scripts/test/ -n auto
 uv run pytest scripts/test/ --disable-local-server --lore-remote-url=lore://host:port
 ```
 
+A command that names no binary runs `lore` and `loreserver` from `release` in the target directory, which a plain `cargo build --release` writes. Pass `--lore-client-binary=smoke --lore-server-binary=smoke` to run the smoke binaries that [Build profile](#build-profile) describes.
+
 ### Command-line options
 
 | Option | Default | Description |
 | --- | --- | --- |
-| `--lore-client-binary` | `release` | Path or "release"/"debug" |
-| `--lore-server-binary` | `release` | Path or "release"/"debug" |
+| `--lore-client-binary` | `release` | Path, or `release`, `debug` or `smoke`: `release`, `debug` or `smoke/release` in the target directory, `target` by default |
+| `--lore-server-binary` | `release` | Path, or `release`, `debug` or `smoke`: `release`, `debug` or `smoke/release` in the target directory, `target` by default |
 | `--lore-remote-url` | `lore://127.0.0.1:41338` | Server address |
 | `--disable-local-server` | `false` | Use external server |
 | `--disable-auto-server` | `false` | Don't auto start the server |
@@ -454,11 +550,12 @@ service process, so the client relaying to it blocks until the per-test timeout
 kills the worker. A machine without the driver should deselect the tests with
 `-m "smoke and not swfs"`.
 
-The Rust tests that mount SWFS, such as `lore-revision/tests/swfs_freeze.rs`,
+The Rust tests that mount SWFS, such as those in `lore-revision/tests/standalone/swfs_freeze.rs`,
 compile for Windows x86-64 only and have the same two preconditions. A machine
 without the driver sets `LORE_TEST_NO_SWFS=1`, and they return at once, passing
 without testing anything. A new Rust test that mounts SWFS must check
-that variable first.
+that variable before it mounts, and takes `#[serial_test::serial(swfs_mount)]` so that the
+tests of the binary mount one at a time.
 
 ### Running the FUSE tests
 
@@ -502,7 +599,8 @@ The tests also need the `uds-bench` example of `lore-server`, and fail without
 it. The example builds only with the crate's `uds-bench` feature, so test and
 clippy runs leave it out. The tests take it from `examples/uds-bench` beside the
 client binary, where Cargo builds it, or from the path `LORE_UDS_BENCH_BINARY`
-names. `LORE_UDS_CONTAINERS`
+names: with the smoke binaries in `target/smoke`, build it with
+`--target-dir target/smoke` too. `LORE_UDS_CONTAINERS`
 sets how many containers reach the machine server through `LORE_UDS_SOCKET`, 8
 by default and at least 2. One more container mounts a socket without the
 variable.
@@ -547,7 +645,7 @@ which the run then uses in place of starting one:
 ```bash
 service_dir=$(mktemp -d)
 LORE_SERVICE_SOCKET=lore_service-smoke LORE_GLOBAL_PATH=$service_dir \
-    LORE_AUTH_PATH=$service_dir LORE_AUTH_STORE=fallback \
+    LORE_AUTH_PATH=$service_dir LORE_AUTH_STORE=fallback LORE_LOG_FILE=0 \
     target/release/lore service run &
 LORE_TEST_SERVICE_SOCKET=lore_service-smoke uv run pytest scripts/test/ -m smoke -n 4
 ```
@@ -561,8 +659,14 @@ with a temporary directory of its own, so runs side by side share neither. A
 call that leaves `LORE_AUTH_STORE` unset uses the secure store, never the
 service's own, so the harness sets `LORE_AUTH_STORE=fallback` for every test
 process. Outside a call the service reads its own paths, so start it as the
-harness starts its shared service: with a directory of its own for both paths
-and `LORE_AUTH_STORE=fallback`.
+harness starts its shared service: with a directory of its own for both paths,
+`LORE_AUTH_STORE=fallback` and `LORE_LOG_FILE=0`.
+
+The commands and services that inherit the harness's environment write no log
+file: the harness sets `LORE_LOG_FILE=0` where the environment doesn't set the
+variable. Run with `LORE_LOG_FILE=1` to have them append to the user's log file.
+A test that builds an environment of its own, such as the machine server's
+container tests, doesn't inherit the setting.
 
 ### Running every test over virtual instances
 
@@ -615,7 +719,8 @@ is legitimately slower.
 | --- | --- |
 | `@pytest.mark.smoke` | Smoke tests for basic functionality |
 | `@pytest.mark.swfs` | Tests that need the EpicVFS driver, which is available only on Windows machines where it is installed. Deselect with `-m "smoke and not swfs"` if you don't have the driver. |
-| `@pytest.mark.slow` | Slow running tests |
+| `@pytest.mark.slow` | Slow running tests: mark a test that takes about 20 seconds or more on a CI runner. In a run on xdist workers (`-n`), with the `--dist loadgroup` that `addopts` sets, the tests marked `slow`, and the xdist groups that hold one, start first. The other groups and tests follow, those with the most tests first. A run without workers keeps the collection's order. The `--no-loadscope-reorder` that `addopts` sets for this also has a run with `--dist loadscope` or `--dist loadfile` start its scopes in collection order, not the largest first. |
+| `@pytest.mark.xdist_group(name)` | Tests that share a server, a service socket or a rig, which run on one worker. A test with several of these marks is in the group their names make, sorted and joined with `_`. In a run on xdist workers (`-n`), with the `--dist loadgroup` that `addopts` sets, a group whose tests ran on more than one worker fails the run, and the summary names the group and its workers. |
 | `@pytest.mark.disable_auto_server` | Tests requiring the `--disable-auto-server` flag |
 | `@pytest.mark.verified_volume` | Tests that move the external root: their global directory and scratch paths go on a volume Lore verifies, outside any Lore working tree, as [Scratch space on disk](#scratch-space-on-disk) describes |
 
@@ -646,5 +751,5 @@ Wall-clock benchmarks on a shared machine vary by more than the regressions wort
 8. **Mark tests** with `@pytest.mark.smoke` for smoke test runs.
 9. **Use `offline=True`** for operations that don't need the server.
 10. **Feature-gate integration tests** that require external dependencies.
-11. **Put Rust unit tests in `tests/unit/`**, with `[lib] test = false`. Give a test its own `tests/*.rs` binary only when it needs its own process, and reach private items only through the `test-util` feature, usually with `#[lore_macro::test_pub]`.
+11. **Put Rust unit tests in `tests/unit/`**, with `[lib] test = false`. Put a test in `tests/standalone/`, starting with `lore_base::own_process!()`, only when it needs its own process, and reach private items only through the `test-util` feature, usually with `#[lore_macro::test_pub]`.
 12. **Build and run tests on a release build**, one test or a full suite, unit and smoke alike (see [Build profile](#build-profile)).

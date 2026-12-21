@@ -17,6 +17,7 @@ use std::sync::OnceLock;
 use std::sync::Weak;
 use std::time::Duration;
 
+use anyhow::Context as _;
 use anyhow::Result;
 use anyhow::anyhow;
 use clap::Parser;
@@ -33,6 +34,10 @@ use lore_base::version::LORE_LIBRARY_VERSION;
 use lore_revision::cluster::topology::Topology;
 use lore_revision::environment::EnvironmentConfig;
 use lore_revision::lock::LockStore;
+use lore_revision::lock::causal::Clock;
+use lore_revision::lock::causal::Lease;
+use lore_revision::lock::causal::metrics::CausalLockInstrumentProvider;
+use lore_revision::lock::causal::metrics::CausalLockMetrics;
 use lore_revision::lock::util::store_lock_batch_size;
 use lore_revision::notification::NotificationSender;
 use lore_revision::runtime::execution_context;
@@ -52,10 +57,12 @@ use lore_storage::local::immutable_store::ImmutableStoreCreateOptions;
 use lore_storage::local::store_lock::StoreHold;
 use lore_telemetry::execution_state::ServerExecutionState;
 use lore_telemetry::user_agent_filter::UserAgentFilter;
+use lore_transport::quic::chunking::Held;
 use lore_transport::quic::client;
 use lore_transport::quic::client::ClientCerts;
 use lore_transport::quic::client::STREAM_COUNT;
 use lore_transport::quic::client::ServiceClient;
+use lore_transport::quic::command_header::COMMAND_HEADER_SIZE_V4;
 use lore_transport::quic::storage_service::client::StorageClient;
 use lore_transport::set_fallback_user_agent_product;
 use lore_transport::user_agent_with_component;
@@ -86,9 +93,9 @@ use crate::grpc::GrpcTimeouts;
 use crate::grpc::forwarded_requests::ForwardedRequests;
 use crate::grpc::forwarded_requests::GrpcForwardedRequests;
 use crate::grpc::notification_service::NotificationService;
-use crate::grpc::tower::client_policy::ClientPolicy;
 use crate::grpc::revision::v1::branch_list::BranchListReads;
 use crate::grpc::revision::v1::service::RevisionServiceInstrumentProvider;
+use crate::grpc::tower::client_policy::ClientPolicy;
 use crate::hooks::HookDispatcher;
 use crate::hooks::HookRegistrationContext;
 use crate::hooks::HookRegistry;
@@ -96,6 +103,8 @@ use crate::http::LoreHttpServer;
 use crate::http::security_headers::ContentTypePolicy;
 use crate::http::server::LoreHttpServerSettings;
 use crate::http::server::PresignSettings;
+use crate::lock::LockStores;
+use crate::lock::causal::CausalStore;
 use crate::plugins;
 use crate::plugins::PluginRegistry;
 use crate::plugins::traits::NotificationPluginContext;
@@ -114,6 +123,8 @@ use crate::quic::replication_store_service::client_container::ClientContainerCon
 use crate::quic::replication_store_service::server::ReplicationStoreService;
 use crate::quic::storage_service::StorageService;
 use crate::quic::stream_handler::AdmissionLimits;
+use crate::quic::stream_handler::HeldLimitTooLow;
+use crate::quic::stream_handler::HeldLimits;
 use crate::quic::stream_handler::StreamHandler;
 use crate::server_config::ServerConfig;
 use crate::settings::CompositeStoreSettings;
@@ -123,6 +134,7 @@ use crate::settings::HttpSettings;
 use crate::settings::ImmutableStoreSettings;
 use crate::settings::LocalImmutableStoreSettings;
 use crate::settings::LocalMutableStoreSettings;
+use crate::settings::LockStoreSettings;
 use crate::settings::MutableStoreSettings;
 use crate::settings::NotificationSettings;
 use crate::settings::QuicSettings;
@@ -177,11 +189,21 @@ pub struct Cli {
     pub env: Option<String>,
 }
 
+/// The runtime the server runs on, sized for serving as `settings.tokio` configures it (see
+/// [`serving_runtime`]). Runs before anything else in the server builds a runtime, since each is
+/// sized once.
+#[lore_macro::test_pub]
+fn server_runtime(settings: &Settings) -> tokio::runtime::Handle {
+    serving_runtime(settings.tokio.clone())
+}
+
 /// Entry point for the Lore server.
 ///
 /// Both the base `loreserver` binary and derived server binaries call this
 /// function after configuring their [`ServerConfig`] with plugins, hooks,
-/// and resource detectors.
+/// and resource detectors. A derived binary invokes
+/// `lore_server::rpmalloc_enable_thp!()` at its root, as `loreserver` does, so
+/// that the allocator backs its small allocations with transparent huge pages.
 ///
 /// This function:
 /// 1. Loads settings from the configuration files
@@ -198,14 +220,6 @@ pub struct Cli {
 /// // Base server with no plugins
 /// lore_server::server::server_main(ServerConfig::default()).unwrap();
 /// ```
-/// The runtime the server runs on, sized for serving as `settings.tokio` configures it (see
-/// [`serving_runtime`]). Runs before anything else in the server builds a runtime, since each is
-/// sized once.
-#[lore_macro::test_pub]
-fn server_runtime(settings: &Settings) -> tokio::runtime::Handle {
-    serving_runtime(settings.tokio.clone())
-}
-
 pub fn server_main(config: ServerConfig) -> Result<()> {
     set_fallback_user_agent_product("lore-server".to_string());
     assume_server_policies();
@@ -384,6 +398,29 @@ impl From<QuicSettings> for QuinnConfigBuilder {
     }
 }
 
+/// The header and largest payload of one message of the public endpoint's storage protocols,
+/// which share a maximum chunk size.
+#[lore_macro::test_pub]
+const PUBLIC_WHOLE_MESSAGE: usize =
+    COMMAND_HEADER_SIZE_V4 + lore_transport::quic::storage_service::MAX_CHUNK_SIZE;
+
+/// The stream held caps `settings` names for the public endpoint, refused as
+/// [`HeldLimits::checked`] refuses them for [`PUBLIC_WHOLE_MESSAGE`].
+#[lore_macro::test_pub]
+fn stream_held_limits(settings: &QuicSettings) -> Result<HeldLimits, HeldLimitTooLow> {
+    HeldLimits {
+        unauthorized: Held {
+            bytes: settings.unauthorized_stream_held_bytes_limit,
+            chunks: settings.unauthorized_stream_held_chunks_limit,
+        },
+        authorized: Held {
+            bytes: settings.authorized_stream_held_bytes_limit,
+            chunks: settings.authorized_stream_held_chunks_limit,
+        },
+    }
+    .checked(PUBLIC_WHOLE_MESSAGE as u64)
+}
+
 /// Requests a connection may hold in handling, defaulting to the capacity of its streams' pools.
 fn connection_inflight_limit(settings: &QuicSettings, process_limit: usize) -> usize {
     settings.connection_inflight_limit.unwrap_or_else(|| {
@@ -516,7 +553,7 @@ async fn launch_grpc_server(
     local_store: Arc<dyn ImmutableStore>,
     local_tier: Option<Arc<dyn ImmutableStore>>,
     mutable_store: Arc<dyn MutableStore>,
-    lock_store: Option<Arc<dyn LockStore>>,
+    lock_stores: LockStores,
     token_verification: TokenVerification,
     repository_authorizer: Arc<dyn RepositoryAuthorizer>,
     repository_catalog: Arc<dyn RepositoryCatalog>,
@@ -540,7 +577,7 @@ async fn launch_grpc_server(
     let addr =
         SocketAddr::from_str(format!("{}:{}", grpc_settings.host, grpc_settings.port).as_str())?;
 
-    let locks = lock_store.is_some() && service_settings.lock_service.enabled;
+    let locks = lock_stores.legacy.is_some() && service_settings.lock_service.enabled;
 
     info!(
         "Starting Lore GRPC Server: {}, Auth: {} Locks: {}",
@@ -572,7 +609,7 @@ async fn launch_grpc_server(
     narrow_environment_to_stores(
         &mut environment,
         immutable_store.max_query_batch(),
-        lock_store.as_deref(),
+        lock_stores.legacy.as_deref(),
     );
 
     GrpcServerBuilder::new()
@@ -580,7 +617,7 @@ async fn launch_grpc_server(
         .with_feature(feature, branch_list_reads)
         .with_immutable_store(immutable_store, local_store, local_tier)
         .with_mutable_store(mutable_store)
-        .with_lock_store(lock_store)
+        .with_lock_stores(lock_stores)
         .with_notification(notification_sender, notification_service)
         .with_hook_dispatcher(hook_dispatcher)
         .with_tls_config(cert_path, key_path, cert_chain_path)?
@@ -600,9 +637,7 @@ async fn launch_grpc_server(
             user_agent_filter,
             forwarded_requests,
         )
-        .with_client_policy(ClientPolicy::from_settings(
-            &settings.server.client_policy,
-        ))
+        .with_client_policy(ClientPolicy::from_settings(&settings.server.client_policy))
         .with_token_verification(
             token_verification,
             repository_authorizer,
@@ -842,6 +877,7 @@ struct QuicPublicStreamHandler {
 }
 
 impl QuicPublicStreamHandler {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         immutable_store: Arc<dyn ImmutableStore>,
         local_store: Arc<dyn ImmutableStore>,
@@ -849,7 +885,9 @@ impl QuicPublicStreamHandler {
         token_verification: TokenVerification,
         repository_authorizer: Arc<dyn RepositoryAuthorizer>,
         limits: AdmissionLimits,
+        held_limits: HeldLimits,
         user_agent_filter: Arc<UserAgentFilter>,
+        hook_dispatcher: Arc<HookDispatcher>,
     ) -> Self {
         let mut service_store = ServiceStore::default();
 
@@ -867,11 +905,10 @@ impl QuicPublicStreamHandler {
                         local_store.clone(),
                         mutable_store.clone(),
                     );
-                    Box::new(StreamHandler::new(
-                        Arc::new(storage_protocol),
-                        context,
-                        limits,
-                    )) as Box<dyn StreamDataHandler>
+                    Box::new(
+                        StreamHandler::new(Arc::new(storage_protocol), context, limits)
+                            .with_held_limits(held_limits),
+                    ) as Box<dyn StreamDataHandler>
                 }) as StreamDataHandlerBuilder
             };
 
@@ -903,9 +940,12 @@ impl QuicPublicStreamHandler {
                         mutable_store.clone(),
                         user_agent_filter.clone(),
                         crate::protocol::storage::session::SessionMap::default(),
+                        hook_dispatcher.clone(),
                     );
-                    Box::new(StreamHandler::new(Arc::new(v4_service), context, limits))
-                        as Box<dyn StreamDataHandler>
+                    Box::new(
+                        StreamHandler::new(Arc::new(v4_service), context, limits)
+                            .with_held_limits(held_limits),
+                    ) as Box<dyn StreamDataHandler>
                 }) as StreamDataHandlerBuilder,
             );
         }
@@ -1110,40 +1150,56 @@ async fn configure_mutable_store_via_plugin(
     }
 }
 
-fn configure_lock_store_via_plugin(
+/// The lock stores `lock_store` names: none for mode `none` or no settings, the in-memory stores
+/// for mode `local`, and otherwise the plugin's, whose causal store is absent where the plugin
+/// provides none.
+#[lore_macro::test_pub]
+fn configure_lock_stores(
     registry: &PluginRegistry,
-    settings: &Settings,
-) -> Result<Option<Arc<dyn LockStore>>> {
-    if let Some(lock_settings) = &settings.lock_store {
-        let mode = &lock_settings.mode;
+    lock_store: Option<&LockStoreSettings>,
+    plugins: &HashMap<String, toml::Value>,
+) -> Result<LockStores> {
+    let Some(lock_settings) = lock_store else {
+        return Ok(LockStores::default());
+    };
+    let mode = &lock_settings.mode;
 
-        // The only way to opt out of a store `default.toml` sets.
-        if mode == store_mode::NONE {
-            info!("No lock store configured, LockService will not register");
-            return Ok(None);
-        }
-
-        if mode == store_mode::LOCAL {
-            info!("Creating local (in-memory) lock store");
-            let store = crate::lock::store::LocalLockStore::default();
-            return Ok(Some(Arc::new(store)));
-        }
-
-        // All other modes use the plugin system
-        let plugin_config =
-            resolve_plugin_config_with_fallback(&settings.plugins, mode, "lock_store")
-                .unwrap_or_else(|| toml::Value::Table(toml::map::Map::new()));
-
-        info!(mode, "Creating lock store via plugin system");
-
-        let store = registry
-            .create_lock_store(mode, &plugin_config)
-            .map_err(|e| anyhow!("Failed to create lock store plugin '{mode}': {e}"))?;
-
-        return Ok(Some(store));
+    // The only way to opt out of a store `default.toml` sets.
+    if mode == store_mode::NONE {
+        info!("No lock store configured, LockService will not register");
+        return Ok(LockStores::default());
     }
 
-    Ok(None)
+    if mode == store_mode::LOCAL {
+        info!("Creating local (in-memory) lock stores");
+        let causal = crate::lock::causal::LocalCausalLockStore::new(
+            Lease::default(),
+            Clock::system(),
+            CausalLockMetrics::new(&CausalLockInstrumentProvider),
+        );
+        return Ok(LockStores {
+            legacy: Some(Arc::new(crate::lock::store::LocalLockStore::default())),
+            causal: Some(CausalStore::Local(Arc::new(causal))),
+        });
+    }
+
+    // All other modes use the plugin system
+    let plugin_config = resolve_plugin_config_with_fallback(plugins, mode, "lock_store")
+        .unwrap_or_else(|| toml::Value::Table(toml::map::Map::new()));
+
+    info!(mode, "Creating lock store via plugin system");
+
+    let legacy = registry
+        .create_lock_store(mode, &plugin_config)
+        .map_err(|e| anyhow!("Failed to create lock store plugin '{mode}': {e}"))?;
+    let causal = registry
+        .create_causal_lock_store(mode, &plugin_config)
+        .map_err(|e| anyhow!("Failed to create causal lock store plugin '{mode}': {e}"))?;
+
+    Ok(LockStores {
+        legacy: Some(legacy),
+        causal: causal.map(CausalStore::Plugin),
+    })
 }
 
 static LOCAL_STORE: OnceLock<Weak<dyn ImmutableStore>> = OnceLock::new();
@@ -2283,7 +2339,11 @@ async fn async_main(settings: (Settings, StringHash), config: ServerConfig) -> R
         &settings.server.local_store_monitor,
     );
 
-    let lock_store = configure_lock_store_via_plugin(&plugin_registry, &settings)?;
+    let lock_stores = configure_lock_stores(
+        &plugin_registry,
+        settings.lock_store.as_ref(),
+        &settings.plugins,
+    )?;
 
     let connection_close_timeout =
         Duration::from_secs(settings.server.connection_close_timeout_seconds as u64);
@@ -2411,7 +2471,19 @@ async fn async_main(settings: (Settings, StringHash), config: ServerConfig) -> R
         listen_for_termination(shutdown_tx)
     });
 
-    if !is_maintenance {
+    // The storage endpoints below dispatch the `StorageUsage` hooks, so they share the dispatcher
+    // the gRPC endpoints use. A maintenance server registers no hooks.
+    let hook_dispatcher = if !is_maintenance {
+        if let Some(auth) = settings.server.auth.as_ref()
+            && let Some(jwt_verifier) = jwt_verifier.clone()
+        {
+            let max_age = auth.jwk.clone().unwrap_or_default().max_age();
+            lore_spawn!(
+                endpoints,
+                jwt_verifier.refresh_keys(max_age, _shutdown_rx.clone())
+            );
+        }
+
         // Subscribe authorizes from the request body, so its check is made in
         // the handler rather than by the partition-access layer. It is the
         // same kind of check either way, so it answers to the same
@@ -2453,7 +2525,11 @@ async fn async_main(settings: (Settings, StringHash), config: ServerConfig) -> R
             .create_enabled_hooks(&settings.hooks)
             .expect("Failed to create hooks from configuration");
 
-        let hook_dispatcher = Arc::new(HookDispatcher::from_hooks_default(enabled_hooks));
+        let hook_dispatcher = Arc::new(
+            HookDispatcher::from_hooks_default(enabled_hooks).with_storage_usage_report_interval(
+                settings.server.storage_usage_report_interval(),
+            ),
+        );
         // One for the process, so that direct and forwarded calls share reads.
         let branch_list_reads = BranchListReads::new(
             settings.feature.as_ref().map_or(
@@ -2466,7 +2542,7 @@ async fn async_main(settings: (Settings, StringHash), config: ServerConfig) -> R
         lore_spawn!(endpoints, {
             let immutable_store = immutable_store.clone();
             let mutable_store = mutable_store.clone();
-            let lock_store = lock_store.clone();
+            let lock_stores = lock_stores.clone();
             let token_verification = token_verification.clone();
             let repository_authorizer = repository_authorizer.clone();
             let repository_catalog = repository_catalog.clone();
@@ -2488,7 +2564,7 @@ async fn async_main(settings: (Settings, StringHash), config: ServerConfig) -> R
                 local_immutable_store,
                 local_tier,
                 mutable_store,
-                lock_store,
+                lock_stores,
                 token_verification,
                 repository_authorizer,
                 repository_catalog,
@@ -2524,7 +2600,7 @@ async fn async_main(settings: (Settings, StringHash), config: ServerConfig) -> R
                 let user_agent_filter = user_agent_filter.clone();
                 let immutable_store = immutable_store.clone();
                 let mutable_store = mutable_store.clone();
-                let lock_store = lock_store.clone();
+                let lock_store = lock_stores.legacy.clone();
                 let notification_sender = notification.clone();
                 let hook_dispatcher = hook_dispatcher.clone();
                 let jwt_verifier = jwt_verifier.clone();
@@ -2548,6 +2624,7 @@ async fn async_main(settings: (Settings, StringHash), config: ServerConfig) -> R
                 )
             });
         }
+        hook_dispatcher
     } else {
         let grpc_settings = settings
             .server
@@ -2570,7 +2647,8 @@ async fn async_main(settings: (Settings, StringHash), config: ServerConfig) -> R
                 launch_maintenance_grpc_server(grpc_settings, environment, shutdown_rx)
             });
         }
-    }
+        Arc::new(HookDispatcher::empty())
+    };
 
     // the public facing QUIC server. Authentication is via JWT, so the
     // verify_client_certs flag is intentionally false in every shipped
@@ -2579,7 +2657,9 @@ async fn async_main(settings: (Settings, StringHash), config: ServerConfig) -> R
         && let Some(quic_settings) = settings.server.quic.as_ref()
         && quic_settings.enabled
     {
+        let held_limits = stream_held_limits(quic_settings).context("[server.quic]")?;
         lore_spawn!(endpoints, {
+            let hook_dispatcher = hook_dispatcher.clone();
             let immutable_store = immutable_store.clone();
             let mutable_store = mutable_store.clone();
             let settings = settings.clone();
@@ -2631,7 +2711,9 @@ async fn async_main(settings: (Settings, StringHash), config: ServerConfig) -> R
                     token_verification,
                     repository_authorizer,
                     limits,
+                    held_limits,
                     user_agent_filter,
+                    hook_dispatcher,
                 )),
                 frequency,
                 quic_settings,
@@ -2649,6 +2731,7 @@ async fn async_main(settings: (Settings, StringHash), config: ServerConfig) -> R
         let mutable_store = mutable_store.clone();
         let repository_authorizer = repository_authorizer.clone();
         let user_agent_filter = user_agent_filter.clone();
+        let hook_dispatcher = hook_dispatcher.clone();
         let shutdown_rx = _shutdown_rx.clone();
         lore_spawn!(
             endpoints,
@@ -2661,6 +2744,7 @@ async fn async_main(settings: (Settings, StringHash), config: ServerConfig) -> R
                 jwt_verifier,
                 repository_authorizer,
                 user_agent_filter,
+                hook_dispatcher,
                 shutdown_rx,
             )
         );

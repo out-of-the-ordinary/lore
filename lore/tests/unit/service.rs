@@ -6,9 +6,13 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use lore::service::service_main::CloseOnExit;
+use lore::service::set_external_directory::external_directory_count;
+use lore_base::test_util::TempDir;
+use lore_revision::fs::walk::Progress;
+use lore_revision::instance::InstanceId;
 use tokio::sync::oneshot;
 
-use crate::service_unavailable;
+use crate::service_socket::service_unavailable;
 
 /// A close that counts its runs, and reports each on `ran`.
 fn counting_close(
@@ -132,7 +136,7 @@ async fn a_status_with_no_service_reports_the_callers_external_root() {
     use lore_revision::global::external_dir::setting::RootId;
     use lore_revision::global::external_dir::setting::Setting;
 
-    let _socket = crate::SERVICE_SOCKET_TESTS.lock().await;
+    let _socket = crate::service_socket::SERVICE_SOCKET_TESTS.lock().await;
     let global = lore_base::test_util::TempDir::new("lore-service-status-root-");
     let data = global.path().join("data");
     std::fs::create_dir(&data).expect("make the global data directory");
@@ -185,7 +189,7 @@ async fn a_status_with_no_service_reports_the_callers_external_root() {
 /// none running, and a stop and a start fail with `ServiceUnavailable`. Each reaches the socket.
 #[tokio::test]
 async fn during_a_move_a_status_reports_no_service_and_a_stop_and_a_start_fail() {
-    let _socket = crate::SERVICE_SOCKET_TESTS.lock().await;
+    let _socket = crate::service_socket::SERVICE_SOCKET_TESTS.lock().await;
     let replier = crate::test_util::Replier::move_reply(lore::remote::service_socket_name());
     let global = lore_base::test_util::TempDir::new("lore-service-move-reply-");
 
@@ -215,7 +219,7 @@ async fn during_a_move_a_status_reports_no_service_and_a_stop_and_a_start_fail()
 /// reports a running service.
 #[tokio::test]
 async fn a_start_against_a_status_that_does_not_decode_reports_a_running_service() {
-    let _socket = crate::SERVICE_SOCKET_TESTS.lock().await;
+    let _socket = crate::service_socket::SERVICE_SOCKET_TESTS.lock().await;
     let replier = crate::test_util::Replier::with(lore::remote::service_socket_name(), vec![7]);
 
     let started = lore::service::start(
@@ -227,4 +231,26 @@ async fn a_start_against_a_status_that_does_not_decode_reports_a_running_service
 
     assert_eq!(started, 0, "a service is running");
     assert_eq!(replier.answered(), 1, "the start asked it for its status");
+}
+
+/// An external root holding `count` external directories and a directory of another name.
+fn external_root_holding(count: usize) -> TempDir {
+    let root = TempDir::new("lore-external-root-count-");
+    for _ in 0..count {
+        std::fs::create_dir(root.path().join(InstanceId::generate().to_string()))
+            .expect("make an external directory");
+    }
+    std::fs::create_dir(root.path().join("other")).expect("make another directory");
+    root
+}
+
+/// The count of an external root's directories counts the external directories, and answers
+/// nothing once its progress is stopped.
+#[test]
+fn an_external_root_count_answers_nothing_once_stopped() {
+    let root = external_root_holding(3);
+    let progress = Progress::default();
+    assert_eq!(external_directory_count(root.path(), &progress), Some(3));
+    progress.stop();
+    assert_eq!(external_directory_count(root.path(), &progress), None);
 }

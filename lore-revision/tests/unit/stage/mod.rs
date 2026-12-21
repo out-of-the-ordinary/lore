@@ -15,12 +15,14 @@ mod content_tests;
 mod deletion_tests;
 mod directory_children_tests;
 mod dirty_move_tests;
+mod folded_pair_tests;
 mod link_tests;
 mod move_tests;
 mod parent_restore_tests;
 mod resolution_tests;
 pub(crate) mod sweep_tests;
 mod undelete_tests;
+mod working_tree_tests;
 
 /// Stages `name`, a child of the root held by node `found`, from the working tree.
 pub(super) async fn stage_root_child(

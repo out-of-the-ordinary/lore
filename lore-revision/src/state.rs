@@ -30,6 +30,7 @@ use std::collections::hash_map::Entry;
 use std::future::Future;
 use std::io::Write;
 use std::mem::size_of;
+use std::ops::Range;
 use std::pin::Pin;
 use std::str::FromStr;
 use std::sync::Arc;
@@ -54,9 +55,12 @@ pub(crate) use diff::diff_subtree_flagged;
 pub use found::FoundNode;
 pub use found::HeldNode;
 use futures::future::Either;
+use lore_base::error::Cancelled;
 use lore_base::error::InvalidPath;
 use lore_base::lore_spawn;
 use lore_error_set::prelude::*;
+use lore_storage::options::ReadOptions;
+use lore_storage::options::WriteOptions;
 pub use node::ServedNodes;
 pub use node::SwapNodes;
 pub use node::attach::Absent;
@@ -123,6 +127,7 @@ use crate::change;
 use crate::change::FileAction;
 use crate::change::NodeChange;
 use crate::change::NodeChangeState;
+use crate::errors::InvalidArguments;
 use crate::errors::LinkNotFound;
 use crate::errors::LinkPinsDiverge;
 use crate::errors::NodeNotFound;
@@ -142,7 +147,7 @@ use crate::fs::filesystem_provider::FilesystemDiffContext;
 use crate::fs::filesystem_provider::FilesystemDiffIntent;
 use crate::fs::filesystem_provider::FilesystemDiffTree;
 use crate::fs::filesystem_provider::InstanceOperation;
-use crate::fs::filesystem_provider::InstanceOperationImpl;
+use crate::fs::filesystem_provider::InstanceReadOperation;
 use crate::fs::filesystem_provider::ListedEntry;
 use crate::fs::realize::stage_destination_ancestors;
 use crate::fs::realize::stage_realized_change;
@@ -212,6 +217,7 @@ use crate::runtime::check_cancelled;
 use crate::stage::stage_delete;
 use crate::store::KeyType;
 use crate::store::StoreMatch;
+use crate::store::StoreMatchResult;
 use crate::util::path::RelativePath;
 use crate::util::path::RelativePathBuf;
 use crate::util::request_tracker::CollectStep;
@@ -1182,7 +1188,7 @@ impl StateNodeChildrenIterator {
     }
 
     /// An iterator over `parent_node_id`'s children, with the parent's record, read with the
-    /// head the walk begins at and its change count (H10), for a caller that inspects the
+    /// head the walk begins at and its change count, for a caller that inspects the
     /// parent too; [`Self::new`] reads them the same way, keeping only the walk. A walk begun
     /// at the head of a record read earlier, its count read fresh, would miss what was prepended
     /// between. `parent_node_id` names a directory: there is no empty walk for an invalid id, as
@@ -1312,14 +1318,14 @@ const BLOCK_LOADING_PERMITS: usize = 256;
 
 /// The blocks a serialize wrote ([`State::serialize_keeping`]), held in memory while this lives.
 pub struct SerializedBlocks {
-    _nodes: Vec<(Arc<NodeBlock>, usize)>,
-    _metadata: Vec<(Arc<NodeFileMetadataBlock>, usize)>,
+    nodes: Vec<(Arc<NodeBlock>, usize)>,
+    metadata: Vec<(Arc<NodeFileMetadataBlock>, usize)>,
 }
 
 /// Marks a State dirty when dropped: a save clears the State's flag as it writes its data, and
 /// releases the blocks it wrote only after, so a save that fails or is dropped between leaves
 /// them registered, which the next save writes only with the State dirty. Disarmed once the
-/// blocks are released.
+/// save has settled them.
 struct Redirty<'a>(Option<&'a State>);
 
 impl Redirty<'_> {
@@ -1398,7 +1404,7 @@ pub struct State {
     /// How many times a sweep's scan or a pending drain freed a slot
     /// ([`Self::node_sweep_detached`], [`Self::node_free_pending`]): a chain mark, lookup index
     /// entry or absence proof records it when taken, and answers stale once it moved, as a freed
-    /// slot may have been taken again since (C15).
+    /// slot may have been taken again since (the contract's Sweeps).
     reclaims: AtomicU32,
     /// How many children a hierarchy walk left out as moved since it collected them
     /// ([`Self::walk_moves`])
@@ -1538,6 +1544,25 @@ pub(crate) enum LinkPinAgreement {
 }
 
 impl LinkReference {
+    /// The row registering the link of `repository` at `local_node`, pinned at `signature` on the
+    /// stored `branch` with `flags` ([`LinkFlags`]).
+    pub fn new(
+        repository: RepositoryId,
+        branch: BranchId,
+        signature: Hash,
+        local_node: NodeID,
+        flags: u32,
+    ) -> Self {
+        Self {
+            repository,
+            branch,
+            signature,
+            local_node,
+            flags,
+            unused: 0,
+        }
+    }
+
     pub fn resolve_branch(&self, parent_branch: BranchId) -> BranchId {
         if self.branch.is_zero() {
             parent_branch
@@ -1594,6 +1619,11 @@ impl LinkReference {
         self.local_node
     }
 
+    /// Whether this row registers the link of `repository` at `local_node`.
+    pub fn registers(&self, repository: RepositoryId, local_node: NodeID) -> bool {
+        self.repository == repository && self.local_node == local_node
+    }
+
     /// See [`crate::link::LinkFlags`].
     pub fn flags(&self) -> u32 {
         self.flags
@@ -1624,6 +1654,13 @@ impl LinkReference {
             .then_some(branch)
     }
 
+    /// The pin of this row where it follows its parent's branch under a parent on `parent_branch`.
+    pub(crate) fn followed_pin(&self, parent_branch: BranchId) -> Option<Hash> {
+        self.foreign_branch(parent_branch)
+            .is_none()
+            .then_some(self.signature)
+    }
+
     /// Whether both carry the same pin, flags and branch, each row read under its own parent's
     /// branch, which is all a merge carries of a row.
     #[lore_macro::test_pub]
@@ -1639,7 +1676,7 @@ impl LinkReference {
     }
 
     /// Whether both store the same pin, branch and flags, as rows of one parent do.
-    pub(crate) fn stores_same(&self, other: &Self) -> bool {
+    pub fn stores_same(&self, other: &Self) -> bool {
         self.signature == other.signature
             && self.branch == other.branch
             && self.flags == other.flags
@@ -1895,7 +1932,7 @@ struct StateRuntime {
     rehash_node_names: bool,
     /// The node blocks a sweep scans, a bit per block index: every block loaded or registered
     /// since the last sweep, every block noted and not in memory then, and every block registered
-    /// then, which may flag itself again before a save releases it (C15).
+    /// then, which may flag itself again before a save releases it.
     unswept: Vec<u64>,
 }
 
@@ -1998,7 +2035,10 @@ fn push_named_child(children: &mut Vec<StateNamedNode>, child: StateNamedNode) {
 }
 
 /// The failure a read of a revision's state data reports: a missing address or payload is
-/// [`NotFound`], and a slow-down and the remote's refusal of the caller keep their variants.
+/// [`NotFound`]; a cancel, a slow-down, the remote's refusal of the caller, and a remote that is
+/// disconnected, not connected or in maintenance keep their variants; any other failure is
+/// `Internal`.
+#[lore_macro::test_pub]
 fn state_data_read_failure(err: ImmutableError) -> StateError {
     match err {
         ImmutableError::AddressNotFound(traced) => {
@@ -2007,9 +2047,13 @@ fn state_data_read_failure(err: ImmutableError) -> StateError {
         ImmutableError::PayloadNotFound(traced) => {
             StateError::NotFound(NotFound.chain_err(traced, "state data payload not found"))
         }
+        ImmutableError::Cancelled(traced) => StateError::Cancelled(traced),
         ImmutableError::SlowDown(traced) => StateError::SlowDown(traced),
         ImmutableError::NotAuthenticated(traced) => StateError::NotAuthenticated(traced),
         ImmutableError::NotAuthorized(traced) => StateError::NotAuthorized(traced),
+        ImmutableError::Disconnected(traced) => StateError::Disconnected(traced),
+        ImmutableError::NotConnected(traced) => StateError::NotConnected(traced),
+        ImmutableError::Maintenance(traced) => StateError::Maintenance(traced),
         err => StateError::internal_with_context(err, "Failed to read state data"),
     }
 }
@@ -2025,8 +2069,8 @@ pub enum AddedSince {
     /// head the mark saw, or, where that head was detached, none in the chain.
     Absent,
     /// What lies ahead of the head seen cannot be told: a reattach may have put a node in front
-    /// of children prepended since, a sweep freed a slot since the mark (C15), the marked node is
-    /// no longer a directory, or the mark is not of this State's directory.
+    /// of children prepended since, a sweep freed a slot since the mark, the marked node is no
+    /// longer a directory, or the mark is not of this State's directory.
     Stale,
 }
 
@@ -2034,11 +2078,11 @@ pub enum AddedSince {
 /// ([`State::node_children_with_name_hash_marked`]), for [`State::find_subnode_added_since`]; or
 /// as a checked attach or reattach read it before its lookup that missed
 /// (`State::find_subnode_since`). The mark holds the directory's block, which keeps it in
-/// memory: a count restarts only where its block is loaded again (H9). Its head is compared by id,
-/// so no published slot may be freed while a mark lives, as C3 has it for a served State and
-/// under a shared claim, and as the stage holds by deferring its discards to its end; a sweep or
-/// pending drain freeing slots moves the State's reclaim count, which makes every older mark stale
-/// (C15).
+/// memory: a count restarts only where its block is loaded again. Its head is compared by id, so
+/// no published slot may be freed while a mark lives: a served State frees one only in a sweep run
+/// once its provider's requests have finished, nothing frees one under a shared claim, and the
+/// stage defers its discards to its end; a sweep or pending drain freeing slots moves the State's
+/// reclaim count, which makes every older mark stale.
 #[derive(Clone)]
 pub struct ChainMark {
     parent: NodeID,
@@ -2070,9 +2114,9 @@ impl ChainMark {
     /// Whether the directory's count stands where the mark and the holder's own prepends
     /// ([`Self::count_own_prepend`]) put it, with no sweep of `state`, the mark's State, freeing a
     /// slot since: every child ahead of the mark's head is then one the holder prepended, since
-    /// every other change linking a child into a chain a listing reaches is counted (C5). The mark
-    /// holds its block, so the block stays the one `state` holds at its index, and the count read
-    /// is the directory's. Two Acquire loads, no lock.
+    /// every other change linking a child into a chain a listing reaches is counted (the contract's
+    /// Counts and logs). The mark holds its block, so the block stays the one `state` holds at its
+    /// index, and the count read is the directory's. Two Acquire loads, no lock.
     pub fn unchanged(&self, state: &State) -> bool {
         self.reclaims == state.reclaims()
             && self.block.chain_changes(Node::index(self.parent)) == self.changes
@@ -2280,7 +2324,7 @@ impl State {
     /// A C API delete checks a subtree for a tracked node below an added directory only while it
     /// is set, and then walks every directory of it. Neither rests on the staged marks of the
     /// directories above an added node, which a climb that failed or was dropped leaves incomplete
-    /// (C12): unset, no subtree can hold one whatever those marks.
+    /// (the contract's Cancellation): unset, no subtree can hold one whatever those marks.
     pub fn may_hold_tracked_below_added(&self) -> bool {
         self.tracked_below_added.load(Ordering::Relaxed)
     }
@@ -2466,56 +2510,74 @@ impl State {
         Ok(state)
     }
 
-    /// The state of revision `signature`, empty for a zero signature.
+    /// The state of revision `signature`, empty for a zero signature, read as
+    /// [`Self::deserialize_with`] reads it with the read options of `repository`.
+    pub fn deserialize(
+        repository: Arc<RepositoryContext>,
+        signature: Hash,
+    ) -> impl Future<Output = Result<Arc<Self>, StateError>> + Send {
+        let options = read_options_from_repository(&repository);
+        Self::deserialize_with(repository, signature, options)
+    }
+
+    /// The state of revision `signature`, empty for a zero signature, read with `options`.
     ///
     /// The read is boxed. Inline, it would make every future awaiting a state, several at once
     /// in a three-way diff, as large as the read.
-    pub async fn deserialize(
+    ///
+    /// Not an `async fn`, which would hold a second copy of its arguments.
+    #[allow(clippy::manual_async_fn)]
+    pub fn deserialize_with(
         repository: Arc<RepositoryContext>,
         signature: Hash,
-    ) -> Result<Arc<Self>, StateError> {
-        if signature.is_zero() {
-            return Ok(State::new());
-        }
-        let address = Address::zero_context_hash(signature);
-        let options = read_options_from_repository(&repository);
-        // Under `state-hooks`, the repository the State is read from, as the log names it.
-        #[cfg(feature = "state-hooks")]
-        let from = Arc::as_ptr(&repository) as usize;
-        let mut data =
-            match Box::pin(StateData::read_from_immutable(repository, address, options)).await {
+        options: ReadOptions,
+    ) -> impl Future<Output = Result<Arc<Self>, StateError>> + Send {
+        async move {
+            if signature.is_zero() {
+                return Ok(State::new());
+            }
+            let address = Address::zero_context_hash(signature);
+            // Under `state-hooks`, the repository the State is read from, as the log names it.
+            #[cfg(feature = "state-hooks")]
+            let from = Arc::as_ptr(&repository) as usize;
+            let mut data = match Box::pin(StateData::read_from_immutable(
+                repository, address, options,
+            ))
+            .await
+            {
                 Ok(data) => data,
                 Err(err) => return Err(state_data_read_failure(err)),
             };
 
-        if !data.has_state_magic() {
-            Err(StateError::internal("Corrupt header"))
-        } else if data.format == 0 || data.format > StateFormat::LinkMergeState as u32 {
-            if data.format > StateFormat::LinkMergeState as u32 && data.format < 0xFFF {
-                Err(StateError::internal(format!(
-                    "Upgrade format: {}",
-                    data.format
-                )))
+            if !data.has_state_magic() {
+                Err(StateError::internal("Corrupt header"))
+            } else if data.format == 0 || data.format > StateFormat::LinkMergeState as u32 {
+                if data.format > StateFormat::LinkMergeState as u32 && data.format < 0xFFF {
+                    Err(StateError::internal(format!(
+                        "Upgrade format: {}",
+                        data.format
+                    )))
+                } else {
+                    Err(StateError::internal(format!(
+                        "Invalid format: {}",
+                        data.format
+                    )))
+                }
             } else {
-                Err(StateError::internal(format!(
-                    "Invalid format: {}",
-                    data.format
-                )))
+                // If old version, set rehash flag
+                let rehash_node_names = data.format < StateFormat::LowerCaseHash as u32;
+                // Clean flags
+                data.flags &= !StateFlags::Dirty;
+                let state = State::new_shared(&data, signature, rehash_node_names);
+                #[cfg(feature = "state-hooks")]
+                crate::state::node::hooks::log::record(
+                    &state.hooks,
+                    crate::state::node::hooks::log::Effect::Created {
+                        from: Some((from, signature)),
+                    },
+                );
+                Ok(state)
             }
-        } else {
-            // If old version, set rehash flag
-            let rehash_node_names = data.format < StateFormat::LowerCaseHash as u32;
-            // Clean flags
-            data.flags &= !StateFlags::Dirty;
-            let state = State::new_shared(&data, signature, rehash_node_names);
-            #[cfg(feature = "state-hooks")]
-            crate::state::node::hooks::log::record(
-                &state.hooks,
-                crate::state::node::hooks::log::Effect::Created {
-                    from: Some((from, signature)),
-                },
-            );
-            Ok(state)
         }
     }
 
@@ -2534,6 +2596,23 @@ impl State {
         token: &'a RepositoryWriteToken,
     ) -> impl Future<Output = Result<Hash, StateError>> + Send + 'a {
         self.serialize_keeping(repository, token, drop::<SerializedBlocks>)
+    }
+
+    /// [`Self::serialize`] to the local store alone, for a state no revision refers to, which
+    /// leaves what it wrote unsaved ([`Self::keep_unsaved`]): the next save writes it again with
+    /// its own options.
+    pub(crate) fn serialize_local<'a>(
+        self: &'a Arc<Self>,
+        repository: Arc<RepositoryContext>,
+        token: &'a RepositoryWriteToken,
+    ) -> impl Future<Output = Result<Hash, StateError>> + Send + 'a {
+        self.serialize_agreeing(
+            repository,
+            token,
+            |state: &Self, _| state.keep_unsaved(),
+            LinkPinAgreement::Rows,
+            immutable::local_write_options_from_repository,
+        )
     }
 
     /// [`Self::serialize`], handing `keep` the blocks it wrote once written: a block the State
@@ -2557,17 +2636,25 @@ impl State {
         token: &'a RepositoryWriteToken,
         keep: impl FnOnce(SerializedBlocks) + Send + 'a,
     ) -> impl Future<Output = Result<Hash, StateError>> + Send + 'a {
-        self.serialize_agreeing(repository, token, keep, LinkPinAgreement::Rows)
+        self.serialize_agreeing(
+            repository,
+            token,
+            move |state: &Self, blocks| state.release_into(blocks, keep),
+            LinkPinAgreement::Rows,
+            immutable::write_options_from_repository,
+        )
     }
 
-    /// [`Self::serialize_keeping`], with the rows of each linked repository an edit changed agreeing
-    /// as `agreement` requires.
+    /// Writes the state as [`Self::serialize`] does, each fragment with the options `write_options`
+    /// gives, the rows of each linked repository an edit changed agreeing as `agreement` requires,
+    /// and hands `settle` the blocks it wrote once the state's record is written.
     async fn serialize_agreeing(
         self: &Arc<Self>,
         repository: Arc<RepositoryContext>,
         _token: &RepositoryWriteToken,
-        keep: impl FnOnce(SerializedBlocks) + Send,
+        settle: impl FnOnce(&Self, SerializedBlocks) + Send,
         agreement: LinkPinAgreement,
+        write_options: impl Fn(Arc<RepositoryContext>) -> WriteOptions + Copy + Send + Sync + 'static,
     ) -> Result<Hash, StateError> {
         debug_assert!(
             self.runtime_read().fresh_blocks_from.is_none(),
@@ -2656,7 +2743,7 @@ impl State {
         let block_count = self.tree(repository.clone()).await?.block_count as usize;
 
         if !block_dirty.is_empty() {
-            self.serialize_node_blocks(&repository, &mut block_dirty, block_count)
+            self.serialize_node_blocks(&repository, &mut block_dirty, block_count, write_options)
                 .await?;
         }
         if !block_file_metadata_dirty.is_empty() {
@@ -2664,6 +2751,7 @@ impl State {
                 &repository,
                 &block_file_metadata_dirty,
                 block_count,
+                write_options,
             )
             .await?;
         }
@@ -2686,7 +2774,7 @@ impl State {
                         repository.clone(),
                         Context::default(),
                         bytes,
-                        immutable::write_options_from_repository(repository.clone())
+                        write_options(repository.clone())
                             .with_local_cache_priority()
                             .with_max_size_chunk(),
                     )
@@ -2703,7 +2791,7 @@ impl State {
             }
         }
 
-        self.serialize_tree(&repository).await?;
+        self.serialize_tree(&repository, write_options).await?;
 
         // Serialize the state
         let redirty = Redirty(Some(self));
@@ -2723,7 +2811,7 @@ impl State {
                 repository.clone(),
                 Context::default(),
                 buffer,
-                immutable::write_options_from_repository(repository.clone())
+                write_options(repository.clone())
                     .with_revision_state()
                     .with_local_cache_priority()
                     .with_max_size_chunk(),
@@ -2737,7 +2825,13 @@ impl State {
             runtime.signature = address.hash;
         }
 
-        self.release_serialized_blocks(&block_dirty, &block_file_metadata_dirty);
+        settle(
+            self,
+            SerializedBlocks {
+                nodes: block_dirty,
+                metadata: block_file_metadata_dirty,
+            },
+        );
         redirty.disarm();
 
         lore_trace!(
@@ -2746,15 +2840,14 @@ impl State {
             repository.id
         );
 
-        keep(SerializedBlocks {
-            _nodes: block_dirty,
-            _metadata: block_file_metadata_dirty,
-        });
         Ok(address.hash)
     }
 
     /// Writes the dirty node blocks and the list of their addresses, and points the tree at the
-    /// list.
+    /// list. Every block write runs to its end before it returns, and the first error is
+    /// answered: the address list's read, then the writes' in the order they end. The read's
+    /// result is split into the list and its error before the drain, so the list's write does not
+    /// hold the error. After a failed read the list is empty, and the drain records no address.
     ///
     /// Its own future, as are the other phases of [`Self::serialize`]: inline, what each phase
     /// holds across its awaits would be reserved in every state of it.
@@ -2763,8 +2856,9 @@ impl State {
         repository: &Arc<RepositoryContext>,
         block_dirty: &mut Vec<(Arc<NodeBlock>, usize)>,
         block_count: usize,
+        write_options: impl Fn(Arc<RepositoryContext>) -> WriteOptions + Copy + Send + Sync + 'static,
     ) -> Result<(), StateError> {
-        lore_debug!("Serializing {} dirty blocks", block_dirty.len());
+        lore_trace!("Serializing {} dirty blocks", block_dirty.len());
         self.thread_unused_blocks(repository, block_dirty, block_count)
             .await?;
         let mut tasks: JoinSet<Result<(Address, usize), StateError>> = JoinSet::new();
@@ -2793,7 +2887,7 @@ impl State {
                                 repository.clone(),
                                 Context::default(),
                                 saving.name_table(),
-                                immutable::write_options_from_repository(repository.clone())
+                                write_options(repository.clone())
                                     .with_local_cache_priority()
                                     .with_max_size_chunk(),
                             )
@@ -2807,7 +2901,7 @@ impl State {
                         .write_to_immutable(
                             repository.clone(),
                             Context::default(),
-                            immutable::write_options_from_repository(repository.clone())
+                            write_options(repository.clone())
                                 .with_local_cache_priority()
                                 .with_max_size_chunk(),
                         )
@@ -2818,33 +2912,34 @@ impl State {
             );
         }
 
-        let hash_node = self.tree_readonly()?.hash_node;
-        let mut block_hash_bytes = self
-            .node_block_addresses(repository, hash_node, block_count)
-            .await?
-            .clone_and_resize_zeroed::<Hash>(block_count);
-        {
-            let block_hash = block_hash_bytes.as_type_slice_mut();
-
-            let mut final_error = Ok(());
-            let mut task_error = Ok(());
-            while let Some(task) = tasks.join_next().await {
-                if let Ok(result) = task {
-                    if let Ok((address, block_index)) = result {
-                        block_hash[block_index] = address.hash;
-                    } else {
-                        final_error = Err(result.unwrap_err());
-                    }
-                } else {
-                    task_error = Err(StateError::internal_with_context(
-                        task.unwrap_err(),
-                        "Failed to serialize node block task",
-                    ));
-                }
-            }
-            final_error?;
-            task_error?;
+        let (mut block_hash_bytes, listed) = match async move {
+            let hash_node = self.tree_readonly()?.hash_node;
+            Ok::<_, StateError>(
+                self.node_block_addresses(repository, hash_node, block_count)
+                    .await?
+                    .clone_and_resize_zeroed::<Hash>(block_count),
+            )
         }
+        .await
+        {
+            Ok(bytes) => (bytes, Ok(())),
+            Err(error) => (bytes::BytesMut::new(), Err(error)),
+        };
+        let joined = {
+            let block_hash = block_hash_bytes.as_type_slice_mut::<Hash>();
+            lore_base::lore_drain_tasks!(
+                tasks,
+                StateError::internal("Failed to serialize node block task"),
+                |(address, block_index): (Address, usize)| {
+                    debug_assert!(listed.is_err() || block_index < block_hash.len());
+                    if let Some(hash) = block_hash.get_mut(block_index) {
+                        *hash = address.hash;
+                    }
+                }
+            )
+        };
+        listed?;
+        joined?;
 
         // Write out the block address list
         let block_hash_bytes = block_hash_bytes.freeze();
@@ -2852,7 +2947,7 @@ impl State {
             repository.clone(),
             Context::default(),
             block_hash_bytes.clone(),
-            immutable::write_options_from_repository(repository.clone())
+            write_options(repository.clone())
                 .with_local_cache_priority()
                 .with_max_size_chunk(),
         )
@@ -2883,7 +2978,7 @@ impl State {
 
     /// Threads each block of `block_dirty` that freed a slot while full, which no grab reaches
     /// until then, onto the tree's unused chain right behind its head, under the unused permit,
-    /// so no retire or push moves the head meanwhile, and none is written over (H4).
+    /// so no retire or push moves the head meanwhile, and none is written over.
     ///
     /// The head never moves for it: grabs take only the head's slots, so a block behind the head
     /// never fills, and a full head never ends up behind another block, where no grab retires it
@@ -2903,7 +2998,7 @@ impl State {
     /// that block, once a discard or a slot's release freed one and a save threaded it behind the
     /// new head: the block, full on the chain, frees a slot later and is threaded again. The
     /// grab's head read has to span a retire, a free and a save; no save runs beside writers
-    /// (the Serialize tier is exclusive), so it is latent, as H4 is. Closing it would take every
+    /// (Persistence), so it is latent, as an edit lost to a save is. Closing it would take every
     /// grab re-checking, under its block's lock, that the block is still the head, a cost on the
     /// grab's fast path a latent race does not justify.
     ///
@@ -3014,12 +3109,14 @@ impl State {
     }
 
     /// Writes the dirty file metadata blocks and the list of their addresses, and points the tree
-    /// at the list.
+    /// at the list. Every block write runs to its end before it returns, and the first error to
+    /// end is answered.
     async fn serialize_file_metadata_blocks(
         &self,
         repository: &Arc<RepositoryContext>,
         block_file_metadata_dirty: &[(Arc<NodeFileMetadataBlock>, usize)],
         block_count: usize,
+        write_options: impl Fn(Arc<RepositoryContext>) -> WriteOptions + Copy + Send + Sync + 'static,
     ) -> Result<(), StateError> {
         lore_trace!(
             "Serializing {} dirty file metadata blocks",
@@ -3048,7 +3145,7 @@ impl State {
                         .write_to_immutable(
                             repository.clone(),
                             Context::default(),
-                            immutable::write_options_from_repository(repository.clone())
+                            write_options(repository.clone())
                                 .with_local_cache_priority()
                                 .with_max_size_chunk(),
                         )
@@ -3066,26 +3163,12 @@ impl State {
                 .clone_and_resize_zeroed::<Hash>(block_count)
         };
         {
-            let block_hash = block_hash_bytes.as_type_slice_mut();
-
-            let mut final_error = Ok(());
-            let mut task_error = Ok(());
-            while let Some(task) = tasks.join_next().await {
-                if let Ok(result) = task {
-                    if let Ok((address, block_index)) = result {
-                        block_hash[block_index] = address.hash;
-                    } else {
-                        final_error = Err(result.unwrap_err());
-                    }
-                } else {
-                    task_error = Err(StateError::internal_with_context(
-                        task.unwrap_err(),
-                        "Failed to serialize file metadata block task",
-                    ));
-                }
-            }
-            final_error?;
-            task_error?;
+            let block_hash = block_hash_bytes.as_type_slice_mut::<Hash>();
+            lore_base::lore_drain_tasks!(
+                tasks,
+                StateError::internal("Failed to serialize file metadata block task"),
+                |(address, block_index): (Address, usize)| block_hash[block_index] = address.hash
+            )?;
         }
 
         // Write out the block address list
@@ -3094,7 +3177,7 @@ impl State {
             repository.clone(),
             Context::default(),
             block_hash_bytes.clone(),
-            immutable::write_options_from_repository(repository.clone())
+            write_options(repository.clone())
                 .with_local_cache_priority()
                 .with_max_size_chunk(),
         )
@@ -3126,7 +3209,11 @@ impl State {
     ///
     /// Its own future, so that the copy of the tree it writes from is not held in every state
     /// of [`Self::serialize`].
-    async fn serialize_tree(&self, repository: &Arc<RepositoryContext>) -> Result<(), StateError> {
+    async fn serialize_tree(
+        &self,
+        repository: &Arc<RepositoryContext>,
+        write_options: impl Fn(Arc<RepositoryContext>) -> WriteOptions + Copy + Send + Sync + 'static,
+    ) -> Result<(), StateError> {
         let tree = { self.runtime_read().tree.unwrap_or_default() };
         if tree.flags & TreeFlags::Dirty == 0 {
             return Ok(());
@@ -3136,7 +3223,7 @@ impl State {
             .write_to_immutable(
                 repository.clone(),
                 Context::default(),
-                immutable::write_options_from_repository(repository.clone())
+                write_options(repository.clone())
                     .with_local_cache_priority()
                     .with_max_size_chunk(),
             )
@@ -3160,7 +3247,7 @@ impl State {
     /// `serialize` returns the previous signature having written none of the edits.
     ///
     /// A block an edit marked since the save took its image stays dirty: that edit found it
-    /// dirty already and registered nothing, so only this keeps it in a save (H4). The dirty
+    /// dirty already and registered nothing, so only this keeps it in a save. The dirty
     /// flag is then the membership test, so the registrations are filtered on it: a block
     /// still dirty was either registered while this call ran or edited since its image, and
     /// either way it still needs writing. The State, its flag cleared when its data was
@@ -3192,6 +3279,23 @@ impl State {
         if registered {
             self.mark_dirty();
         }
+    }
+
+    /// Releases `blocks`, as [`Self::release_serialized_blocks`] does, then hands them to `keep`.
+    fn release_into(&self, blocks: SerializedBlocks, keep: impl FnOnce(SerializedBlocks)) {
+        self.release_serialized_blocks(&blocks.nodes, &blocks.metadata);
+        keep(blocks);
+    }
+
+    /// Leaves what a save wrote for the next save to write again: the blocks stay dirty and
+    /// registered, the tree and the state dirty, and a link list held in memory unrecorded.
+    fn keep_unsaved(&self) {
+        let link_list_held = self.runtime_read().link_list.is_some();
+        let mut data = self.data_write();
+        if link_list_held {
+            data.hash_link = Hash::default();
+        }
+        data.flags |= StateFlags::Dirty;
     }
 
     pub fn format(&self) -> u32 {
@@ -3332,14 +3436,18 @@ impl State {
         Ok(())
     }
 
+    /// The delta of this revision, refused as [`Oversized`] past [`DELTA_MAX_SIZE`] or where it
+    /// holds more entries than the tree's `delta_count`.
     pub async fn delta_block(
         &self,
         repository: Arc<RepositoryContext>,
     ) -> Result<Bytes, StateError> {
         let tree = self.tree(repository.clone()).await?;
+        let counted = u64::from(tree.delta_count) * size_of::<NodeDelta>() as u64;
         let options = immutable::read_options_from_repository(&repository)
             .with_cache()
-            .with_priority();
+            .with_priority()
+            .with_max_content_size(counted.min(DELTA_MAX_SIZE));
         immutable::read(
             repository,
             Address::zero_context_hash(tree.hash_delta),
@@ -3807,6 +3915,27 @@ impl State {
         Box::pin(self.block_file_metadata_load(repository, block_index)).await
     }
 
+    /// The address of the file metadata this tree records for `node`, zero where it records none.
+    ///
+    /// Answers [`Self::block_file_metadata`]'s future itself, mapped, so the caller's future holds
+    /// no second copy of the arguments.
+    pub fn file_metadata_hash(
+        &self,
+        repository: Arc<RepositoryContext>,
+        node: NodeID,
+    ) -> impl Future<Output = Result<Hash, StateError>> + Send + '_ {
+        let metadata_node = node_to_file_metadata(node);
+        futures::FutureExt::map(
+            self.block_file_metadata(repository, NodeFileMetadataBlock::index(metadata_node)),
+            move |block| {
+                Ok(block?
+                    .read()
+                    .node(NodeFileMetadata::index(metadata_node))
+                    .metadata)
+            },
+        )
+    }
+
     /// [`Self::block_file_metadata`] for a block that was not resident when asked for.
     #[lore_macro::test_pub]
     async fn block_file_metadata_load(
@@ -3933,16 +4062,9 @@ impl State {
         #[cfg(feature = "state-hooks")]
         let waiting =
             crate::state::node::hooks::waiting(crate::state::node::hooks::Wait::FileMetadata);
-        let mut addresses = Box::pin(immutable::read(
-            repository.clone(),
-            Address::zero_context_hash(hash_file_metadata),
-            None, /* Read the full array of block hashes */
-            immutable::read_options_from_repository(repository)
-                .with_cache()
-                .with_priority(),
-        ))
-        .await
-        .forward::<StateError>("Failed to deserialize file metadata block list")?;
+        let mut addresses = Box::pin(read_block_address_list(repository, hash_file_metadata))
+            .await
+            .forward::<StateError>("Failed to deserialize file metadata block list")?;
         #[cfg(feature = "state-hooks")]
         drop(waiting);
         if addresses.count::<Hash>() < block_count {
@@ -4043,16 +4165,9 @@ impl State {
         #[cfg(feature = "state-hooks")]
         let waiting =
             crate::state::node::hooks::waiting(crate::state::node::hooks::Wait::BlockLoad);
-        let mut addresses = immutable::read(
-            repository.clone(),
-            Address::zero_context_hash(hash_node),
-            None, /* Read the full array of block hashes */
-            immutable::read_options_from_repository(repository)
-                .with_cache()
-                .with_priority(),
-        )
-        .await
-        .forward::<StateError>("Failed to deserialize node block list")?;
+        let mut addresses = read_block_address_list(repository, hash_node)
+            .await
+            .forward::<StateError>("Failed to deserialize node block list")?;
         #[cfg(feature = "state-hooks")]
         drop(waiting);
         if addresses.count::<Hash>() < block_count {
@@ -4380,7 +4495,7 @@ impl State {
     }
 
     /// Whether this tree holds a live node of `node_type` at `id`: one in use and not `Discarded`.
-    pub(crate) async fn holds_node(
+    pub async fn holds_node(
         &self,
         repository: &Arc<RepositoryContext>,
         id: NodeID,
@@ -4923,9 +5038,10 @@ impl State {
 
     /// Registers `block`, which turned dirty, for the next save, and marks the State dirty with
     /// it: a save of a State not dirty writes nothing, so a block registered under a clean State
-    /// would go into no save (C14). A block registered already, as its registered bit says, is
-    /// not registered twice, and takes no runtime lock. Only the State's own code registers a node
-    /// block: every writer outside it goes through the node operations, which do.
+    /// would go into no save (the contract's Persistence). A block registered already, as its
+    /// registered bit says, is not registered twice, and takes no runtime lock. Only the State's
+    /// own code registers a node block: every writer outside it goes through the node operations,
+    /// which do.
     pub(in crate::state) fn block_modified(&self, block: Arc<NodeBlock>, index: usize) {
         if block.claim_registration() {
             lore_trace!("Node block {index} marked dirty");
@@ -5222,10 +5338,10 @@ impl State {
     /// directory's count moved by [`REATTACH_CHANGES`], read at the walk's end, so a
     /// reattach during the walk counts: since the mark, for a walk stopping at the
     /// mark's head, as a reattach puts a node at the head, the mark's head among
-    /// them, in front of children prepended since (H9); since the walk's start, for
-    /// a walk covering the whole chain, where only a restart can pass over a node. A
+    /// them, in front of children prepended since; since the walk's start, for a
+    /// walk covering the whole chain, where only a restart can pass over a node. A
     /// mark of another State's directory is stale, as is one of a node no longer a
-    /// directory, and one taken before a sweep freed a slot (C15).
+    /// directory, and one taken before a sweep freed a slot (the contract's Sweeps).
     pub async fn find_subnode_added_since(
         &self,
         repository: Arc<RepositoryContext>,
@@ -5653,6 +5769,61 @@ impl State {
             }
         }
         Ok(false)
+    }
+
+    /// Each node below the directory `directory` staged in its own right, added to `found`, as
+    /// [`Self::holds_staged_content`] finds one, but for a staged link, which it adds to `links`
+    /// and walks past, and a directory staged with a change of its own, `directory` included,
+    /// which counts only where nothing below it is staged: unstaging what it holds unstages the
+    /// directory too, as for the directories a link add stages. It checks for a cancel before each
+    /// directory it reads.
+    #[lore_macro::test_pub]
+    pub(crate) async fn staged_content_or_links(
+        &self,
+        repository: Arc<RepositoryContext>,
+        directory: NodeID,
+        links: &mut Vec<NodeID>,
+        found: &mut Vec<NodeID>,
+    ) -> Result<(), StateError> {
+        let mut pending = vec![(directory, None)];
+        while let Some((parent, own_change)) = pending.pop() {
+            check_cancelled()?;
+            let block = self
+                .block(repository.clone(), NodeBlock::index(parent))
+                .await?;
+            let (node, changes) = block.node_with_chain_head(parent);
+            if !node.is_directory() {
+                continue;
+            }
+            let own_change = own_change
+                .unwrap_or_else(|| node.is_staged() && !is_staged_for_descendants_only(&node));
+            let mut holds_staged = false;
+            self.walk_children(
+                repository.clone(),
+                node.child(),
+                ChainWalk::new(parent, block, changes),
+                None,
+                |child_id, child| -> Option<()> {
+                    if !child.is_staged() {
+                        return None;
+                    }
+                    holds_staged = true;
+                    if child.is_link() {
+                        links.push(child_id);
+                    } else if child.is_directory() {
+                        pending.push((child_id, Some(!is_staged_for_descendants_only(child))));
+                    } else if !is_staged_for_descendants_only(child) {
+                        found.push(child_id);
+                    }
+                    None
+                },
+            )
+            .await?;
+            if own_change && !holds_staged {
+                found.push(parent);
+            }
+        }
+        Ok(())
     }
 
     /// Whether a child of the directory `parent_node` carries the Dirty flag, as
@@ -6246,12 +6417,8 @@ impl State {
             }
             Stop::Link(link) => link,
         };
-        if !repository.can_read_link(link.repository) {
-            lore_debug!(
-                "Path resolution stops at unauthorized repository {}",
-                link.repository,
-            );
-            return futures::future::Either::Left(std::future::ready(Err(NodeNotFound.into())));
+        if let Err(err) = ensure_link_readable(&repository, link.repository) {
+            return futures::future::Either::Left(std::future::ready(Err(err)));
         }
         let rest = path.get(stop.length + 1..).unwrap_or_default();
         futures::future::Either::Right(async move {
@@ -6260,7 +6427,7 @@ impl State {
             let found = link_state
                 .locate_node_below_boxed(repository.clone(), link.node, rest)
                 .await?;
-            Ok(found.or_held((repository, link_state)))
+            Ok(found.or_held((repository, link_state), rest))
         })
     }
 
@@ -6934,7 +7101,13 @@ impl State {
         self.reset_merge_conflict_flags();
         self.clear_link_merge_state();
 
-        self.serialize_agreeing(repository, token, keep, LinkPinAgreement::Pins)
+        self.serialize_agreeing(
+            repository,
+            token,
+            move |state: &Self, blocks| state.release_into(blocks, keep),
+            LinkPinAgreement::Pins,
+            immutable::write_options_from_repository,
+        )
     }
 
     pub fn link_merge_hash(&self) -> Hash {
@@ -6989,8 +7162,7 @@ impl State {
             repository.clone(),
             Context::default(),
             Bytes::from(bytes),
-            immutable::write_options_from_repository(repository)
-                .no_remote_write()
+            immutable::local_write_options_from_repository(repository)
                 .with_local_cache_priority()
                 .with_max_size_chunk(),
         )
@@ -7034,7 +7206,8 @@ impl State {
         parse_link_merge_state(data.as_ref())
     }
 
-    /// The link registry as the state was last serialized with, ignoring the runtime copy.
+    /// The link registry as the state was last serialized with, ignoring the runtime copy, refused
+    /// as [`Oversized`] past [`MAX_LINK_COUNT`] links.
     async fn serialized_link_list(
         &self,
         repository: Arc<RepositoryContext>,
@@ -7050,7 +7223,8 @@ impl State {
             None,
             immutable::read_options_from_repository(&repository)
                 .with_cache()
-                .with_priority(),
+                .with_priority()
+                .with_max_content_size(LINK_LIST_MAX_SIZE),
         )
         .await
         .forward::<StateError>("Failed to read state data")?
@@ -7079,6 +7253,35 @@ impl State {
         self.serialized_link_list(repository).await
     }
 
+    /// The hash of the link registry the state was serialized with, `None` once the runtime copy
+    /// is loaded, which may carry edits.
+    pub fn serialized_link_list_hash(&self) -> Option<Hash> {
+        self.runtime_read()
+            .link_list
+            .is_none()
+            .then(|| self.data_read().hash_link)
+    }
+
+    /// The hash the link registry serializes to, of the runtime copy where present.
+    fn link_list_signature(&self) -> Hash {
+        match self.runtime_read().link_list.as_ref() {
+            Some(link_list) if link_list.is_empty() => Hash::default(),
+            Some(link_list) => hash::hash_slice(link_list.as_bytes()),
+            None => self.data_read().hash_link,
+        }
+    }
+
+    /// Whether the link registry is the one `base`, a revision this tree shares its node IDs with,
+    /// holds.
+    pub(crate) async fn link_list_matches_base(
+        &self,
+        repository: &Arc<RepositoryContext>,
+        base: Hash,
+    ) -> Result<bool, StateError> {
+        let held = Box::pin(self.base(repository, base)).await?;
+        Ok(held.link_list_signature() == self.link_list_signature())
+    }
+
     /// Whether the link registry holds a link, answered from the runtime copy where present and
     /// from the serialized list's hash otherwise, which is zero for an empty list, without a read.
     pub(crate) fn registers_link(&self) -> bool {
@@ -7105,11 +7308,9 @@ impl State {
         link_id: RepositoryId,
         edit: impl FnOnce(&mut Vec<LinkReference>) -> Result<(), StateError>,
     ) -> Result<(), StateError> {
-        let populated = self.runtime_read().link_list.is_some();
-        let loaded = if populated {
-            vec![]
-        } else {
-            self.serialized_link_list(repository).await?
+        let loaded = match self.unedited_link_list(repository) {
+            Some(read) => read.await?,
+            None => Vec::new(),
         };
 
         let mut runtime = self.runtime_write();
@@ -7134,6 +7335,18 @@ impl State {
             runtime.link_touched.push(link_id);
         }
         result
+    }
+
+    /// The read of the serialized link registry for an edit to populate the runtime copy with,
+    /// awaited before the edit takes the runtime lock, as reading awaits; `None` where an edit has
+    /// populated it already, which the edit then keeps. Handed back rather than awaited, so the
+    /// edit's future holds the read alone.
+    fn unedited_link_list(
+        &self,
+        repository: Arc<RepositoryContext>,
+    ) -> Option<impl Future<Output = Result<Vec<LinkReference>, StateError>> + '_> {
+        let edited = self.runtime_read().link_list.is_some();
+        (!edited).then(|| self.serialized_link_list(repository))
     }
 
     /// Fails with [`LinkPinsDiverge`] where the rows in `link_list` of one of `repositories`
@@ -7177,30 +7390,13 @@ impl State {
             runtime.link_list.clone()
         };
 
-        let link_list = if let Some(link_list) = link_list {
-            link_list
-        } else {
-            let list_hash = { self.data_read().hash_link };
-            if !list_hash.is_zero() {
-                let data = immutable::read(
-                    repository.clone(),
-                    Address::zero_context_hash(list_hash),
-                    None,
-                    immutable::read_options_from_repository(&repository)
-                        .with_cache()
-                        .with_priority(),
-                )
-                .await
-                .forward::<StateError>("Failed to read state data")?
-                .to_aligned::<LinkReference>();
-                data.as_type_slice::<LinkReference>().to_vec()
-            } else {
-                vec![]
-            }
+        let link_list = match link_list {
+            Some(link_list) => link_list,
+            None => self.serialized_link_list(repository).await?,
         };
 
         for link in link_list.iter() {
-            if link.repository == link_id && link.local_node == local_node {
+            if link.registers(link_id, local_node) {
                 return Ok(*link);
             }
         }
@@ -7208,6 +7404,8 @@ impl State {
         Err(LinkNotFound.into())
     }
 
+    /// Registers the link of `link_id` at `local_node`, or moves an existing one to `signature`.
+    /// A new link is refused as [`Oversized`] where the registry holds [`MAX_LINK_COUNT`] links.
     #[allow(clippy::too_many_arguments)]
     pub async fn link_add(
         &self,
@@ -7220,12 +7418,17 @@ impl State {
     ) -> Result<(), StateError> {
         self.edit_link_list(repository, link_id, |link_list| {
             for link in link_list.iter_mut() {
-                if link.repository == link_id && link.local_node == local_node {
+                if link.registers(link_id, local_node) {
                     link.signature = signature;
                     return Ok(());
                 }
             }
 
+            if link_list.len() >= MAX_LINK_COUNT {
+                return Err(StateError::from(Oversized {
+                    context: format!("link count limit reached: {MAX_LINK_COUNT}"),
+                }));
+            }
             link_list.push(LinkReference {
                 repository: link_id,
                 branch,
@@ -7238,6 +7441,80 @@ impl State {
             Ok(())
         })
         .await
+    }
+
+    /// Registers each of `rows`, replacing the row of its repository and local node where the
+    /// registry holds one, in one edit under one hold of the lock, the rows `rows` adds appended in
+    /// order. A batch that would take the registry past [`MAX_LINK_COUNT`] links is refused as
+    /// [`Oversized`], registering none. Every repository of `rows` is noted for the next save to
+    /// check its rows agree ([`Self::check_link_rows_agree`]).
+    ///
+    /// One edit for the batch: [`Self::link_add`] per row reads every row of the registry for each.
+    pub async fn link_register(
+        &self,
+        repository: Arc<RepositoryContext>,
+        rows: &[LinkReference],
+    ) -> Result<(), StateError> {
+        let loaded = match self.unedited_link_list(repository) {
+            Some(read) => read.await?,
+            None => Vec::new(),
+        };
+        self.link_register_into(loaded, rows)
+    }
+
+    /// [`Self::link_register`] into `listed`, which becomes the runtime copy where none is loaded:
+    /// the caller ensures it then holds the link list the State was serialized with, as
+    /// [`Self::link_list`] answers it. A loaded runtime copy, which carries every edit, is kept and
+    /// `listed` dropped.
+    pub fn link_register_into(
+        &self,
+        listed: Vec<LinkReference>,
+        rows: &[LinkReference],
+    ) -> Result<(), StateError> {
+        let mut keys: Vec<(RepositoryId, NodeID, usize)> = rows
+            .iter()
+            .enumerate()
+            .map(|(index, row)| (row.repository, row.local_node, index))
+            .collect();
+        keys.sort_unstable();
+        let mut replaced = vec![false; rows.len()];
+
+        let mut runtime = self.runtime_write();
+        let runtime = &mut *runtime;
+        let link_list = runtime.link_list.get_or_insert(listed);
+        let mut replacements = Vec::new();
+        for (at, link) in link_list.iter().enumerate() {
+            if let Ok(found) = keys.binary_search_by(|&(repository, local_node, _)| {
+                (repository, local_node).cmp(&(link.repository, link.local_node))
+            }) {
+                let index = keys[found].2;
+                replacements.push((at, index));
+                replaced[index] = true;
+            }
+        }
+        let added = replaced.iter().filter(|replaced| !**replaced).count();
+        if link_list.len() + added > MAX_LINK_COUNT {
+            return Err(StateError::from(Oversized {
+                context: format!("link count limit reached: {MAX_LINK_COUNT}"),
+            }));
+        }
+        for (at, index) in replacements {
+            link_list[at] = rows[index];
+        }
+        link_list.extend(
+            rows.iter()
+                .zip(&replaced)
+                .filter(|(_, replaced)| !**replaced)
+                .map(|(row, _)| *row),
+        );
+        for (index, &(linked, ..)) in keys.iter().enumerate() {
+            if (index == 0 || keys[index - 1].0 != linked)
+                && !runtime.link_touched.contains(&linked)
+            {
+                runtime.link_touched.push(linked);
+            }
+        }
+        Ok(())
     }
 
     pub async fn link_update(
@@ -7337,7 +7614,7 @@ impl State {
         self.edit_link_list(repository, *link_id, |link_list| {
             let link = link_list
                 .iter_mut()
-                .find(|link| link.repository == *link_id && link.local_node == *local_node)
+                .find(|link| link.registers(*link_id, *local_node))
                 .ok_or(LinkNotFound)?;
             edit(link);
             Ok(())
@@ -7355,7 +7632,7 @@ impl State {
         self.edit_link_list(repository, link_id, |link_list| {
             if let Some(index) = link_list
                 .iter()
-                .position(|link| link.repository == link_id && link.local_node == local_node)
+                .position(|link| link.registers(link_id, local_node))
             {
                 link_list.remove(index);
                 return Ok(());
@@ -7366,17 +7643,37 @@ impl State {
         .await
     }
 
-    /// [`Self::link_remove`] for a link the registry may not hold.
-    pub(crate) async fn link_remove_if_present(
+    /// [`Self::link_find`] for a link the registry may not hold.
+    pub(crate) async fn link_find_if_present(
         &self,
         repository: Arc<RepositoryContext>,
         link_id: RepositoryId,
         local_node: NodeID,
-    ) -> Result<(), StateError> {
-        match self.link_remove(repository, link_id, local_node).await {
-            Err(err) if err.is_link_not_found() => Ok(()),
-            result => result,
+    ) -> Result<Option<LinkReference>, StateError> {
+        match self.link_find(repository, link_id, local_node).await {
+            Ok(reference) => Ok(Some(reference)),
+            Err(err) if err.is_link_not_found() => Ok(None),
+            Err(err) => Err(err),
         }
+    }
+
+    /// Takes every row `remove` selects out of the link registry, in one pass under one hold of
+    /// the lock, where the registry holds any. Removing rows leaves the other rows of a repository
+    /// as they were, so no save checks them for it ([`Self::check_link_rows_agree`]).
+    pub async fn link_remove_if_present(
+        &self,
+        repository: Arc<RepositoryContext>,
+        remove: impl Fn(&LinkReference) -> bool,
+    ) -> Result<(), StateError> {
+        let loaded = match self.unedited_link_list(repository) {
+            Some(read) => read.await?,
+            None => Vec::new(),
+        };
+        self.runtime_write()
+            .link_list
+            .get_or_insert(loaded)
+            .retain(|row| !remove(row));
+        Ok(())
     }
 
     pub fn force_rehash_names(&self) {
@@ -7463,7 +7760,7 @@ impl State {
 /// Wraps [`rebase_staged_state_in`] with the instance anchor I/O.
 pub async fn rebase_staged_anchor(
     repository: Arc<RepositoryContext>,
-    operation: &Arc<InstanceOperationImpl>,
+    operation: &Arc<InstanceReadOperation>,
     new_current_signature: Hash,
     force: bool,
     realized: bool,
@@ -7530,18 +7827,21 @@ pub async fn rebase_staged_state(
     new_current_signature: Hash,
     force: bool,
 ) -> Result<Option<Hash>, StateError> {
-    crate::fs::filesystem_provider::with_operation(repository.file_system(), async |operation| {
-        rebase_staged_state_in(
-            &operation,
-            repository.clone(),
-            old_staged_signature,
-            new_current_signature,
-            force,
-            true,
-            None,
-        )
-        .await
-    })
+    crate::fs::filesystem_provider::with_read_operation(
+        repository.file_system(),
+        async |operation| {
+            rebase_staged_state_in(
+                &operation,
+                repository.clone(),
+                old_staged_signature,
+                new_current_signature,
+                force,
+                true,
+                None,
+            )
+            .await
+        },
+    )
     .await
 }
 
@@ -7552,7 +7852,7 @@ pub async fn rebase_staged_state(
 /// recorded on the way are stored. A dirty path the working tree then agrees with is dropped:
 /// its marker was left by a change the sync or switch overwrote.
 pub(crate) async fn rebase_staged_state_in(
-    operation: &Arc<InstanceOperationImpl>,
+    operation: &Arc<InstanceReadOperation>,
     repository: Arc<RepositoryContext>,
     old_staged_signature: Hash,
     new_current_signature: Hash,
@@ -8436,13 +8736,14 @@ pub fn no_link_traversal() -> CanReadRepository {
     Arc::new(|_| false)
 }
 
-/// Maximum number of link hops a tree walk follows before giving up. Bounds
+/// Maximum number of link hops a tree walk follows before giving up, its path included. Bounds
 /// both unbounded link chains and link cycles so a walk terminates.
 pub const MAX_LINK_DEPTH: usize = 8;
 
 /// The entries of the tree of `state` below `path`, `max_depth` levels deep or all of them for 0,
-/// descending the links the link read policy of `repository` admits. With `include_last_revision`,
-/// each entry is attributed to the revision that last changed it.
+/// descending the links the link read policy of `repository` admits. A `path` naming a link mount
+/// lists the tree it mounts. With `include_last_revision`, each entry is attributed to the revision
+/// that last changed it.
 pub async fn gather_tree_paths(
     state: Arc<State>,
     repository: Arc<RepositoryContext>,
@@ -8450,21 +8751,15 @@ pub async fn gather_tree_paths(
     max_depth: usize,
     include_last_revision: bool,
 ) -> Result<TreeWalk, StateError> {
-    let (walk_state, walk_repository, parent_node_id, starts_linked) = if path.is_empty() {
-        (state, repository, ROOT_NODE, false)
+    let own_id = repository.id;
+    let (walk_state, walk_repository, parent_node_id, link_depth) = if path.is_empty() {
+        (state, repository, ROOT_NODE, 0)
     } else {
-        let found = state.locate_node(repository.clone(), path.as_str()).await?;
-        if !found.is_valid() {
-            return Err(NodeNotFound.into());
-        }
-        let own_id = repository.id;
-        let (node, (walk_repository, walk_state)) = found.held((repository, state)).into_parts();
-        let starts_linked = walk_repository.id != own_id;
-        (walk_state, walk_repository, node, starts_linked)
+        locate_walk_root(state, repository, path.as_str()).await?
     };
 
     let mut walk = TreeWalk::default();
-    if starts_linked {
+    if walk_repository.id != own_id {
         walk.enter_repository(walk_repository.id);
     }
     enumerate_children(
@@ -8474,7 +8769,7 @@ pub async fn gather_tree_paths(
         path,
         0,
         max_depth,
-        0,
+        link_depth,
         &mut walk,
         include_last_revision,
     )
@@ -8484,6 +8779,53 @@ pub async fn gather_tree_paths(
     check_cancelled()?;
     walk.indices = HashMap::new();
     Ok(walk)
+}
+
+/// The node `path` names below the root of `state`, with the state and context holding it and the
+/// number of links crossed to reach it, read through each link the path crosses or ends at, so a
+/// mount names the tree it mounts. A link the link read policy of `repository` denies, whose
+/// linked state is absent, or past [`MAX_LINK_DEPTH`] links, where a walk from the root does not
+/// descend, resolves to nothing.
+async fn locate_walk_root(
+    mut state: Arc<State>,
+    mut repository: Arc<RepositoryContext>,
+    mut path: &str,
+) -> Result<(Arc<State>, Arc<RepositoryContext>, NodeID, usize), StateError> {
+    let mut root = ROOT_NODE;
+    let mut link_depth = 0;
+    loop {
+        check_cancelled()?;
+        let stop = state
+            .find_to_link::<true>(&repository, root, path, true)
+            .await?;
+        let link = match stop.at {
+            Stop::End if stop.node.is_valid_or_root_node_id() => {
+                return Ok((state, repository, stop.node, link_depth));
+            }
+            Stop::End | Stop::Missing => return Err(NodeNotFound.into()),
+            Stop::Link(link) => link,
+        };
+        if link_depth == MAX_LINK_DEPTH {
+            return Err(NodeNotFound.into());
+        }
+        ensure_link_readable(&repository, link.repository)?;
+        (repository, state) = link.open(&repository).await.map_err(|err| {
+            if !is_absent(&err) {
+                return err;
+            }
+            lore_debug!(
+                "Path resolution stops at absent linked state {} @ {}: {err}",
+                link.repository,
+                link.revision,
+            );
+            StateError::NodeNotFound(
+                NodeNotFound.chain_err_from(err, "opening the linked state a path crosses"),
+            )
+        })?;
+        link_depth += 1;
+        root = link.node;
+        path = path.get(stop.length + 1..).unwrap_or_default();
+    }
 }
 
 /// Walks the children of directory `parent_node_id` of `state` into `walk`. With
@@ -8557,12 +8899,8 @@ fn skip_linked_subtree(
     failures: Option<&mut AttributionFailures>,
 ) -> Result<(), StateError> {
     match err {
-        StateErrors::SlowDown(_) | StateErrors::Cancelled(_) => return Err(err),
-        StateErrors::NotFound(_)
-        | StateErrors::NodeNotFound(_)
-        | StateErrors::LinkNotFound(_)
-        | StateErrors::RevisionNotFound(_)
-        | StateErrors::AddressNotFound(_) => {
+        _ if err.is_slow_down_or_cancelled() => return Err(err),
+        _ if is_absent(&err) => {
             lore_debug!("{prefix} at {repository} @ {revision}: {err}");
         }
         _ => {
@@ -8573,6 +8911,18 @@ fn skip_linked_subtree(
         failures.failed(err);
     }
     Ok(())
+}
+
+/// Whether `err` says what was read is not there.
+fn is_absent(err: &StateError) -> bool {
+    matches!(
+        err,
+        StateErrors::NotFound(_)
+            | StateErrors::NodeNotFound(_)
+            | StateErrors::LinkNotFound(_)
+            | StateErrors::RevisionNotFound(_)
+            | StateErrors::AddressNotFound(_)
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -8802,6 +9152,39 @@ const TREE_MAGIC: u32 = 0x3C71BF05u32;
 /// Maximum number of blocks in a tree. Guards against malicious or corrupt
 /// tree headers triggering unbounded allocations when blocks are accessed.
 pub const MAX_TREE_BLOCK_COUNT: u32 = 1_000_000;
+
+/// Largest delta [`State::delta_block`] reads. A larger one fails as [`Oversized`].
+pub const DELTA_MAX_SIZE: u64 = 1 << 30;
+
+/// Maximum number of links a revision registers. [`State::link_add`] refuses a link past it as
+/// [`Oversized`], and a larger link list fails to read as [`Oversized`].
+pub const MAX_LINK_COUNT: usize = 1_048_576;
+
+/// Largest link list a revision holds: a [`LinkReference`] for each of [`MAX_LINK_COUNT`] links.
+const LINK_LIST_MAX_SIZE: u64 = MAX_LINK_COUNT as u64 * size_of::<LinkReference>() as u64;
+
+/// Largest block address list a tree holds: a hash for each of [`MAX_TREE_BLOCK_COUNT`] blocks.
+const BLOCK_ADDRESS_LIST_MAX_SIZE: u64 = MAX_TREE_BLOCK_COUNT as u64 * size_of::<Hash>() as u64;
+
+/// Reads the block address list `list` names whole, refused as [`Oversized`] past
+/// [`BLOCK_ADDRESS_LIST_MAX_SIZE`].
+///
+/// Returns the read's future, without a future of its own.
+#[inline]
+fn read_block_address_list(
+    repository: &Arc<RepositoryContext>,
+    list: Hash,
+) -> impl Future<Output = Result<Bytes, ImmutableError>> + use<> {
+    immutable::read(
+        repository.clone(),
+        Address::zero_context_hash(list),
+        None,
+        immutable::read_options_from_repository(repository)
+            .with_cache()
+            .with_priority()
+            .with_max_content_size(BLOCK_ADDRESS_LIST_MAX_SIZE),
+    )
+}
 
 /// Tree format version identifiers
 #[repr(u32)]
@@ -9157,6 +9540,19 @@ pub async fn whole_move(change: &NodeChange) -> Result<Option<NodeChange>, State
         FileAction::Delete => moved(change.from.clone(), other),
         _ => moved(other, change.to.clone()),
     }))
+}
+
+/// Path resolution stops at a link into `linked` that the link read policy of `repository` denies,
+/// as at a path that names nothing.
+fn ensure_link_readable(
+    repository: &RepositoryContext,
+    linked: RepositoryId,
+) -> Result<(), StateError> {
+    if repository.can_read_link(linked) {
+        return Ok(());
+    }
+    lore_debug!("Path resolution stops at unauthorized repository {linked}");
+    Err(NodeNotFound.into())
 }
 
 /// Where a walk of a path stops, as [`State::find_to_link`] answers it: at `node`, which the
@@ -9525,6 +9921,33 @@ pub async fn diff(
     changes: &ChangeSender,
     filter_mode: FilterMode,
 ) -> Result<DiffWalkStats, StateError> {
+    diff_flagged(
+        repository_from,
+        state_from,
+        repository_to,
+        state_to,
+        path,
+        graft,
+        DiffFlags::empty(),
+        changes,
+        filter_mode,
+    )
+    .await
+}
+
+/// [`diff`] with `flags` joined to the flags the sides derive.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn diff_flagged(
+    repository_from: Arc<RepositoryContext>,
+    state_from: Arc<State>,
+    repository_to: Arc<RepositoryContext>,
+    state_to: Arc<State>,
+    path: Option<RelativePath>,
+    graft: Option<Arc<GraftOracle>>,
+    flags: DiffFlags,
+    changes: &ChangeSender,
+    filter_mode: FilterMode,
+) -> Result<DiffWalkStats, StateError> {
     if let Some(path) = path {
         let (from_node, (repository_from, state_from)) = state_from
             .locate_node(repository_from.clone(), path.as_str())
@@ -9542,7 +9965,7 @@ pub async fn diff(
         let from = node_change_state(&repository_from, &state_from, from_node, path.clone()).await;
         let to = node_change_state(&repository_to, &state_to, to_node, path.clone()).await;
 
-        diff::diff_subtree(from, to, path, graft, changes, filter_mode).await
+        diff::diff_subtree_flagged(from, to, path, graft, flags, changes, filter_mode).await
     } else {
         diff_whole_trees(
             repository_from,
@@ -9550,7 +9973,7 @@ pub async fn diff(
             repository_to,
             state_to,
             graft,
-            DiffFlags::empty(),
+            flags,
             changes,
             filter_mode,
         )
@@ -10357,7 +10780,7 @@ fn walk_filter_mode(filter_mode: FilterMode, intent: FilesystemDiffIntent) -> Fi
 /// walks over one tree uses `diff_filesystem_queuing` instead.
 #[allow(clippy::too_many_arguments)]
 pub fn diff_filesystem<'a>(
-    operation: &'a Arc<InstanceOperationImpl>,
+    operation: &'a Arc<InstanceReadOperation>,
     from: FilesystemDiffTree,
     current: FilesystemDiffTree,
     path: Option<RelativePath>,
@@ -10383,7 +10806,7 @@ pub fn diff_filesystem<'a>(
 #[lore_macro::test_pub]
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn diff_filesystem_queuing(
-    operation: &Arc<InstanceOperationImpl>,
+    operation: &Arc<InstanceReadOperation>,
     from: FilesystemDiffTree,
     current: FilesystemDiffTree,
     path: Option<RelativePath>,
@@ -10693,7 +11116,7 @@ pub(crate) async fn clear_propagation(
 /// [`diff_filesystem`] is the entry for a caller holding a path rather than roots.
 #[allow(clippy::too_many_arguments)]
 pub async fn diff_filesystem_subtree(
-    operation: &Arc<InstanceOperationImpl>,
+    operation: &Arc<InstanceReadOperation>,
     from: NodeMapping,
     current: NodeMapping,
     filesystem_path: RelativePath,
@@ -10723,7 +11146,7 @@ pub async fn diff_filesystem_subtree(
 
 #[allow(clippy::too_many_arguments)]
 fn diff_filesystem_with_mounts(
-    operation: &Arc<InstanceOperationImpl>,
+    operation: &Arc<InstanceReadOperation>,
     from: NodeMapping,
     current: NodeMapping,
     filesystem_path: RelativePath,
@@ -10798,7 +11221,7 @@ impl LinkMountWork {
 /// than following it out of the tree.
 #[lore_macro::test_pub]
 pub(crate) async fn link_mount_work(
-    operation: &Arc<InstanceOperationImpl>,
+    operation: &Arc<InstanceReadOperation>,
     linked: Option<(NodeID, crate::link::LinkedState)>,
     mount: &RelativePath,
     names_all: bool,
@@ -10866,7 +11289,7 @@ pub(crate) async fn link_mount_work(
 
 /// Whether the working tree holds anything at `path` but an empty directory: an incoming
 /// revision writing there could overwrite it.
-pub(crate) async fn holds_anything(operation: &InstanceOperationImpl, path: &RelativePath) -> bool {
+pub(crate) async fn holds_anything(operation: &InstanceReadOperation, path: &RelativePath) -> bool {
     match operation.read_directory(path).await {
         Ok(mut listing) => listing.next_with_untracked().await.is_some(),
         Err(_) => !matches!(operation.file_info(path).await, Ok(info) if !info.exists()),
@@ -10877,7 +11300,7 @@ pub(crate) async fn holds_anything(operation: &InstanceOperationImpl, path: &Rel
 /// removing what `path` holds would follow out of the tree. Read from the listing of the parent,
 /// which names a link as what it is.
 pub(crate) async fn holds_untracked_kind(
-    operation: &InstanceOperationImpl,
+    operation: &InstanceReadOperation,
     path: &RelativePath,
 ) -> bool {
     let Ok(mut listing) = operation.read_directory(&path.parent_path()).await else {
@@ -10904,7 +11327,7 @@ pub(crate) async fn holds_untracked_kind(
 /// than changed but must not name less.
 #[allow(clippy::too_many_arguments)]
 pub async fn diff_filesystem_listed(
-    operation: &Arc<InstanceOperationImpl>,
+    operation: &Arc<InstanceReadOperation>,
     from: FilesystemDiffTree,
     current: FilesystemDiffTree,
     paths: Vec<RelativePath>,
@@ -11126,7 +11549,7 @@ pub(crate) async fn both_hold_directory(
 
 /// Hands one diff to `operation`, which answers with the walk behind a stream.
 fn diff_with(
-    operation: &Arc<InstanceOperationImpl>,
+    operation: &Arc<InstanceReadOperation>,
     context: FilesystemDiffContext,
 ) -> ChangeStream<FilesystemDiffStats> {
     operation.changes_from_filesystem_to_state(context)
@@ -11549,10 +11972,12 @@ pub enum NodeComparison {
 /// and this answers about any node. `file_mtime` is the modification time the caller read for the
 /// file, 0 where it read none, which a provider serving a matching file from the store records for
 /// it ([`InstanceOperation::file_holds_content`]). Reads the operation's clock floor
-/// ([`InstanceOperationImpl::clock_floor`]) before reading the file, so a time recorded from what
+/// ([`InstanceReadOperation::clock_floor`]) before reading the file, so a time recorded from what
 /// the read establishes is compared against a clock read before it.
 ///
 /// Not an `async fn`, which would hold a second copy of its arguments.
+///
+/// [`InstanceReadOperation::clock_floor`]: crate::fs::filesystem_provider::InstanceReadOperation::clock_floor
 #[allow(clippy::manual_async_fn)]
 pub fn file_matches_node<'a>(
     repository: Arc<RepositoryContext>,
@@ -11560,7 +11985,7 @@ pub fn file_matches_node<'a>(
     file_size: u64,
     file_mtime: u64,
     file_path: &'a impl WalkPath,
-    operation: &'a InstanceOperationImpl,
+    operation: &'a InstanceReadOperation,
     established: &'a lore_storage::ContentHashes,
 ) -> impl Future<Output = Result<NodeComparison, StateError>> + 'a {
     async move {
@@ -11659,11 +12084,13 @@ impl FileModification {
 /// content answers the rest. A recorded time speaks for the node the current revision holds
 /// and no other, so a caller asking about a different node sets `force_check_hash`, or else
 /// knows that no time can have been recorded for the path. A provider that holds its state
-/// ([`InstanceOperationImpl::holds_state`]) is compared by content alone, which it answers from
+/// ([`InstanceReadOperation::holds_state`]) is compared by content alone, which it answers from
 /// addresses where it can: its recorded times are the times its mount reports.
 ///
 /// Records nothing. Whether an observed match is worth recording depends on which node was
 /// asked about, which only the caller knows.
+///
+/// [`InstanceReadOperation::holds_state`]: crate::fs::filesystem_provider::InstanceReadOperation::holds_state
 #[allow(clippy::too_many_arguments)]
 pub async fn file_modification(
     repository: Arc<RepositoryContext>,
@@ -11672,7 +12099,7 @@ pub async fn file_modification(
     file_size: u64,
     file_path: &impl WalkPath,
     force_check_hash: bool,
-    operation: &InstanceOperationImpl,
+    operation: &InstanceReadOperation,
     established: &lore_storage::ContentHashes,
 ) -> Result<FileModification, StateError> {
     // Assume files are identical if size and timestamp match
@@ -11730,10 +12157,12 @@ pub(crate) async fn recorded_time_matches(
 /// answer for any other node nor be written from a match against one. Recording here is what
 /// spares the next scan the hash check this one just paid for. A time not older than the
 /// filesystem clock the operation read before reading the file is not recorded: a write after
-/// the read may share it ([`InstanceOperationImpl::clock_floor`]). Nothing is recorded through a
+/// the read may share it ([`InstanceReadOperation::clock_floor`]). Nothing is recorded through a
 /// provider that holds its state, which keeps the times its own diffs compare by.
 ///
 /// Not an `async fn`, which would hold a second copy of its arguments.
+///
+/// [`InstanceReadOperation::clock_floor`]: crate::fs::filesystem_provider::InstanceReadOperation::clock_floor
 #[allow(clippy::too_many_arguments, clippy::manual_async_fn)]
 pub fn file_modified_against_node<'a>(
     repository: Arc<RepositoryContext>,
@@ -11742,7 +12171,7 @@ pub fn file_modified_against_node<'a>(
     file_size: u64,
     file_path: &'a impl WalkPath,
     node_is_current: bool,
-    operation: &'a InstanceOperationImpl,
+    operation: &'a InstanceReadOperation,
     established: &'a lore_storage::ContentHashes,
 ) -> impl Future<Output = Result<FileModification, StateError>> + 'a {
     async move {
@@ -11974,13 +12403,15 @@ impl RecordedModifiedTimes {
 /// Name of the file stamped to read the working copy's own clock.
 const MODIFIED_TIME_PROBE: &str = "mtime-probe";
 
-/// The whole time [`wait_until_settled`] may spend on the filesystem's clock.
+/// The time after which [`wait_until_settled`] gives up, once a probe of the filesystem's clock
+/// has returned.
 ///
 /// A filesystem whose stamps do not advance — one keeping a clock coarser than the tick the
 /// wait assumes, one handing out a single time for the whole run, or one failing every probe —
 /// would otherwise hold the operation open indefinitely. Giving up leaves the recorded times
 /// unable to tell a following write apart, the same position a working copy that cannot be
 /// stamped at all is in.
+#[lore_macro::test_pub]
 const MODIFIED_TIME_SETTLE_LIMIT: std::time::Duration = std::time::Duration::from_millis(10);
 
 /// The path of the file stamped to read the working copy's clock, `None` when the working copy
@@ -12089,28 +12520,61 @@ pub(crate) async fn time_before_next_write(dir: Option<&std::path::Path>) -> u64
 /// A file carrying the stamp the filesystem is still handing out can be written again without
 /// that stamp changing, so a time recorded for it cannot tell the two states apart. Holding
 /// the operation open until the filesystem has moved past every time it recorded leaves all
-/// of them able to, at the cost of at most the tick the filesystem is currently in — and never
-/// more than [`MODIFIED_TIME_SETTLE_LIMIT`], which is the ceiling on the whole wait rather than
-/// on the sleeps alone, so a probe that hangs cannot hold the operation either.
+/// of them able to, at the cost of at most the tick the filesystem is currently in — and the
+/// wait probes until a probe returns after [`MODIFIED_TIME_SETTLE_LIMIT`] has passed
+/// ([`poll_until_settled`]), so it watches the clock for the whole limit and no longer. The
+/// probe in flight at the limit is awaited: the IO driver carries out a dropped write, which
+/// could land after the probe is removed.
 ///
 /// A probe that failed says nothing about the clock — least of all that it has moved on — so
 /// the wait asks again rather than reading the failure as settled, and the limit is what ends a
 /// wait that cannot get an answer.
 ///
-/// The probe is removed on the way out however the wait ended, so a stamp file is not left
+/// The probe is removed on the way out however the wait returned, so a stamp file is not left
 /// behind in `dir`.
-pub async fn wait_until_settled(dir: &std::path::Path, mtime_max: u64) {
+///
+/// Answers whether the filesystem stamped later than `mtime_max`, `false` where the limit ended
+/// the wait first.
+pub async fn wait_until_settled(dir: &std::path::Path, mtime_max: u64) -> bool {
     let path = dir.join(MODIFIED_TIME_PROBE);
-    let _ = tokio::time::timeout(MODIFIED_TIME_SETTLE_LIMIT, async {
-        while stamp_probe(&path)
-            .await
-            .is_none_or(|stamp| mtime_max >= stamp)
-        {
-            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
-        }
-    })
-    .await;
+    let deadline = tokio::time::Instant::now() + MODIFIED_TIME_SETTLE_LIMIT;
+    let settled = poll_until_settled(deadline, mtime_max, || stamp_probe(&path)).await;
     let _ = lore_io::IoDriver::global().remove_file(&path).await;
+    settled
+}
+
+/// Calls `probe` every millisecond until it answers a stamp later than `mtime_max`, or until a
+/// probe has returned after `deadline`: `false` where that probe was not later either. Every
+/// call probes at least once, and a probe that answers `None` is asked again.
+///
+/// Not an `async fn`, whose future would hold a copy of each argument beside its capture.
+#[lore_macro::test_pub]
+pub(crate) fn poll_until_settled<P, F>(
+    deadline: tokio::time::Instant,
+    mtime_max: u64,
+    mut probe: P,
+) -> impl std::future::Future<Output = bool>
+where
+    P: FnMut() -> F,
+    F: std::future::Future<Output = Option<u64>>,
+{
+    const POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(1);
+    async move {
+        loop {
+            if probe().await.is_some_and(|stamp| stamp > mtime_max) {
+                return true;
+            }
+            // Scoped, so `now` is not held across the sleep, which would grow the wait's future.
+            let next_poll = {
+                let now = tokio::time::Instant::now();
+                if now >= deadline {
+                    return false;
+                }
+                tokio::time::sleep_until((now + POLL_INTERVAL).min(deadline))
+            };
+            next_poll.await;
+        }
+    }
 }
 
 /// The key a file's modification time is stored under in the mutable store.
@@ -12574,17 +13038,9 @@ async fn collect_node_blocks(
 
     let hash_node = state.tree(repository.clone()).await?.hash_node;
     if !hash_node.is_zero() {
-        let block_address = Address::zero_context_hash(hash_node);
-        let buffer = immutable::read(
-            repository.clone(),
-            block_address,
-            None, /* Read the full array of block hashes */
-            immutable::read_options_from_repository(&repository)
-                .with_cache()
-                .with_priority(),
-        )
-        .await
-        .forward::<StateError>("Failed to deserialize node block list")?;
+        let buffer = read_block_address_list(&repository, hash_node)
+            .await
+            .forward::<StateError>("Failed to deserialize node block list")?;
 
         let hash_slice = buffer.as_type_slice::<Hash>();
         addresses.reserve(hash_slice.len());
@@ -12604,17 +13060,9 @@ async fn collect_file_metadata_blocks(
 
     let hash_file_metadata = state.tree(repository.clone()).await?.hash_file_metadata;
     if !hash_file_metadata.is_zero() {
-        let block_address = Address::zero_context_hash(hash_file_metadata);
-        let buffer = immutable::read(
-            repository.clone(),
-            block_address,
-            None, /* Read the full array of block hashes */
-            immutable::read_options_from_repository(&repository)
-                .with_cache()
-                .with_priority(),
-        )
-        .await
-        .forward::<StateError>("Failed to deserialize node block list")?;
+        let buffer = read_block_address_list(&repository, hash_file_metadata)
+            .await
+            .forward::<StateError>("Failed to deserialize file metadata block list")?;
 
         let hash_slice = buffer.as_type_slice::<Hash>();
         addresses.reserve(hash_slice.len());
@@ -12750,9 +13198,11 @@ pub fn collect_new_fragments(
 /// The addresses of the fragments `state_to` holds that `state_from` does not, that
 /// `collection` keeps, sorted and deduplicated.
 ///
-/// `tracker` counts store reads made by the per-address tasks that the collection spawns to look up
-/// each candidate fragment. It also counts reads of metadata blobs named by changed file metadata
-/// blocks.
+/// `tracker` counts the store lookups of the collection's walks, and the reads of the file metadata
+/// blobs [`collect_new_node_metadata_fragments`] collects.
+///
+/// Fails as [`InvalidArguments`] where a directory `state_to` adds or changes against
+/// `state_from`, or the root, holds two children of one name hash ([`folded_pair`]).
 pub async fn collect_fragments(
     repository: Arc<RepositoryContext>,
     state_from: Arc<State>,
@@ -12761,6 +13211,7 @@ pub async fn collect_fragments(
     tracker: Arc<StoreRequestTracker>,
 ) -> Result<Vec<Address>, StateError> {
     tracker.start_collection();
+    let lists = Arc::new(ListsSeen::default());
     let from_state_address = lore_spawn!({
         let repository = repository.clone();
         let state = state_from.clone();
@@ -12771,9 +13222,14 @@ pub async fn collect_fragments(
                 .time_step(CollectStep::FromState, async move {
                     let addresses = collect_state_fragments(repository.clone(), state).await?;
                     // Collect all from block addresses, even uploaded, as we want to diff against these
-                    let mut addresses =
-                        collect_new_addresses(repository, &addresses, Collection::All, tracker)
-                            .await?;
+                    let mut addresses = collect_new_addresses(
+                        repository,
+                        &addresses,
+                        Collection::All,
+                        tracker,
+                        &ListsSeen::default(),
+                    )
+                    .await?;
                     addresses.sort_unstable();
                     Ok(addresses)
                 })
@@ -12790,8 +13246,14 @@ pub async fn collect_fragments(
                 .clone()
                 .time_step(CollectStep::ToState, async move {
                     let addresses = collect_state_fragments(repository.clone(), state).await?;
-                    let mut addresses =
-                        collect_new_addresses(repository, &addresses, collection, tracker).await?;
+                    let mut addresses = collect_new_addresses(
+                        repository,
+                        &addresses,
+                        collection,
+                        tracker,
+                        &ListsSeen::default(),
+                    )
+                    .await?;
                     addresses.sort_unstable();
                     Ok(addresses)
                 })
@@ -12807,9 +13269,10 @@ pub async fn collect_fragments(
             tracker
                 .time_step(CollectStep::FromNodeBlocks, async move {
                     // Blocks are never fragmented, safe to not call collect_new_addresses
-                    let mut addresses = collect_node_blocks(repository, state).await?;
+                    let by_index = collect_node_blocks(repository, state).await?;
+                    let mut addresses = by_index.clone();
                     addresses.sort_unstable();
-                    Ok(addresses)
+                    Ok((by_index, addresses))
                 })
                 .await
         }
@@ -12823,9 +13286,10 @@ pub async fn collect_fragments(
             tracker
                 .time_step(CollectStep::ToNodeBlocks, async move {
                     // Blocks are never fragmented, safe to not call collect_new_addresses
-                    let mut addresses = collect_node_blocks(repository, state).await?;
+                    let by_index = collect_node_blocks(repository, state).await?;
+                    let mut addresses = by_index.clone();
                     addresses.sort_unstable();
-                    Ok(addresses)
+                    Ok((by_index, addresses))
                 })
                 .await
         }
@@ -12866,6 +13330,7 @@ pub async fn collect_fragments(
         let state_from = state_from.clone();
         let state_to = state_to.clone();
         let tracker = tracker.clone();
+        let lists = lists.clone();
         async move {
             // Safe to filter these directly to only contain not uploaded fragments, we don't
             // use it as input to any other collection
@@ -12873,8 +13338,14 @@ pub async fn collect_fragments(
                 .clone()
                 .time_step(
                     CollectStep::NewFiles,
-                    collect_new_file_fragments(
-                        repository, state_from, state_to, ROOT_NODE, ROOT_NODE, collection, tracker,
+                    collect_new_file_addresses(
+                        repository,
+                        state_from,
+                        state_to,
+                        collection,
+                        tracker,
+                        &lists,
+                        Arc::new(NewFileDirectories::default()),
                     ),
                 )
                 .await
@@ -12885,6 +13356,7 @@ pub async fn collect_fragments(
         let repository = repository.clone();
         let metadata_hash = state_to.metadata_hash();
         let tracker = tracker.clone();
+        let lists = lists.clone();
         async move {
             tracker
                 .clone()
@@ -12895,6 +13367,7 @@ pub async fn collect_fragments(
                         metadata_hash,
                         collection,
                         tracker,
+                        lists,
                     ),
                 )
                 .await
@@ -12906,26 +13379,26 @@ pub async fn collect_fragments(
     // Get the diff of the node blocks addresses
     let from_block_address = from_block_address.await;
     let to_block_address = to_block_address.await;
-    let from_block_address = match from_block_address
+    let (from_block_by_index, from_block_address) = match from_block_address
         .internal("Task failure")
         .map_err(StateError::from)
         .flatten()
     {
-        Ok(address) => address,
+        Ok(addresses) => addresses,
         Err(err) => {
             failure = failure.or(Some(err));
-            vec![]
+            (vec![], vec![])
         }
     };
-    let to_block_address = match to_block_address
+    let (to_block_by_index, to_block_address) = match to_block_address
         .internal("Task failure")
         .map_err(StateError::from)
         .flatten()
     {
-        Ok(address) => address,
+        Ok(addresses) => addresses,
         Err(err) => {
             failure = failure.or(Some(err));
-            vec![]
+            (vec![], vec![])
         }
     };
     let from_len = from_block_address.len();
@@ -12939,7 +13412,7 @@ pub async fn collect_fragments(
         vec![]
     };
     let diff_block_address_len = diff_block_address.len();
-    lore_debug!(
+    lore_trace!(
         "Collecting fragments, from blocks {from_len}, to blocks {to_len} -> {diff_block_address_len} diff",
     );
 
@@ -12948,6 +13421,7 @@ pub async fn collect_fragments(
         let repository = repository.clone();
         let blocks = diff_block_address.clone();
         let tracker = tracker.clone();
+        let lists = lists.clone();
         async move {
             if !diff_reached {
                 return Ok(vec![]);
@@ -12957,7 +13431,8 @@ pub async fn collect_fragments(
                 .time_step(CollectStep::NewNames, async move {
                     let addresses = collect_name_fragments(repository.clone(), blocks).await?;
                     let mut addresses =
-                        collect_new_addresses(repository, &addresses, collection, tracker).await?;
+                        collect_new_addresses(repository, &addresses, collection, tracker, &lists)
+                            .await?;
                     addresses.sort_unstable();
                     Ok(addresses)
                 })
@@ -12970,6 +13445,7 @@ pub async fn collect_fragments(
     let new_block_address = lore_spawn!({
         let repository = repository.clone();
         let tracker = tracker.clone();
+        let lists = lists.clone();
         async move {
             if !diff_reached {
                 return Ok(vec![]);
@@ -12977,9 +13453,14 @@ pub async fn collect_fragments(
             tracker
                 .clone()
                 .time_step(CollectStep::NewNodeBlocks, async move {
-                    let mut addresses =
-                        collect_new_addresses(repository, &diff_block_address, collection, tracker)
-                            .await?;
+                    let mut addresses = collect_new_addresses(
+                        repository,
+                        &diff_block_address,
+                        collection,
+                        tracker,
+                        &lists,
+                    )
+                    .await?;
                     addresses.sort_unstable();
                     Ok(addresses)
                 })
@@ -13018,7 +13499,7 @@ pub async fn collect_fragments(
     } else {
         vec![]
     };
-    lore_debug!(
+    lore_trace!(
         "Collecting fragments, from state {from_len}, to state new {to_len} -> {} new",
         new_state_address.len()
     );
@@ -13062,25 +13543,30 @@ pub async fn collect_fragments(
                     continue;
                 }
 
-                let from_block_address = from_file_metadata_block_address.get(block_index).cloned();
-                if from_block_address != Some(*to_block_address) {
+                let blocks = BlockAddresses {
+                    file_metadata_from: from_file_metadata_block_address.get(block_index).copied(),
+                    file_metadata_to: *to_block_address,
+                    node_from: from_block_by_index.get(block_index).copied(),
+                    node_to: to_block_by_index.get(block_index).copied(),
+                };
+                let file_metadata_changed = blocks.file_metadata_changed();
+                if file_metadata_changed {
                     new_file_metadata_address.push(*to_block_address);
-
-                    // Check which metadata is new
+                }
+                if file_metadata_changed || blocks.node_from != blocks.node_to {
                     let repository = repository.clone();
+                    let state_from = state_from.clone();
                     let state_to = state_to.clone();
-                    let to_block_address = *to_block_address;
                     let tracker = tracker.clone();
                     let blob_tasks = blob_tasks.clone();
                     blob_tasks.add();
                     lore_spawn!(tasks, async move {
                         let addresses = collect_new_node_metadata_fragments(
                             repository,
+                            state_from,
                             state_to,
-                            from_block_address,
-                            to_block_address,
                             block_index,
-                            collection,
+                            blocks,
                             tracker,
                         )
                         .await;
@@ -13093,14 +13579,41 @@ pub async fn collect_fragments(
         } else {
             (vec![], JoinSet::new(), None)
         };
-    if let Some(blob_tasks) = &blob_tasks {
-        blob_tasks.done();
-    }
-    lore_debug!(
+    lore_trace!(
         "Collecting fragments, from file metadata {from_file_metadata_block_len} blocks, to file metadata new {to_file_metadata_block_len} blocks -> {} new blocks",
         new_file_metadata_block_address.len()
     );
 
+    let mut new_file_metadata_blob_address = vec![];
+    while let Some(result) = new_file_metadata_blob_address_tasks.join_next().await {
+        match result
+            .internal("Task failure")
+            .map_err(StateError::from)
+            .flatten()
+        {
+            Ok(mut address) => new_file_metadata_blob_address.append(&mut address),
+            Err(err) => failure = failure.or(Some(err)),
+        }
+    }
+    if failure.is_none() {
+        new_file_metadata_blob_address.sort_unstable();
+        new_file_metadata_blob_address.dedup();
+        match collect_new_addresses(
+            repository.clone(),
+            &new_file_metadata_blob_address,
+            collection,
+            tracker.clone(),
+            &lists,
+        )
+        .await
+        {
+            Ok(addresses) => new_file_metadata_blob_address = addresses,
+            Err(err) => failure = Some(err),
+        }
+    }
+    if let Some(blob_tasks) = &blob_tasks {
+        blob_tasks.done();
+    }
     let new_block_address = new_block_address.await;
     let new_name_address = new_name_address.await;
 
@@ -13115,7 +13628,7 @@ pub async fn collect_fragments(
             vec![]
         }
     };
-    lore_debug!(
+    lore_trace!(
         "Collected node block from {} diff -> {} new",
         diff_block_address_len,
         new_block_address.len(),
@@ -13131,24 +13644,13 @@ pub async fn collect_fragments(
             vec![]
         }
     };
-    lore_debug!(
+    lore_trace!(
         "Collected name block from {} diff -> {} new",
         diff_block_address_len,
         new_name_address.len(),
     );
 
-    let mut new_file_metadata_blob_address = vec![];
-    while let Some(result) = new_file_metadata_blob_address_tasks.join_next().await {
-        match result
-            .internal("Task failure")
-            .map_err(StateError::from)
-            .flatten()
-        {
-            Ok(mut address) => new_file_metadata_blob_address.append(&mut address),
-            Err(err) => failure = failure.or(Some(err)),
-        }
-    }
-    lore_debug!(
+    lore_trace!(
         "Collected file metadata blobs from {} blocks -> {} new",
         to_file_metadata_block_len,
         new_file_metadata_blob_address.len(),
@@ -13168,7 +13670,7 @@ pub async fn collect_fragments(
     fragments.append(&mut new_file_metadata_block_address);
     fragments.append(&mut new_file_metadata_blob_address);
 
-    lore_debug!("Collected {} new addresses from state", fragments.len());
+    lore_trace!("Collected {} new addresses from state", fragments.len());
 
     // Add branch metadata
     let branch_metadata_fragments = tracker
@@ -13186,6 +13688,7 @@ pub async fn collect_fragments(
                     &[Address::zero_context_hash(metadata_hash)],
                     collection,
                     tracker.clone(),
+                    &lists,
                 )
                 .await,
             )
@@ -13216,7 +13719,7 @@ pub async fn collect_fragments(
             vec![]
         }
     };
-    lore_debug!(
+    lore_trace!(
         "Collected {} new addresses from files",
         new_file_address.len()
     );
@@ -13234,7 +13737,7 @@ pub async fn collect_fragments(
             vec![]
         }
     };
-    lore_debug!(
+    lore_trace!(
         "Collected {} new addresses from revision metadata",
         new_revision_metadata_address.len()
     );
@@ -13257,20 +13760,300 @@ pub async fn collect_fragments(
     Ok(fragments)
 }
 
-/// The file content under `node_to` in `state_to` that `node_from` in `state_from` does not hold at
-/// the same path.
+/// The addresses `collection` keeps of the file content `state_to` holds and `state_from` does not
+/// hold at the same path, and of the fragments their lists name, the walk
+/// ([`collect_streamed_addresses`]) taking the addresses as the tree diff sends them
+/// ([`collect_new_file_fragments`]) from the directories `directories` holds, and a failure of the
+/// diff ahead of the addresses sent before it.
 ///
-/// Both child lists are sorted by name hash, so each child of `node_to` is paired with the child of
-/// `node_from` carrying its name in one pass over the two, the pairing [`diff()`] makes.
-async fn collect_new_file_fragments(
+/// Holds at most [`NEW_FILE_FEED`] messages of at most [`NEW_FILE_BATCH`] addresses sent and not
+/// yet taken, beside one message the walk takes from and one being filled by each of the
+/// [`NEW_FILE_WALKERS`] walkers of the tree diff, which wait for room in the feed, so that the tree
+/// diff reads ahead of the walk by a bounded number of addresses.
+///
+/// Not an `async fn`, which would hold a second copy of its arguments and of the walks it joins.
+#[lore_macro::test_pub]
+fn collect_new_file_addresses(
     repository: Arc<RepositoryContext>,
     state_from: Arc<State>,
     state_to: Arc<State>,
-    node_from: NodeID,
-    node_to: NodeID,
     collection: Collection,
     tracker: Arc<StoreRequestTracker>,
-) -> Result<Vec<Address>, StateError> {
+    lists: &ListsSeen,
+    directories: Arc<NewFileDirectories>,
+) -> impl Future<Output = Result<Vec<Address>, StateError>> {
+    let (addresses, sent) = tokio::sync::mpsc::channel(NEW_FILE_FEED);
+    let (failures, failed) = tokio::sync::mpsc::unbounded_channel();
+    let traversed = collect_new_file_fragments(
+        repository.clone(),
+        state_from,
+        state_to,
+        NewFileContents {
+            addresses,
+            failures,
+        },
+        directories,
+    );
+    let collected = collect_streamed_addresses(
+        repository,
+        new_file_contents(sent, failed),
+        collection,
+        tracker,
+        lists,
+    );
+    futures::FutureExt::map(
+        futures::future::join(traversed, collected),
+        |((), collected)| collected,
+    )
+}
+
+/// How many messages of new file addresses the tree diff of a [`collect_new_file_addresses`]
+/// holds sent and not yet taken by the walk of their fragments. A walker of the tree diff with a
+/// message to send while the feed is full waits for room.
+#[lore_macro::test_pub]
+const NEW_FILE_FEED: usize = 64;
+
+/// How many addresses one message of the tree diff of a [`collect_new_file_addresses`] holds at
+/// most: a directory of more new files sends them in several messages.
+#[lore_macro::test_pub]
+const NEW_FILE_BATCH: usize = 256;
+
+/// How many directories the tree diff of a [`collect_new_file_addresses`] walks at once, each by a
+/// walker task of its own, which holds the children of one directory read at a time. A directory
+/// found waits in [`NewFileDirectories`] for a walker before its children are read.
+#[lore_macro::test_pub]
+const NEW_FILE_WALKERS: usize = 64;
+
+/// Where the walk of the new files of a tree diff ([`collect_new_file_fragments`]) sends what it
+/// finds: the addresses of the new file content, at most [`NEW_FILE_BATCH`] to a message, and each
+/// failure, on a channel of its own so that the collection takes it ahead of the addresses sent
+/// before it ([`new_file_contents`]).
+#[lore_macro::test_pub]
+#[derive(Clone)]
+struct NewFileContents {
+    addresses: tokio::sync::mpsc::Sender<Vec<Address>>,
+    failures: tokio::sync::mpsc::UnboundedSender<StateError>,
+}
+
+/// The addresses `addresses` receives, one at a time, and each failure `failures` receives, ahead
+/// of the addresses not yet yielded, for the collection of the walk of the new files of a tree diff
+/// ([`NewFileContents`]). Ends once both channels are closed. The first check for a queued failure
+/// is a `try_recv`, which takes a failure ahead of the rest of a message partly yielded, where a
+/// poll under the task's cooperative budget could report nothing and miss it.
+#[lore_macro::test_pub]
+fn new_file_contents(
+    mut addresses: tokio::sync::mpsc::Receiver<Vec<Address>>,
+    mut failures: tokio::sync::mpsc::UnboundedReceiver<StateError>,
+) -> impl futures::Stream<Item = Result<Address, StateError>> + Unpin {
+    let mut directory = Vec::new().into_iter();
+    futures::stream::poll_fn(move |context| {
+        if let Ok(err) = failures.try_recv() {
+            return std::task::Poll::Ready(Some(Err(err)));
+        }
+        loop {
+            if let Some(address) = directory.next() {
+                return std::task::Poll::Ready(Some(Ok(address)));
+            }
+            match addresses.poll_recv(context) {
+                std::task::Poll::Ready(Some(sent)) => directory = sent.into_iter(),
+                std::task::Poll::Ready(None) => {
+                    return failures.poll_recv(context).map(|failed| failed.map(Err));
+                }
+                std::task::Poll::Pending => {
+                    return match failures.poll_recv(context) {
+                        std::task::Poll::Ready(Some(err)) => std::task::Poll::Ready(Some(Err(err))),
+                        _ => std::task::Poll::Pending,
+                    };
+                }
+            }
+        }
+    })
+}
+
+/// The directories the tree diff of a [`collect_new_file_addresses`] has found new or changed and
+/// not yet read, each as the node of the earlier revision and of the later one at its path, and
+/// how many directories its walkers are walking. A directory waits here, holding no child list,
+/// until one of the [`NEW_FILE_WALKERS`] walkers takes it. The list holds one pair of node ids for
+/// each new or changed directory found and not yet read, so it grows with the changed directories
+/// of the push, not with a constant.
+#[lore_macro::test_pub]
+#[derive(Default)]
+struct NewFileDirectories {
+    pending: parking_lot::Mutex<PendingDirectories>,
+    /// Notified when a directory is found, and when the last directory walked ends with none left.
+    changed: tokio::sync::Notify,
+}
+
+/// The directories [`NewFileDirectories`] holds not yet read, last found last, and how many are
+/// being walked.
+#[derive(Default)]
+struct PendingDirectories {
+    unread: Vec<(NodeID, NodeID)>,
+    walking: usize,
+}
+
+impl NewFileDirectories {
+    /// Holds the directory `node_to` of the later revision, at the path of `node_from` of the
+    /// earlier one, for a walker, and wakes one waiting.
+    fn found(&self, node_from: NodeID, node_to: NodeID) {
+        self.pending.lock().unread.push((node_from, node_to));
+        self.changed.notify_one();
+    }
+
+    /// The directory found last and not yet taken, counted as walked until [`Self::walked`], or
+    /// `None` once none is left and none is being walked, so that none can be found. Waits while
+    /// none is left and one is being walked. The wakeup is registered before the directories are
+    /// read, so a directory found or a walk ended between the two is not missed.
+    async fn next(&self) -> Option<(NodeID, NodeID)> {
+        loop {
+            let changed = self.changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            {
+                let mut pending = self.pending.lock();
+                if let Some(directory) = pending.unread.pop() {
+                    pending.walking += 1;
+                    return Some(directory);
+                }
+                if pending.walking == 0 {
+                    return None;
+                }
+            }
+            changed.await;
+        }
+    }
+
+    /// Ends the walk of a directory [`Self::next`] gave, and wakes every walker waiting where it
+    /// was the last walked and none is left.
+    fn walked(&self) {
+        let ended = {
+            let mut pending = self.pending.lock();
+            pending.walking -= 1;
+            pending.walking == 0 && pending.unread.is_empty()
+        };
+        if ended {
+            self.changed.notify_waiters();
+        }
+    }
+}
+
+#[cfg(feature = "test-util")]
+impl NewFileDirectories {
+    /// How many directories are being walked.
+    pub fn walking(&self) -> usize {
+        self.pending.lock().walking
+    }
+
+    /// How many directories found are not yet taken by a walker.
+    pub fn unread(&self) -> usize {
+        self.pending.lock().unread.len()
+    }
+}
+
+/// Sends to `contents` the addresses of the file content `state_to` holds that `state_from` does
+/// not hold at the same path, unwalked, at most [`NEW_FILE_BATCH`] to a message, each message sorted
+/// and deduplicated, as each directory is read, and each failure as a walker records it. The
+/// directories are walked from the root by [`NEW_FILE_WALKERS`] walkers
+/// ([`walk_new_file_directories`]), which take them from `directories`. Stops once `contents` is
+/// closed.
+///
+/// Not an `async fn`, which would hold a second copy of its arguments.
+#[lore_macro::test_pub]
+#[allow(clippy::manual_async_fn)]
+fn collect_new_file_fragments(
+    repository: Arc<RepositoryContext>,
+    state_from: Arc<State>,
+    state_to: Arc<State>,
+    contents: NewFileContents,
+    directories: Arc<NewFileDirectories>,
+) -> impl Future<Output = ()> + Send {
+    async move {
+        directories.found(ROOT_NODE, ROOT_NODE);
+        let mut tasks = JoinSet::new();
+        for _ in 0..NEW_FILE_WALKERS {
+            lore_spawn!(
+                tasks,
+                walk_new_file_directories(
+                    repository.clone(),
+                    state_from.clone(),
+                    state_to.clone(),
+                    contents.clone(),
+                    directories.clone(),
+                )
+            );
+        }
+        while let Some(joined) = tasks.join_next().await {
+            if let Err(err) = joined.internal("Task failure") {
+                let _ = contents.failures.send(StateError::from(err));
+            }
+        }
+    }
+}
+
+/// Walks the directories `directories` holds, one at a time ([`new_file_level`]), until none is
+/// left and no walker walks one, `contents` is closed, or a directory fails, its failure sent to
+/// `contents`.
+///
+/// A walker waits for a directory holding nothing, and for room in `contents` holding the
+/// directory it reads. Neither wait depends on another walker: the walk of the fragments takes from
+/// `contents` whatever the walkers do, and a directory found is left in `directories` rather than
+/// walked by the walker that found it.
+async fn walk_new_file_directories(
+    repository: Arc<RepositoryContext>,
+    state_from: Arc<State>,
+    state_to: Arc<State>,
+    contents: NewFileContents,
+    directories: Arc<NewFileDirectories>,
+) {
+    loop {
+        let Some((node_from, node_to)) = directories.next().await else {
+            return;
+        };
+        let walked = new_file_level(
+            &repository,
+            &state_from,
+            &state_to,
+            node_from,
+            node_to,
+            &contents,
+            &directories,
+        )
+        .await;
+        directories.walked();
+        if let Err(err) = walked {
+            let _ = contents.failures.send(err);
+            return;
+        }
+        if contents.addresses.is_closed() {
+            return;
+        }
+    }
+}
+
+/// Sends to `contents` the addresses of the new file content of the directory `node_to` of
+/// `state_to`, against `node_from` of `state_from`, at most [`NEW_FILE_BATCH`] to a message, as it
+/// is read, waiting for room where `contents` is full, and holds each of its new or changed
+/// directories in `directories` for a walker. Stops once `contents` is closed.
+///
+/// Both child lists are sorted by name hash, so each child of `node_to` is paired with the child of
+/// `node_from` carrying its name in one pass over the two, the pairing [`diff()`] makes.
+///
+/// Fails as [`InvalidArguments`] where `node_to` holds two children of one name hash
+/// ([`folded_pair`]).
+async fn new_file_level(
+    repository: &Arc<RepositoryContext>,
+    state_from: &Arc<State>,
+    state_to: &Arc<State>,
+    node_from: NodeID,
+    node_to: NodeID,
+    contents: &NewFileContents,
+    directories: &NewFileDirectories,
+) -> Result<(), StateError> {
+    let cancellation = CancellationCheck::current();
+    cancellation.check()?;
+    if contents.addresses.is_closed() {
+        return Ok(());
+    }
     let (from, to) = join!(
         state_from.collect_children_unsorted(
             repository.clone(),
@@ -13289,21 +14072,19 @@ async fn collect_new_file_fragments(
     let mut to = to?;
     named_node_sort(&mut from.children);
     named_node_sort(&mut to.children);
+    if folded_pair(&to.children) {
+        return Err(Box::pin(folded_pair_refused(&to.repository, &to.state, node_to)).await);
+    }
 
-    let mut tasks = JoinSet::new();
-    let mut failure = None;
     let mut from_index = 0;
-    let cancellation = CancellationCheck::current();
-    for to_named_node in to.children {
-        if cancellation.check().is_err() {
-            break;
+    let mut new_addresses = Vec::new();
+    for to_named_node in &to.children {
+        cancellation.check()?;
+        if contents.addresses.is_closed() {
+            return Ok(());
         }
         let to_node_id = to_named_node.node;
-        let to_node = to.state.node(to.repository.clone(), to_node_id).await;
-        let Ok(to_node) = to_node else {
-            failure = failure.or(to_node.err());
-            break;
-        };
+        let to_node = to.state.node(to.repository.clone(), to_node_id).await?;
 
         while from_index < from.children.len()
             && from.children[from_index].name < to_named_node.name
@@ -13326,70 +14107,69 @@ async fn collect_new_file_fragments(
         }
 
         if !from_node_id.is_valid_node_id() || modified {
-            if to_node.is_file() {
-                let repository = to.repository.clone();
-                let address = [to_node.address];
-                let tracker = tracker.clone();
-                lore_spawn!(tasks, async move {
-                    collect_new_addresses(repository, &address, collection, tracker).await
-                });
+            if !to_node.is_file() {
+                directories.found(from_node_id, to_node_id);
             } else {
-                let repository = to.repository.clone();
-                let state_from = from.state.clone();
-                let state_to = to.state.clone();
-                let tracker = tracker.clone();
-                lore_spawn!(tasks, async move {
-                    collect_new_file_fragments_recurse(
-                        repository,
-                        state_from,
-                        state_to,
-                        from_node_id,
-                        to_node_id,
-                        collection,
-                        tracker,
-                    )
-                    .await
-                });
+                if new_addresses.capacity() == 0 {
+                    new_addresses.reserve_exact(to.children.len().min(NEW_FILE_BATCH));
+                }
+                new_addresses.push(to_node.address);
+                if new_addresses.len() == NEW_FILE_BATCH
+                    && !send_new_files(&contents.addresses, std::mem::take(&mut new_addresses))
+                        .await
+                {
+                    return Ok(());
+                }
             }
         }
     }
-
-    let mut new_addresses = vec![];
-    while let Some(result) = tasks.join_next().await {
-        match result
-            .internal("Task failure")
-            .map_err(StateError::from)
-            .flatten()
-        {
-            Ok(mut address) => {
-                new_addresses.append(&mut address);
-            }
-            Err(err) => {
-                failure = failure.or(Some(err));
-            }
-        }
+    if !new_addresses.is_empty() {
+        send_new_files(&contents.addresses, new_addresses).await;
     }
-
-    if let Some(err) = failure {
-        return Err(err);
-    }
-    check_cancelled()?;
-
-    Ok(new_addresses)
+    Ok(())
 }
 
-fn collect_new_file_fragments_recurse(
-    repository: Arc<RepositoryContext>,
-    state_from: Arc<State>,
-    state_to: Arc<State>,
-    node_from: NodeID,
-    node_to: NodeID,
-    collection: Collection,
-    tracker: Arc<StoreRequestTracker>,
-) -> Pin<Box<dyn Future<Output = Result<Vec<Address>, StateError>> + Send + 'static>> {
-    Box::pin(collect_new_file_fragments(
-        repository, state_from, state_to, node_from, node_to, collection, tracker,
-    ))
+/// Sends `addresses`, sorted and deduplicated, on `sender` once it has room. Whether it was sent:
+/// not where the receiver is dropped.
+async fn send_new_files(
+    sender: &tokio::sync::mpsc::Sender<Vec<Address>>,
+    mut addresses: Vec<Address>,
+) -> bool {
+    addresses.sort_unstable();
+    addresses.dedup();
+    let Ok(permit) = sender.reserve().await else {
+        return false;
+    };
+    permit.send(addresses);
+    true
+}
+
+/// Whether `children`, sorted by name hash ([`named_node_sort`]), hold two nodes of one name
+/// hash: a name matches case-insensitively, so a directory holds at most one node of each folded
+/// name. One pass over the sorted list.
+fn folded_pair(children: &[StateNamedNode]) -> bool {
+    children.windows(2).any(|pair| pair[0].name == pair[1].name)
+}
+
+/// The [`InvalidArguments`] that refuses `directory` of `state`, which holds two nodes of one
+/// folded name ([`folded_pair`]), naming its path as a pushed tree of any shape allows
+/// ([`introduced_names::refused_name`]).
+///
+/// A cold path, boxed by its caller: only a refused directory reaches it.
+async fn folded_pair_refused(
+    repository: &Arc<RepositoryContext>,
+    state: &Arc<State>,
+    directory: NodeID,
+) -> StateError {
+    let path = match introduced_names::refused_name(repository, state, directory).await {
+        Ok(refused) if refused.path.is_empty() => "the repository root".to_string(),
+        Ok(refused) => format!("the directory '{}'", refused.path),
+        Err(error) => return error,
+    };
+    InvalidArguments {
+        reason: format!("{path} holds two entries whose names differ only in case"),
+    }
+    .into()
 }
 
 /// Appends the addresses the [`MetadataType::Address`] values in `metadata` name.
@@ -13424,48 +14204,107 @@ fn collect_metadata_address_refs(
     Ok(())
 }
 
+/// The addresses of the file metadata blocks and node blocks at one block index of the earlier and
+/// the later state of a collection ([`collect_new_node_metadata_fragments`]).
+#[derive(Clone, Copy)]
+struct BlockAddresses {
+    /// `None` where the earlier state's file metadata block list holds no entry at the index.
+    file_metadata_from: Option<Address>,
+    file_metadata_to: Address,
+    /// `None` where the earlier state's node block list holds no entry at the index.
+    node_from: Option<Address>,
+    /// `None` where the later state's node block list holds no entry at the index.
+    node_to: Option<Address>,
+}
+
+impl BlockAddresses {
+    /// Whether the file metadata block at the index differs between the two states.
+    fn file_metadata_changed(&self) -> bool {
+        self.file_metadata_from != Some(self.file_metadata_to)
+    }
+}
+
+/// The addresses of the file metadata blobs at block `block_index` of `state_to` that
+/// `state_from` does not hold for the same slot, and of the binary values that metadata holds,
+/// unwalked, `blocks` naming the blocks at that index of both.
+///
+/// A slot's blob is collected where a node of `state_to` uses the slot and its hash is not zero,
+/// unless `state_from` holds the same hash in the slot with a node in use there: the value of a
+/// slot no node uses counts as unset, as the collection of `state_from` skipped it. A block index
+/// `state_from`'s node block list holds no address for has no slot in use.
+///
+/// Reads the earlier node block only where the node block at the index changed, and the file
+/// metadata blocks only where the file metadata block changed or a node came into use in a slot.
 async fn collect_new_node_metadata_fragments(
     repository: Arc<RepositoryContext>,
+    state_from: Arc<State>,
     state_to: Arc<State>,
-    block_address_from: Option<Address>,
-    block_address_to: Address,
     block_index: usize,
-    collection: Collection,
+    blocks: BlockAddresses,
     tracker: Arc<StoreRequestTracker>,
 ) -> Result<Vec<Address>, StateError> {
-    let metadata_block_from = if let Some(address) = block_address_from {
-        NodeFileMetadataBlockData::read_box_from_immutable_compat(repository.clone(), address, true)
-            .await
-            .forward::<StateError>("Failed to deserialize metadata")?
-    } else {
-        NodeFileMetadataBlockData::new_from_heap_zeroed()
+    let in_use_to = state_to
+        .block(repository.clone(), block_index)
+        .await?
+        .read()
+        .nodes_in_use();
+    let in_use_from = match blocks.node_from {
+        _ if blocks.node_from == blocks.node_to => in_use_to,
+        Some(address) if !address.hash.is_zero() => state_from
+            .block(repository.clone(), block_index)
+            .await?
+            .read()
+            .nodes_in_use(),
+        _ => [0; node::discard::SLOT_WORDS],
     };
+    let file_metadata_changed = blocks.file_metadata_changed();
+    if !file_metadata_changed
+        && in_use_to
+            .iter()
+            .zip(&in_use_from)
+            .all(|(to, from)| to & !from == 0)
+    {
+        return Ok(vec![]);
+    }
 
     let metadata_block_to = NodeFileMetadataBlockData::read_box_from_immutable_compat(
         repository.clone(),
-        block_address_to,
+        blocks.file_metadata_to,
         true,
     )
     .await
     .forward::<StateError>("Failed to deserialize metadata")?;
+    let metadata_block_from = match blocks.file_metadata_from {
+        _ if !file_metadata_changed => None,
+        Some(address) => Some(
+            NodeFileMetadataBlockData::read_box_from_immutable_compat(
+                repository.clone(),
+                address,
+                true,
+            )
+            .await
+            .forward::<StateError>("Failed to deserialize metadata")?,
+        ),
+        None => Some(NodeFileMetadataBlockData::new_from_heap_zeroed()),
+    };
+    let metadata_block_from = metadata_block_from.as_deref().unwrap_or(&metadata_block_to);
 
     let mut metadata_blobs = vec![];
-    {
-        let node_block_to = state_to.block(repository.clone(), block_index).await?;
-        let node_block_to = node_block_to.read();
-
-        for node_index in 0..metadata_block_to.node.len() {
-            let metadata_hash = metadata_block_to.node[node_index].metadata;
-            if metadata_block_from.node[node_index].metadata == metadata_hash
-                || metadata_hash.is_zero()
+    for (word, (&to, &from)) in in_use_to.iter().zip(&in_use_from).enumerate() {
+        let came_into_use = to & !from;
+        let mut slots = to;
+        while slots != 0 {
+            let bit = slots.trailing_zeros() as usize;
+            slots &= slots - 1;
+            let slot = word * 64 + bit;
+            let metadata_hash = metadata_block_to.node[slot].metadata;
+            if metadata_hash.is_zero()
+                || (metadata_block_from.node[slot].metadata == metadata_hash
+                    && came_into_use & (1 << bit) == 0)
             {
                 continue;
             }
-
-            // We need to check if the node is actually in use or old stale data
-            if node_block_to.is_node_in_use(node_index) {
-                metadata_blobs.push(Address::zero_context_hash(metadata_hash));
-            }
+            metadata_blobs.push(Address::zero_context_hash(metadata_hash));
         }
     }
 
@@ -13481,21 +14320,8 @@ async fn collect_new_node_metadata_fragments(
         collect_metadata_address_refs(&metadata, &mut metadata_refs)?;
     }
 
-    let mut addresses = collect_new_addresses(
-        repository.clone(),
-        &metadata_blobs,
-        collection,
-        tracker.clone(),
-    )
-    .await?;
-    let mut more_addresses =
-        collect_new_addresses(repository, &metadata_refs, collection, tracker).await?;
-    addresses.append(&mut more_addresses);
-
-    addresses.sort_unstable();
-    addresses.dedup();
-
-    Ok(addresses)
+    metadata_blobs.append(&mut metadata_refs);
+    Ok(metadata_blobs)
 }
 
 /// The fragments a revision's own metadata names.
@@ -13509,6 +14335,7 @@ async fn collect_new_revision_metadata_fragments(
     metadata_hash: Hash,
     collection: Collection,
     tracker: Arc<StoreRequestTracker>,
+    lists: Arc<ListsSeen>,
 ) -> Result<Vec<Address>, StateError> {
     if metadata_hash.is_zero() {
         return Ok(vec![]);
@@ -13525,7 +14352,7 @@ async fn collect_new_revision_metadata_fragments(
     collect_metadata_address_refs(&metadata, &mut metadata_refs)?;
 
     let mut addresses =
-        collect_new_addresses(repository, &metadata_refs, collection, tracker).await?;
+        collect_new_addresses(repository, &metadata_refs, collection, tracker, &lists).await?;
 
     addresses.sort_unstable();
     addresses.dedup();
@@ -13533,126 +14360,1051 @@ async fn collect_new_revision_metadata_fragments(
     Ok(addresses)
 }
 
-/// The addresses among `addresses`, and among the fragments the lists of them name, that
-/// `collection` keeps. An address the local store holds no entry for is collected alone, unless
-/// [`Collection::Recovery`] finds the remote holds it as a list.
-async fn collect_new_addresses(
+/// The addresses of every fragment of the content `addresses` name, the fragments their lists name
+/// included, that the local store holds no durable full match for ([`Collection::New`]).
+#[lore_macro::test_pub]
+pub(crate) async fn collect_new_content_fragments(
     repository: Arc<RepositoryContext>,
     addresses: &[Address],
-    collection: Collection,
-    tracker: Arc<StoreRequestTracker>,
 ) -> Result<Vec<Address>, StateError> {
-    let mut new_addresses = Vec::with_capacity(addresses.len());
-
-    const MAX_TASKS: usize = 1000;
-    let mut task = JoinSet::new();
-    let cancellation = CancellationCheck::current();
-    for address in addresses {
-        if cancellation.check().is_err() {
-            break;
-        }
-        if address.hash.is_zero() {
-            continue;
-        }
-
-        let address = *address;
-        let repository = repository.clone();
-        let tracker = tracker.clone();
-        lore_spawn!(task, {
-            async move {
-                let query = {
-                    // A cancelled call returns no list, so its lookups have nothing to answer.
-                    let Ok(_request) = tracker.track_lookup().await else {
-                        return None;
-                    };
-                    repository
-                        .immutable_store()
-                        .get_metadata(repository.id, address)
-                        .await
-                };
-                let query = query
-                    .ok()
-                    .filter(|query| query.match_made != StoreMatch::MatchNone);
-                let (fragmented, new) = match &query {
-                    Some(query) => (
-                        query.fragment.flags & FragmentFlags::PayloadFragmented != 0,
-                        collection == Collection::All
-                            || query.match_made != StoreMatch::MatchFull
-                            || (query.fragment.flags & FragmentFlags::PayloadStoredDurable) == 0,
-                    ),
-                    None => (
-                        collection == Collection::Recovery
-                            && remote_lists_fragments(&repository, address, &tracker).await,
-                        true,
-                    ),
-                };
-                let mut addresses = vec![];
-                if fragmented
-                    && let Ok((_fragment, buffer)) = {
-                        // A cancelled call returns no list, so its lookups have nothing to answer.
-                        let Ok(_request) = tracker.track_lookup().await else {
-                            return None;
-                        };
-                        immutable::load_raw(
-                            repository.clone(),
-                            address,
-                            immutable::read_options_from_repository(&repository),
-                        )
-                        .await
-                    }
-                {
-                    let buffer = buffer.to_aligned::<FragmentReference>();
-                    let mut subaddress = Vec::with_capacity(buffer.count::<FragmentReference>());
-                    for reference in buffer.as_type_slice::<FragmentReference>().iter() {
-                        subaddress.push(Address {
-                            context: address.context,
-                            hash: reference.hash,
-                        });
-                    }
-                    if let Ok(mut subaddress) = collect_new_addresses_recurse(
-                        repository.clone(),
-                        subaddress.as_slice(),
-                        collection,
-                        tracker.clone(),
-                    )
-                    .await
-                    {
-                        addresses.append(&mut subaddress);
-                    }
-                }
-                if new {
-                    addresses.push(address);
-                }
-                (!addresses.is_empty()).then_some(addresses)
-            }
-        });
-
-        while task.len() > MAX_TASKS {
-            if let Some(result) = task.join_next().await
-                && let Some(mut address) = result.internal("Task failure")?
-            {
-                new_addresses.append(&mut address);
-            }
-        }
-    }
-
-    while let Some(result) = task.join_next().await {
-        if let Some(mut address) = result.internal("Task failure")? {
-            new_addresses.append(&mut address);
-        }
-    }
-    // A cancelled call returns no list at all: the recursion swallows its errors, so a list
-    // gathered while cancelled could be missing addresses its caller would then never check.
-    check_cancelled()?;
-
-    Ok(new_addresses)
+    collect_new_addresses(
+        repository,
+        addresses,
+        Collection::New,
+        Arc::new(StoreRequestTracker::default()),
+        &ListsSeen::default(),
+    )
+    .await
 }
 
-/// Whether the remote holds `address` as a list of fragments. `false` without a remote, when the
-/// remote cannot answer, or when the call is cancelled. A remote that holds it has it recorded in
-/// the local store as the metadata read records it ([`lore_storage::read::fetch_metadata`]). The
-/// remote read counts as a fragment lookup of `tracker`, and waits for its turn under the
-/// tracker's lookup limit.
+/// The fragment lists the walks of one collection have expanded, so that a list several of them
+/// reach is loaded once at each depth deeper than the last, a list of leaves once, and its lists
+/// are checked against [`MAX_FRAGMENT_TREE_DEPTH`] at the deepest depth a reference reaches it
+/// ([`SeenList`]).
+///
+/// [`MAX_FRAGMENT_TREE_DEPTH`]: lore_storage::defragment::MAX_FRAGMENT_TREE_DEPTH
+#[lore_macro::test_pub]
+#[derive(Default)]
+struct ListsSeen(parking_lot::Mutex<std::collections::BTreeMap<Address, SeenList>>);
+
+/// A fragment list [`ListsSeen`] holds: the deepest depth a reference reached it at, or
+/// [`ListsSeen::LEAVES`] for a list of leaves, whether a load of it is in flight, and the content
+/// window it covers, empty where not yet known, which each entry naming it is checked against.
+struct SeenList {
+    depth: u8,
+    loading: bool,
+    covers: Range<u64>,
+}
+
+impl ListsSeen {
+    /// The depth recorded for a list of leaves, which no reference expands again.
+    const LEAVES: u8 = u8::MAX;
+
+    /// Whether a walk is to load the list at `address`, reached at `depth`, through an entry
+    /// giving it `window` where one names it: no walk sharing this has reached it, or one has
+    /// expanded it shallower, it is not a list of leaves, and no load of it is in flight. A
+    /// reference deeper than a load in flight leaves its depth to the walk that ends the load
+    /// ([`Self::loaded`]). Records `depth` where it is deeper, and `window` where no window is
+    /// known. A list covers one window, so an entry giving it another fails
+    /// ([`window_coverage`](lore_storage::defragment::window_coverage)).
+    fn expands_at(
+        &self,
+        address: Address,
+        depth: usize,
+        window: Option<&Range<u64>>,
+    ) -> Result<bool, lore_storage::StorageError> {
+        let depth = u8::try_from(depth).unwrap_or(Self::LEAVES - 1);
+        let mut expanded = self.0.lock();
+        match expanded.entry(address) {
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                entry.insert(SeenList {
+                    depth,
+                    loading: true,
+                    covers: window.cloned().unwrap_or_default(),
+                });
+                Ok(true)
+            }
+            std::collections::btree_map::Entry::Occupied(mut entry) => {
+                let seen = entry.get_mut();
+                if let Some(window) = window {
+                    if seen.covers.is_empty() {
+                        seen.covers = window.clone();
+                    } else {
+                        lore_storage::defragment::window_coverage(
+                            seen.covers.start,
+                            seen.covers.end - seen.covers.start,
+                            window,
+                        )?;
+                    }
+                }
+                if seen.depth >= depth {
+                    return Ok(false);
+                }
+                seen.depth = depth;
+                let loads = !seen.loading;
+                seen.loading = true;
+                Ok(loads)
+            }
+        }
+    }
+
+    /// Records that the list at `address`, loaded at `depth`, covers `covers`, and where it names
+    /// `leaves`, that no deeper reference expands it again. The depth to load it again at, where a
+    /// deeper reference reached a list of fragment lists while it loaded. A window an entry gave
+    /// the list while it loaded that `covers` does not fill fails
+    /// ([`window_coverage`](lore_storage::defragment::window_coverage)).
+    fn loaded(
+        &self,
+        address: Address,
+        depth: usize,
+        covers: Range<u64>,
+        leaves: bool,
+    ) -> Result<Option<usize>, lore_storage::StorageError> {
+        let mut expanded = self.0.lock();
+        let Some(seen) = expanded.get_mut(&address) else {
+            return Ok(None);
+        };
+        if seen.covers.is_empty() {
+            seen.covers = covers;
+        } else {
+            lore_storage::defragment::window_coverage(
+                covers.start,
+                covers.end - covers.start,
+                &seen.covers,
+            )?;
+        }
+        if leaves {
+            seen.depth = Self::LEAVES;
+        }
+        seen.loading = usize::from(seen.depth) > depth && !leaves;
+        Ok(seen.loading.then_some(usize::from(seen.depth)))
+    }
+
+    /// The deepest depth a reference reached the list at `address` at, where one has.
+    #[cfg(feature = "test-util")]
+    pub fn depth_of(&self, address: Address) -> Option<u8> {
+        self.0.lock().get(&address).map(|seen| seen.depth)
+    }
+}
+
+/// How many descriptions a [`collect_new_addresses`] walk keeps in flight, and how many fragment
+/// lists it holds described and not loaded before it describes more of the addresses it was given
+/// or of the entries of the lists it holds, so that it holds fewer than twice as many lists
+/// waiting, beside two for each list loading, however many entries its lists hold.
+#[lore_macro::test_pub]
+const COLLECT_LOOKUPS: usize = 1000;
+
+/// How many fragments one task of a [`collect_new_addresses`] walk describes, the descriptions of
+/// one task in flight together.
+#[lore_macro::test_pub]
+const DESCRIBE_BATCH: usize = 16;
+
+/// How many fragment lists a [`collect_new_addresses`] walk holds, loaded or loading, each at most
+/// [`lore_storage::FRAGMENT_SIZE_THRESHOLD`] bytes, beside those it loads past its bounds
+/// ([`CollectWalk::beyond_bounds`]), at most one for each level of a tree a read walks.
+#[lore_macro::test_pub]
+const COLLECT_LISTS: usize = 16;
+
+/// How many queries of the leaves of fragment lists a [`collect_new_addresses`] walk keeps in
+/// flight, each of at most [`lore_storage::defragment::query_batch`] addresses.
+#[lore_macro::test_pub]
+const COLLECT_QUERIES: usize = 64;
+
+/// A fragment list a [`collect_new_addresses`] walk has loaded: its entries, the context they are
+/// stored under, their depth below the addresses the walk was given, the next to use, where the
+/// content it stands for ends, and whether its first entry is a fragment list the store describes.
+#[lore_macro::test_pub]
+struct CollectFrame {
+    list: Bytes,
+    context: Context,
+    depth: usize,
+    next: usize,
+    level_end: u64,
+    among_lists: bool,
+}
+
+impl CollectFrame {
+    /// The entry at `index`, named by this list.
+    fn entry(&self, index: usize) -> Result<CollectEntry, StateError> {
+        let references = self.list.as_type_slice::<FragmentReference>();
+        let window = lore_storage::defragment::entry_window(references, index, self.level_end)
+            .forward_any::<StateError>("checking a fragment list to collect")?;
+        Ok(CollectEntry {
+            address: Address {
+                context: self.context,
+                hash: references[index].hash,
+            },
+            depth: self.depth,
+            named_by: if self.among_lists {
+                NamedBy::ListOfLists(window)
+            } else {
+                NamedBy::UntieredList(window)
+            },
+        })
+    }
+}
+
+/// A fragment a [`collect_new_addresses`] walk reached: its address, its depth below the addresses
+/// the walk was given, and what named it.
+#[lore_macro::test_pub]
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CollectEntry {
+    address: Address,
+    depth: usize,
+    named_by: NamedBy,
+}
+
+/// What named a fragment a [`collect_new_addresses`] walk reached.
+#[lore_macro::test_pub]
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum NamedBy {
+    /// The walk's input.
+    Input,
+    /// An entry of a list of fragment lists, with the content window the list gives it.
+    ListOfLists(Range<u64>),
+    /// An entry of a list whose first entry the store lacks, which tells no tier, with the content
+    /// window the list gives it.
+    UntieredList(Range<u64>),
+}
+
+impl NamedBy {
+    /// The content window the list naming the fragment gives it.
+    fn window(&self) -> Option<&Range<u64>> {
+        match self {
+            Self::Input => None,
+            Self::ListOfLists(window) | Self::UntieredList(window) => Some(window),
+        }
+    }
+}
+
+/// What one task of a [`collect_new_addresses`] walk found, by the kind of task, so that the walk
+/// releases the task's place in flight whatever it found. Each result is `None` where a
+/// cancellation stopped its lookup.
+enum Collected {
+    /// The fragments of one description task, each with its depth below the addresses the walk
+    /// was given, and how the collection takes each.
+    Described(
+        Vec<CollectEntry>,
+        Vec<Result<Option<CollectedDescription>, StateError>>,
+    ),
+    /// One fragment list, loaded and checked.
+    Loaded(Result<Option<CollectedList>, StateError>),
+    /// The buffers of one query, its addresses kept to the leaves the collection keeps.
+    Queried(Result<Option<LeafQuery>, StateError>),
+}
+
+/// A fragment list a [`collect_new_addresses`] walk has loaded and checked: the list at `address`
+/// and `depth`, whose entries are fragment lists stored under the context of `address`, or with
+/// `leaves`, leaves, the description of its first entry where the walk described it to take the
+/// tier, and the content window the list covers.
+struct CollectedList {
+    address: Address,
+    list: Bytes,
+    depth: usize,
+    leaves: bool,
+    first: Option<CollectedDescription>,
+    covers: Range<u64>,
+}
+
+/// The addresses among `addresses`, and among the fragments the lists of them name, that
+/// `collection` keeps. An address the local store holds no entry for is collected alone, unless
+/// [`Collection::Recovery`] finds the remote holds it as a list. The result holds an address once
+/// for each reference the walk follows to it, and a list `lists` holds as expanded is followed into
+/// again only where a reference reaches it deeper than it was expanded.
+///
+/// One walk, without recursion. Each address the walk was given and each entry of a list of
+/// fragment lists is described with one lookup ([`describe_collected`]), [`DESCRIBE_BATCH`] to a
+/// task. The entries of a list are of one tier, as a read takes them: a list holding a hole names
+/// leaves, and otherwise its first entry, described, says which, that description taken for the
+/// entry, which is not described or asked for again. A list whose first entry the store
+/// lacks has each entry described alone, so the entry is collected and the lists beside it are
+/// walked. The leaves of a list are asked for in queries of at most
+/// [`lore_storage::defragment::query_batch`] addresses
+/// ([`ImmutableStore::query`](lore_storage::ImmutableStore::query)), and not at all for
+/// [`Collection::All`], which keeps each of them.
+///
+/// Bounds, however deep, wide or repetitive the lists are: at most [`COLLECT_LOOKUPS`]
+/// descriptions, beside one for each list loading, and [`COLLECT_QUERIES`] queries in flight; at
+/// most [`COLLECT_LISTS`] lists held, beside one for each level that the walk loads past its bounds
+/// ([`CollectWalk::beyond_bounds`]); the lists described and not yet loaded, fewer than twice
+/// [`COLLECT_LOOKUPS`] beside two for each list loading; and one address, depth, content window and
+/// whether a load of it is in flight for each list `lists` holds as expanded. A list is checked as
+/// a read checks it ([`lore_storage::defragment::checked_list`], and
+/// [`CheckedList::check_leaves`](lore_storage::defragment::CheckedList::check_leaves) for a list of
+/// leaves) before its entries are used, and against the content window of each entry naming it
+/// ([`lore_storage::defragment::sublist_coverage`]); an entry of a list of fragment lists the store
+/// describes as a leaf fails the walk ([`lore_storage::defragment::leaf_among_lists`]). A list
+/// described deeper than a read walks ([`MAX_FRAGMENT_TREE_DEPTH`]) is refused, wherever a
+/// reference reaches it: a list of fragment lists `lists` holds as expanded is expanded again where
+/// a reference reaches it deeper than it was expanded ([`ListsSeen::expands_at`]). A store failure,
+/// other than the store answering it holds no such fragment, fails the walk, as does a list that
+/// does not load. The walk stops at a cancellation and drains the lookups in flight.
+///
+/// The walk ends only once nothing is left to walk ([`CollectWalk::holds_work`]), or with a
+/// failure: each task's result releases its place in flight, and a lookup a cancellation stopped
+/// fails the walk as cancelled, whether or not the walk's own check of the cancellation later
+/// passes under a [`no_cancel`](crate::runtime::no_cancel) guard. A walk whose tasks have all ended
+/// with work left schedules again, and fails as an internal error where that starts nothing.
+///
+/// Kept apart from [`lore_storage::defragment::check_held`], which shares its checks: that walk
+/// takes one list at a time and fails at the first fragment missing, and this one keeps the lookups
+/// of many lists in flight and collects what is missing. One walk for both would slow a push.
+///
+/// [`MAX_FRAGMENT_TREE_DEPTH`]: lore_storage::defragment::MAX_FRAGMENT_TREE_DEPTH
+fn collect_new_addresses<'a>(
+    repository: Arc<RepositoryContext>,
+    addresses: &'a [Address],
+    collection: Collection,
+    tracker: Arc<StoreRequestTracker>,
+    lists: &'a ListsSeen,
+) -> impl Future<Output = Result<Vec<Address>, StateError>> + 'a {
+    collect_streamed_addresses(
+        repository,
+        futures::stream::iter(addresses.iter().copied().map(Ok)),
+        collection,
+        tracker,
+        lists,
+    )
+}
+
+/// [`collect_new_addresses`] of the addresses `inputs` yields, each taken as the walk has room
+/// for its description, so that the walk runs while `inputs` is produced. An error `inputs` yields
+/// fails the walk as its own failures do: the walk starts no further lookup, and returns the error
+/// once the lookups in flight have ended.
+///
+/// Not an `async fn`, which would hold a second copy of its arguments.
+#[lore_macro::test_pub]
+#[allow(clippy::manual_async_fn)]
+fn collect_streamed_addresses(
+    repository: Arc<RepositoryContext>,
+    inputs: impl futures::Stream<Item = Result<Address, StateError>> + Unpin,
+    collection: Collection,
+    tracker: Arc<StoreRequestTracker>,
+    lists: &ListsSeen,
+) -> impl Future<Output = Result<Vec<Address>, StateError>> {
+    use futures::StreamExt as _;
+    let mut new_addresses = Vec::with_capacity(inputs.size_hint().0);
+    let mut inputs = inputs.filter(|input| {
+        std::future::ready(
+            input
+                .as_ref()
+                .map_or(true, |address| !address.hash.is_zero()),
+        )
+    });
+    async move {
+        let mut walk = CollectWalk {
+            frames: Vec::new(),
+            leaf_frames: Vec::new(),
+            to_load: Vec::new(),
+            queries: Vec::new(),
+            described: Vec::new(),
+            waiting: None,
+            inputs_open: true,
+            looking: 0,
+            loading: 0,
+            querying: 0,
+            batch: lore_storage::defragment::query_batch(repository.immutable_store_ref()),
+        };
+        let mut failure = None;
+        let mut rescheduled = false;
+        let mut tasks = JoinSet::new();
+        let cancellation = CancellationCheck::current();
+        loop {
+            if failure.is_none()
+                && let Err(cancelled) = cancellation.check()
+            {
+                failure = Some(StateError::from(cancelled));
+            }
+            if failure.is_none() {
+                walk.spawn_lookups(
+                    &mut tasks,
+                    &mut inputs,
+                    &repository,
+                    collection,
+                    &tracker,
+                    &mut failure,
+                );
+            }
+            let joined = if failure.is_none()
+                && walk.inputs_open
+                && walk.looking < COLLECT_LOOKUPS
+                && walk.to_load.len() < COLLECT_LOOKUPS
+            {
+                tokio::select! {
+                    joined = tasks.join_next(), if !tasks.is_empty() => joined,
+                    input = inputs.next() => {
+                        match input {
+                            Some(Ok(address)) => walk.waiting = Some(address),
+                            Some(Err(err)) => failure = Some(err),
+                            None => walk.inputs_open = false,
+                        }
+                        continue;
+                    }
+                }
+            } else {
+                tasks.join_next().await
+            };
+            let Some(joined) = joined else {
+                if failure.is_some() || !walk.holds_work() {
+                    break;
+                }
+                if rescheduled {
+                    failure = Some(StateError::internal(
+                        "the fragment list walk holds work it cannot start",
+                    ));
+                }
+                rescheduled = true;
+                continue;
+            };
+            rescheduled = false;
+            match joined.internal("Task failure").map_err(StateError::from) {
+                Ok(Collected::Described(mut entries, descriptions)) => {
+                    walk.looking -= entries.len();
+                    for (entry, description) in entries.iter().zip(descriptions) {
+                        if let Some(description) = collected_or_failed(description, &mut failure) {
+                            take_described(
+                                entry,
+                                &description,
+                                lists,
+                                &mut new_addresses,
+                                &mut walk.to_load,
+                                &mut failure,
+                            );
+                        }
+                    }
+                    entries.clear();
+                    walk.described.push(entries);
+                }
+                Ok(Collected::Loaded(loaded)) => {
+                    walk.loading -= 1;
+                    if let Some(loaded) = collected_or_failed(loaded, &mut failure) {
+                        walk.hold_list(loaded, collection, lists, &mut new_addresses, &mut failure);
+                    }
+                }
+                Ok(Collected::Queried(queried)) => {
+                    walk.querying -= 1;
+                    if let Some(mut query) = collected_or_failed(queried, &mut failure) {
+                        new_addresses.append(&mut query.0);
+                        walk.queries.push(query);
+                    }
+                }
+                Err(err) => failure = failure.or(Some(err)),
+            }
+        }
+        match failure {
+            Some(err) => Err(err),
+            None => Ok(new_addresses),
+        }
+    }
+}
+
+/// What a [`collect_new_addresses`] walk holds between the results of its tasks.
+struct CollectWalk {
+    /// The lists of fragment lists with entries left, last loaded last. A list with none holds no
+    /// place among [`COLLECT_LISTS`].
+    frames: Vec<CollectFrame>,
+    /// The lists of leaves with entries left, last loaded last.
+    leaf_frames: Vec<CollectFrame>,
+    /// The lists described and not yet loaded, last found last.
+    to_load: Vec<CollectEntry>,
+    /// The buffers of the leaf queries that have ended, for the next.
+    queries: Vec<LeafQuery>,
+    /// The entry buffers of the description tasks that have ended, for the next.
+    described: Vec<Vec<CollectEntry>>,
+    /// An address taken from the walk's input and not yet described.
+    waiting: Option<Address>,
+    /// Whether the walk's input is open.
+    inputs_open: bool,
+    /// How many descriptions are in flight.
+    looking: usize,
+    /// How many list loads are in flight.
+    loading: usize,
+    /// How many leaf queries are in flight.
+    querying: usize,
+    /// How many leaves one query names at most.
+    batch: usize,
+}
+
+impl CollectWalk {
+    /// Spawns into `tasks` the work the walk has room for, in this order: the queries of the leaves
+    /// of the lists of leaves it holds, while fewer than [`COLLECT_QUERIES`] are in flight, so that
+    /// a list left with no leaf to ask for holds no place; the loads of the lists waiting, last
+    /// found first, while it holds fewer than [`COLLECT_LISTS`] lists; and the descriptions, [`DESCRIBE_BATCH`] to a task, of the entries of the list of
+    /// fragment lists last loaded, then of the addresses `inputs` has ready, while fewer than
+    /// [`COLLECT_LOOKUPS`] are in flight and fewer than [`COLLECT_LOOKUPS`] lists wait. Where it has
+    /// room for none of them, it takes the step past its bounds [`Self::beyond_bounds`] names. A
+    /// failure an entry taken records, such as an error `inputs` yields, is kept in `failure`,
+    /// where no earlier one is, and no description is spawned after it: the batch it ends is not
+    /// spawned, and its buffer goes back to [`Self::described`].
+    fn spawn_lookups(
+        &mut self,
+        tasks: &mut JoinSet<Collected>,
+        inputs: &mut (impl futures::Stream<Item = Result<Address, StateError>> + Unpin),
+        repository: &Arc<RepositoryContext>,
+        collection: Collection,
+        tracker: &Arc<StoreRequestTracker>,
+        failure: &mut Option<StateError>,
+    ) {
+        use futures::FutureExt as _;
+        while self.querying < COLLECT_QUERIES
+            && let Some(query) =
+                next_leaf_batch(&mut self.leaf_frames, self.batch, &mut self.queries)
+        {
+            self.querying += 1;
+            lore_spawn!(
+                tasks,
+                query_collected_leaves(repository.clone(), query, tracker.clone())
+                    .map(Collected::Queried)
+            );
+        }
+        let beyond = self.beyond_bounds();
+        while (self.frames.len() + self.leaf_frames.len() + self.loading < COLLECT_LISTS
+            || (beyond == Some(Beyond::Load) && self.loading == 0))
+            && let Some(entry) = self.to_load.pop()
+        {
+            self.loading += 1;
+            lore_spawn!(
+                tasks,
+                load_collected_list(repository.clone(), entry, collection, tracker.clone())
+                    .map(Collected::Loaded)
+            );
+        }
+        let (waiting_bound, lookups) = match beyond {
+            Some(Beyond::Describe) => (usize::MAX, 1),
+            _ => (COLLECT_LOOKUPS, COLLECT_LOOKUPS),
+        };
+        let mut looking = self.looking;
+        while looking < lookups
+            && let Some(first) = self.next_entry(inputs, waiting_bound, failure)
+        {
+            let room = DESCRIBE_BATCH.min(lookups - looking);
+            let mut entries = self
+                .described
+                .pop()
+                .unwrap_or_else(|| Vec::with_capacity(DESCRIBE_BATCH));
+            entries.push(first);
+            while entries.len() < room
+                && let Some(entry) = self.next_entry(inputs, waiting_bound, failure)
+            {
+                entries.push(entry);
+            }
+            if failure.is_some() {
+                entries.clear();
+                self.described.push(entries);
+                break;
+            }
+            looking += entries.len();
+            lore_spawn!(
+                tasks,
+                describe_collected_batch(repository.clone(), entries, collection, tracker.clone())
+            );
+        }
+        self.looking = looking;
+    }
+
+    /// The next entry the walk describes, while fewer than `waiting_bound` lists wait and no failure
+    /// is kept in `failure`: the next entry of the list of fragment lists last loaded, or else the
+    /// address taken from `inputs` or the next it has ready ([`Self::next_input`]).
+    fn next_entry(
+        &mut self,
+        inputs: &mut (impl futures::Stream<Item = Result<Address, StateError>> + Unpin),
+        waiting_bound: usize,
+        failure: &mut Option<StateError>,
+    ) -> Option<CollectEntry> {
+        if failure.is_some() || self.to_load.len() >= waiting_bound {
+            return None;
+        }
+        match next_list_entry(&mut self.frames) {
+            Ok(Some(entry)) => return Some(entry),
+            Ok(None) => {}
+            Err(err) => {
+                failure.get_or_insert(err);
+                return None;
+            }
+        }
+        let address = match self.waiting.take() {
+            Some(address) => address,
+            None => self.next_input(inputs, failure)?,
+        };
+        Some(CollectEntry {
+            address,
+            depth: 0,
+            named_by: NamedBy::Input,
+        })
+    }
+
+    /// The next address `inputs` has ready while it is open. An error it yields is kept in
+    /// `failure`, where no earlier one is, and its end closes the walk's input.
+    fn next_input(
+        &mut self,
+        inputs: &mut (impl futures::Stream<Item = Result<Address, StateError>> + Unpin),
+        failure: &mut Option<StateError>,
+    ) -> Option<Address> {
+        use futures::FutureExt as _;
+        use futures::StreamExt as _;
+        if !self.inputs_open {
+            return None;
+        }
+        match inputs.next().now_or_never()? {
+            Some(Ok(address)) => Some(address),
+            Some(Err(err)) => {
+                failure.get_or_insert(err);
+                None
+            }
+            None => {
+                self.inputs_open = false;
+                None
+            }
+        }
+    }
+
+    /// Takes `loaded`, a list the walk loaded: records it in `lists`, takes the description of its
+    /// first entry where the load described it ([`take_described`]), and holds its entries left,
+    /// a list of fragment lists for their descriptions and a list of leaves for their queries, or
+    /// keeps its leaves in `new_addresses` for [`Collection::All`]. A list `lists` names for a
+    /// deeper load waits again at that depth ([`ListsSeen::loaded`]). A failure is kept in
+    /// `failure`, where no earlier one is.
+    fn hold_list(
+        &mut self,
+        loaded: CollectedList,
+        collection: Collection,
+        lists: &ListsSeen,
+        new_addresses: &mut Vec<Address>,
+        failure: &mut Option<StateError>,
+    ) {
+        let CollectedList {
+            address,
+            list,
+            depth,
+            leaves,
+            first,
+            covers,
+        } = loaded;
+        let frame = CollectFrame {
+            list,
+            context: address.context,
+            depth: depth + 1,
+            next: usize::from(first.is_some()),
+            level_end: covers.end,
+            among_lists: first.as_ref().is_some_and(|first| first.held && first.list),
+        };
+        match lists
+            .loaded(address, depth, covers.clone(), leaves)
+            .forward_any::<StateError>("checking a fragment list to collect")
+        {
+            Ok(Some(deeper)) => self.to_load.push(CollectEntry {
+                address,
+                depth: deeper,
+                named_by: NamedBy::ListOfLists(covers),
+            }),
+            Ok(None) => {}
+            Err(err) => {
+                failure.get_or_insert(err);
+            }
+        }
+        if let Some(first) = first {
+            match frame.entry(0) {
+                Ok(entry) => take_described(
+                    &entry,
+                    &first,
+                    lists,
+                    new_addresses,
+                    &mut self.to_load,
+                    failure,
+                ),
+                Err(err) => {
+                    failure.get_or_insert(err);
+                }
+            }
+        }
+        let entries = frame.list.as_type_slice::<FragmentReference>().len();
+        match (leaves, collection) {
+            _ if frame.next == entries => {}
+            (false, _) => self.frames.push(frame),
+            (true, Collection::All) => {
+                new_addresses.extend(lore_storage::defragment::fragment_addresses(
+                    &frame.list.as_type_slice::<FragmentReference>()[frame.next..],
+                    frame.context,
+                ));
+            }
+            (true, _) => self.leaf_frames.push(frame),
+        }
+    }
+
+    /// Whether the walk holds anything left to walk: a list waiting or held, or an input open or
+    /// taken and not described.
+    fn holds_work(&self) -> bool {
+        !self.to_load.is_empty()
+            || !self.frames.is_empty()
+            || !self.leaf_frames.is_empty()
+            || self.waiting.is_some()
+            || self.inputs_open
+    }
+
+    /// The step the walk takes past its bounds, where it can take no other: no lookup or load in
+    /// flight, no list of leaves held, every place held by a list of fragment lists with entries
+    /// left, and [`COLLECT_LOOKUPS`] lists waiting or more, so that no entry is described and no
+    /// list loaded. The last list waiting is loaded where it lies as deep as the entries of the
+    /// last list loaded, and otherwise that list's next entry is described, its list then waiting
+    /// last. Each list loaded so lies deeper than the last list loaded, so the lists held beyond
+    /// [`COLLECT_LISTS`] are at most one for each level of a tree a read walks.
+    fn beyond_bounds(&self) -> Option<Beyond> {
+        if self.looking > 0
+            || self.loading > 0
+            || !self.leaf_frames.is_empty()
+            || self.frames.len() < COLLECT_LISTS
+            || self.to_load.len() < COLLECT_LOOKUPS
+        {
+            return None;
+        }
+        let (waiting, top) = self.to_load.last().zip(self.frames.last())?;
+        Some(if waiting.depth >= top.depth {
+            Beyond::Load
+        } else {
+            Beyond::Describe
+        })
+    }
+}
+
+/// Takes `description`, the description of the fragment `entry` that a [`collect_new_addresses`]
+/// walk reached: kept in `new_addresses` where the collection keeps it, and left in `to_load` where
+/// it is a fragment list `lists` takes to expand. Refused into `failure`, where no earlier failure
+/// is: a leaf the store describes among fragment lists, a list deeper than
+/// [`MAX_FRAGMENT_TREE_DEPTH`](lore_storage::defragment::MAX_FRAGMENT_TREE_DEPTH), and a list
+/// another entry has named with another content window ([`ListsSeen::expands_at`]).
+fn take_described(
+    entry: &CollectEntry,
+    description: &CollectedDescription,
+    lists: &ListsSeen,
+    new_addresses: &mut Vec<Address>,
+    to_load: &mut Vec<CollectEntry>,
+    failure: &mut Option<StateError>,
+) {
+    if description.new {
+        new_addresses.push(entry.address);
+    }
+    let expands = match &entry.named_by {
+        NamedBy::ListOfLists(window) if description.held && !description.list => {
+            Err(lore_storage::defragment::leaf_among_lists(window.start))
+                .forward_any::<StateError>("checking a fragment list to collect")
+        }
+        _ if !description.list => Ok(false),
+        _ if entry.depth > lore_storage::defragment::MAX_FRAGMENT_TREE_DEPTH => {
+            Err(StateError::internal(format!(
+                "fragment list {} is deeper than {} levels",
+                entry.address,
+                lore_storage::defragment::MAX_FRAGMENT_TREE_DEPTH
+            )))
+        }
+        named_by => lists
+            .expands_at(entry.address, entry.depth, named_by.window())
+            .forward_any::<StateError>("checking a fragment list to collect"),
+    };
+    match expands {
+        Ok(true) => to_load.push(entry.clone()),
+        Ok(false) => {}
+        Err(err) => {
+            failure.get_or_insert(err);
+        }
+    }
+}
+
+/// A step a [`collect_new_addresses`] walk takes past its bounds ([`CollectWalk::beyond_bounds`]).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Beyond {
+    /// Load the last list waiting, beyond [`COLLECT_LISTS`].
+    Load,
+    /// Describe the next entry of the last list loaded, beyond the bound of the lists waiting.
+    Describe,
+}
+
+/// What one lookup of a [`collect_new_addresses`] walk found, or `None` with its failure kept in
+/// `failure` where no earlier one is: a lookup a cancellation stopped fails the walk as
+/// cancelled, since the walk would end without what it found.
+fn collected_or_failed<T>(
+    result: Result<Option<T>, StateError>,
+    failure: &mut Option<StateError>,
+) -> Option<T> {
+    match result {
+        Ok(Some(found)) => Some(found),
+        Ok(None) => {
+            failure.get_or_insert(StateError::from(Cancelled));
+            None
+        }
+        Err(err) => {
+            failure.get_or_insert(err);
+            None
+        }
+    }
+}
+
+/// The next entry of the list of fragment lists last loaded that a [`collect_new_addresses`] walk
+/// looks up, a list dropped from `frames` as its last entry is taken.
+#[lore_macro::test_pub]
+fn next_list_entry(frames: &mut Vec<CollectFrame>) -> Result<Option<CollectEntry>, StateError> {
+    while let Some(frame) = frames.last_mut() {
+        let entries = frame.list.as_type_slice::<FragmentReference>().len();
+        if frame.next >= entries {
+            frames.pop();
+            continue;
+        }
+        let entry = frame.entry(frame.next)?;
+        frame.next += 1;
+        if frame.next == entries {
+            frames.pop();
+        }
+        return Ok(Some(entry));
+    }
+    Ok(None)
+}
+
+/// The buffers of one query of the leaves of a [`collect_new_addresses`] walk: the addresses it
+/// names, and the answers to them. A walk reuses them from one query to the next.
+type LeafQuery = (Vec<Address>, Vec<StoreMatchResult>);
+
+/// The next leaves, at most `batch`, of the list of leaves last loaded that a
+/// [`collect_new_addresses`] walk asks for, held in buffers taken from `buffers`, the lists with
+/// no leaf left dropped from `frames`.
+fn next_leaf_batch(
+    frames: &mut Vec<CollectFrame>,
+    batch: usize,
+    buffers: &mut Vec<LeafQuery>,
+) -> Option<LeafQuery> {
+    let mut query = buffers.pop().unwrap_or_default();
+    while let Some(frame) = frames.last_mut() {
+        let references = frame.list.as_type_slice::<FragmentReference>();
+        let entries = references.len();
+        let end = entries.min(frame.next + batch);
+        query.0.clear();
+        query.0.reserve(end - frame.next);
+        query.0.extend(lore_storage::defragment::fragment_addresses(
+            &references[frame.next..end],
+            frame.context,
+        ));
+        frame.next = end;
+        if end == entries {
+            frames.pop();
+        }
+        if !query.0.is_empty() {
+            return Some(query);
+        }
+    }
+    buffers.push(query);
+    None
+}
+
+/// A fragment as a [`collect_new_addresses`] walk describes it ([`describe_collected`]).
+struct CollectedDescription {
+    /// Whether the collection keeps the fragment.
+    new: bool,
+    /// Whether the fragment is a fragment list.
+    list: bool,
+    /// Whether the store describes the fragment.
+    held: bool,
+}
+
+/// How `collection` takes the fragment at `address`, or `None` where a cancellation stopped a
+/// lookup. A failure of the local store, or of the remote that [`Collection::Recovery`] asks
+/// ([`remote_lists_fragments`]), other than absence fails, since a list taken for a leaf would
+/// leave its entries unwalked.
+///
+/// Not an `async fn`, which would hold a second copy of its arguments.
+#[allow(clippy::manual_async_fn)]
+fn describe_collected<'a>(
+    repository: &'a Arc<RepositoryContext>,
+    address: Address,
+    collection: Collection,
+    tracker: &'a StoreRequestTracker,
+) -> impl Future<Output = Result<Option<CollectedDescription>, StateError>> + 'a {
+    async move {
+        let described = {
+            let Ok(_request) = tracker.track_lookup().await else {
+                return Ok(None);
+            };
+            repository
+                .immutable_store()
+                .get_metadata(repository.id, address)
+                .await
+        };
+        let described = match described {
+            Ok(described) => Some(described).filter(|d| d.match_made != StoreMatch::MatchNone),
+            Err(err) if err.is_absent() => None,
+            Err(err) => return Err(err).forward_any("describing a fragment to collect"),
+        };
+        if let Some(described) = described {
+            return Ok(Some(CollectedDescription {
+                new: collection == Collection::All
+                    || described.match_made != StoreMatch::MatchFull
+                    || (described.fragment.flags & FragmentFlags::PayloadStoredDurable) == 0,
+                list: described.fragment.flags & FragmentFlags::PayloadFragmented != 0,
+                held: true,
+            }));
+        }
+        let remote_lists = if collection == Collection::Recovery {
+            remote_lists_fragments(repository, address, tracker)
+                .await
+                .forward::<StateError>(
+                    "asking the remote whether a fragment to collect is a list",
+                )?
+        } else {
+            Some(false)
+        };
+        let Some(list) = remote_lists else {
+            return Ok(None);
+        };
+        Ok(Some(CollectedDescription {
+            new: true,
+            list,
+            held: false,
+        }))
+    }
+}
+
+/// The descriptions of the fragments of `entries` for a
+/// [`collect_new_addresses`] walk ([`describe_collected`]), all in flight together and each
+/// awaited, whichever fails.
+///
+/// Not an `async fn`, which would hold a second copy of its arguments.
+#[allow(clippy::manual_async_fn)]
+fn describe_collected_batch(
+    repository: Arc<RepositoryContext>,
+    entries: Vec<CollectEntry>,
+    collection: Collection,
+    tracker: Arc<StoreRequestTracker>,
+) -> impl Future<Output = Collected> {
+    async move {
+        let descriptions = futures::future::join_all(
+            entries
+                .iter()
+                .map(|entry| describe_collected(&repository, entry.address, collection, &tracker)),
+        )
+        .await;
+        Collected::Described(entries, descriptions)
+    }
+}
+
+/// Loads the fragment list `entry` names for a [`collect_new_addresses`] walk, checks it as a read
+/// checks it ([`lore_storage::defragment::checked_list`], and
+/// [`lore_storage::defragment::sublist_coverage`] against the window of the entry naming it), and
+/// tells whether its entries are
+/// leaves, as a read takes them, with the description of its first entry that tells it, which the
+/// walk takes for that entry. A list whose first entry the store lacks, as a push stopped part way
+/// leaves it, is taken for a list of fragment lists, each entry then described alone.
+/// `None` where a cancellation stopped a lookup.
+///
+/// Not an `async fn`, which would hold a second copy of its arguments.
+#[allow(clippy::manual_async_fn)]
+fn load_collected_list(
+    repository: Arc<RepositoryContext>,
+    entry: CollectEntry,
+    collection: Collection,
+    tracker: Arc<StoreRequestTracker>,
+) -> impl Future<Output = Result<Option<CollectedList>, StateError>> {
+    let CollectEntry {
+        address,
+        depth,
+        named_by,
+    } = entry;
+    async move {
+        let (fragment, payload) = {
+            let Ok(_request) = tracker.track_lookup().await else {
+                return Ok(None);
+            };
+            immutable::load_raw(
+                repository.clone(),
+                address,
+                immutable::read_options_from_repository(&repository),
+            )
+            .await
+            .forward_any::<StateError>("loading a fragment list to collect")?
+        };
+        let checked = lore_storage::defragment::checked_list(&fragment, payload)
+            .forward_any_with::<StateError, _>(|| {
+                format!("checking the fragment list {address} to collect")
+            })?;
+        if let Some(window) = named_by.window() {
+            lore_storage::defragment::sublist_coverage(
+                &FragmentReference {
+                    hash: address.hash,
+                    offset_content: window.start,
+                },
+                checked.list.as_type_slice::<FragmentReference>(),
+                fragment.size_content as usize,
+                window,
+            )
+            .forward_any_with::<StateError, _>(|| {
+                format!("checking the fragment list {address} to collect")
+            })?;
+        }
+        let first = if checked.holes {
+            None
+        } else {
+            let first = Address {
+                context: address.context,
+                hash: checked.first.hash,
+            };
+            match describe_collected(&repository, first, collection, &tracker).await? {
+                None => return Ok(None),
+                first => first,
+            }
+        };
+        let leaves = first.as_ref().is_none_or(|first| first.held && !first.list);
+        if leaves && !checked.holes {
+            checked
+                .check_leaves()
+                .forward_any::<StateError>("checking a fragment list to collect")?;
+        }
+        Ok(Some(CollectedList {
+            address,
+            covers: checked.first.offset_content..checked.level_end,
+            list: checked.list,
+            depth,
+            leaves,
+            first,
+        }))
+    }
+}
+
+/// The buffers of one query of a [`collect_new_addresses`] walk, its addresses kept to the leaves
+/// the store holds no durable full match for, asked for with
+/// [`ImmutableStore::query`](lore_storage::ImmutableStore::query), or `None` where the call was
+/// cancelled before the query.
+///
+/// Not an `async fn`, which would hold a second copy of its arguments.
+#[allow(clippy::manual_async_fn)]
+fn query_collected_leaves(
+    repository: Arc<RepositoryContext>,
+    (mut leaves, mut answers): LeafQuery,
+    tracker: Arc<StoreRequestTracker>,
+) -> impl Future<Output = Result<Option<LeafQuery>, StateError>> {
+    async move {
+        let Ok(_request) = tracker.track_lookup().await else {
+            return Ok(None);
+        };
+        answers.clear();
+        answers.resize(leaves.len(), StoreMatchResult::default());
+        repository
+            .immutable_store_ref()
+            .clone()
+            .query(repository.id, &leaves, &mut answers)
+            .await
+            .forward_any::<StateError>("asking for the leaves of a fragment list to collect")?;
+        let mut answered = answers.iter();
+        leaves.retain(|_| {
+            answered.next().is_some_and(|answer| {
+                answer.match_made != StoreMatch::MatchFull || !answer.stored_durable
+            })
+        });
+        Ok(Some((leaves, answers)))
+    }
+}
+
+/// Whether the remote holds `address` as a list of fragments: `false` without a remote or where
+/// the remote answers that it lacks `address`, and `None` where the call is cancelled. Any other
+/// failure of the remote, one that cannot be reached or refuses the read among them, is returned.
+/// A remote that holds it has it recorded in the local store as the metadata read records it
+/// ([`lore_storage::read::fetch_metadata`]). The remote read counts as a fragment lookup of
+/// `tracker`, and waits for its turn under the tracker's lookup limit.
 ///
 /// Not an `async fn`, which would hold a second copy of its arguments.
 #[lore_macro::test_pub]
@@ -13661,16 +15413,15 @@ fn remote_lists_fragments<'a>(
     repository: &'a Arc<RepositoryContext>,
     address: Address,
     tracker: &'a StoreRequestTracker,
-) -> impl Future<Output = bool> + 'a {
+) -> impl Future<Output = Result<Option<bool>, lore_storage::StorageError>> + 'a {
     async move {
         let Some(session) = immutable::resolve_session(repository) else {
-            return false;
+            return Ok(Some(false));
         };
-        // A cancelled call's answer is never used, so it reads nothing from the remote.
         let Ok(_request) = tracker.track_lookup().await else {
-            return false;
+            return Ok(None);
         };
-        lore_storage::read::fetch_metadata(
+        match lore_storage::read::fetch_metadata(
             repository.immutable_store_ref(),
             &repository.id,
             &address,
@@ -13678,19 +15429,13 @@ fn remote_lists_fragments<'a>(
             &session,
         )
         .await
-        .is_ok_and(|fragment| fragment.flags & FragmentFlags::PayloadFragmented != 0)
+        {
+            Ok(fragment) => Ok(Some(fragment.flags & FragmentFlags::PayloadFragmented != 0)),
+            Err(err) if err.is_cancelled() => Ok(None),
+            Err(err) if err.is_address_not_found() => Ok(Some(false)),
+            Err(err) => Err(err),
+        }
     }
-}
-
-fn collect_new_addresses_recurse(
-    repository: Arc<RepositoryContext>,
-    addresses: &[Address],
-    collection: Collection,
-    tracker: Arc<StoreRequestTracker>,
-) -> Pin<Box<dyn Future<Output = Result<Vec<Address>, StateError>> + Send + '_>> {
-    Box::pin(collect_new_addresses(
-        repository, addresses, collection, tracker,
-    ))
 }
 
 /// Applies the changes of a 3-way diff to `target_state`, the tree of the revision they merge onto,
@@ -13705,6 +15450,8 @@ fn collect_new_addresses_recurse(
 /// Preconditions:
 /// - The changes must be conflict-free (no entries with `Flags::Conflict`)
 /// - All fragment data referenced by the changes must already exist in the immutable store
+/// - Every change must belong to `repository` ([`NodeChange::belongs_to`]), or the apply fails as
+///   an internal error
 #[lore_macro::test_pub]
 pub(crate) async fn apply_tree_changes(
     repository: Arc<RepositoryContext>,
@@ -13712,6 +15459,15 @@ pub(crate) async fn apply_tree_changes(
     source: &Arc<State>,
     changes: &mut [NodeChange],
 ) -> Result<(), StateError> {
+    if let Some(change) = changes
+        .iter()
+        .find(|change| !change.belongs_to(repository.id))
+    {
+        return Err(StateError::internal(format!(
+            "the merged change at {} lies below a link",
+            change.path()
+        )));
+    }
     crate::change::sort_by_path(changes);
 
     for change in changes
@@ -13858,6 +15614,8 @@ impl HierarchyLevel {
                 Box::pin(state.collect_children_unsorted(repository.clone(), node, true, false))
                     .await?
             };
+            #[cfg(all(feature = "test-util", not(feature = "bench")))]
+            diff::test_util::listed(state, node, None).await;
             LevelChildren::Collected(CollectedChildren {
                 node,
                 children: collected.children.into_iter(),
@@ -13907,6 +15665,8 @@ impl CollectedChildren {
             else {
                 return Ok(None);
             };
+            #[cfg(all(feature = "test-util", not(feature = "bench")))]
+            diff::test_util::listed(&side.mapping.state, self.node, Some(child)).await;
             let index = NodeBlock::index(child);
             let block = match self.block.take() {
                 Some((held, block)) if held == index => block,
@@ -14103,7 +15863,7 @@ async fn walk_hierarchy(
             .child_tracked_reason(
                 level.states,
                 &path,
-                child_node.is_directory(),
+                child_node.is_directory_or_link(),
                 filter_mode.at_staged(child_node.is_staged()),
                 async || {
                     side.mapping
@@ -14360,7 +16120,7 @@ pub mod test_util {
         }
 
         /// Whether node block `index` is noted for the next sweep ([`StateRuntime::unswept`]),
-        /// which scans a noted block in memory whose flag is set (C15). For tests.
+        /// which scans a noted block in memory whose flag is set. For tests.
         pub fn block_noted_unswept(&self, index: usize) -> bool {
             super::block_bit(&self.runtime_read().unswept, index)
         }

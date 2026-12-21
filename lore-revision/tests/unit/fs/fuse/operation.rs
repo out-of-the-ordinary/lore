@@ -54,6 +54,7 @@ use lore_revision::lore::RepositoryId;
 use lore_revision::node::Node;
 use lore_revision::node::NodeExtFlags;
 use lore_revision::node::NodeFlags;
+use lore_revision::node::NodeID;
 use lore_revision::node::ROOT_NODE;
 use lore_revision::repository::RepositoryContext;
 use lore_revision::repository::RepositoryWriteToken;
@@ -1420,7 +1421,7 @@ impl Working {
         intent: FilesystemDiffIntent,
     ) -> (Vec<NodeChange>, FilesystemDiffStats) {
         let diff = FilesystemDiffContext {
-            operation: operation.clone(),
+            operation: operation.read_operation().clone(),
             from,
             current: self.mapping(&self.current, at).await,
             filesystem_path: path(at),
@@ -3350,133 +3351,156 @@ impl Working {
     }
 }
 
-/// Saves `dir/target.txt` of `w` through a temporary until `stop` is set, as editors save.
-fn save_through_temporaries(
-    w: &Arc<Working>,
-    dir: u64,
-    stop: &Arc<std::sync::atomic::AtomicBool>,
-) -> tokio::task::JoinHandle<u64> {
-    let (w, stop) = (w.clone(), stop.clone());
-    tokio::spawn(
-        LORE_CONTEXT.scope(fuse_fixture::setup_test_execution(), async move {
-            let mut saves = 0u64;
-            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
-                let tmp = format!("tmp{}", saves % 4);
+/// Runs `diff` for each of `rounds` rounds, with a save of `dir/target.txt` of `w` through a
+/// temporary landing under the walk of `dir/`: whole, or with its temporary already written and
+/// listed and only the rename landing. It lands once the walk has listed `dir/`, before the walk
+/// reads the listed `target.txt`, or before it reads the listed temporary. The four temporaries
+/// rotate, so the walk reads the listed temporary both before and after `target.txt`. Panics if a
+/// round's diff never reaches the point its save waits for.
+async fn saves_under_the_walk(w: &Arc<Working>, rounds: usize, mut diff: impl AsyncFnMut(usize)) {
+    let dir = lookup_ino(&w.fs, ROOT_INO, "dir").await.expect("dir");
+    // A walk enters only a directory holding a change.
+    write_new(&w.fs, dir, "tmp0", b"saved").await;
+    rename(&w.fs, dir, "tmp0", dir, "target.txt").await;
+    let served = w.fs.served();
+    let dir_node = served_node(w, "dir").await;
+    /// A save the walk is yet to meet, landing before the walk reads the listed child `before`, or
+    /// once `dir/` is listed where `None`.
+    struct PendingSave {
+        before: Option<NodeID>,
+        temporary: String,
+        write_temporary: bool,
+    }
+    let pending = Arc::new(Mutex::new(None::<PendingSave>));
+    let _hook = lore_revision::state::diff::test_util::set_listed_hook(&served.state, {
+        let (w, pending) = (w.clone(), pending.clone());
+        Arc::new(
+            move |listed, child| -> lore_revision::BoxFuture<'static, ()> {
+                let save = if listed == dir_node {
+                    let mut pending = pending.lock().expect("pending");
+                    match pending.as_ref() {
+                        Some(save) if save.before == child => pending.take(),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                let Some(save) = save else {
+                    return Box::pin(std::future::ready(()));
+                };
+                let w = w.clone();
+                Box::pin(
+                    LORE_CONTEXT.scope(fuse_fixture::setup_test_execution(), async move {
+                        if save.write_temporary {
+                            write_new(&w.fs, dir, &save.temporary, b"saved").await;
+                        }
+                        rename(&w.fs, dir, &save.temporary, dir, "target.txt").await;
+                    }),
+                )
+            },
+        )
+    });
+    in_context(async {
+        for at in 0..rounds {
+            let tmp = format!("tmp{}", (at / 2) % 4);
+            let listed_tmp = at % 2 == 1;
+            if listed_tmp {
                 write_new(&w.fs, dir, &tmp, b"saved").await;
-                rename(&w.fs, dir, &tmp, dir, "target.txt").await;
-                saves += 1;
             }
-            saves
-        }),
-    )
+            let before = match (at / 2) % if listed_tmp { 3 } else { 2 } {
+                0 => None,
+                1 => Some(served_node(w, "dir/target.txt").await),
+                _ => Some(served_node(w, &format!("dir/{tmp}")).await),
+            };
+            *pending.lock().expect("pending") = Some(PendingSave {
+                before,
+                temporary: tmp,
+                write_temporary: !listed_tmp,
+            });
+            diff(at).await;
+            assert!(
+                pending.lock().expect("pending").is_none(),
+                "round {at}: the walk never reached the point its save waited for"
+            );
+        }
+    })
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_marking_diff_raced_by_saves_through_a_temporary_never_duplicates_or_deletes_the_file() {
-    const WINDOWS: usize = 20;
-    const MAX_ROUNDS: usize = 2000;
+    const ROUNDS: usize = 60;
     let owned = saved_directory();
     let files: Vec<(&str, &[u8])> = owned
         .iter()
         .map(|(path, bytes)| (path.as_str(), bytes.as_slice()))
         .collect();
     let w = Arc::new(Box::pin(working(&files)).await);
-    let dir = lookup_ino(&w.fs, ROOT_INO, "dir").await.expect("dir");
-    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let saver = save_through_temporaries(&w, dir, &stop);
     let mut failures = Vec::new();
-    let (mut windows, mut rounds) = (0, 0);
-    in_context(async {
-        while windows < WINDOWS && rounds < MAX_ROUNDS {
-            let from = State::deserialize(w.repository.clone(), w.current.revision())
+    saves_under_the_walk(&w, ROUNDS, async |at| {
+        let from = State::deserialize(w.repository.clone(), w.current.revision())
+            .await
+            .expect("the revision loads");
+        let (changes, raced) = w.raced_diff(&from, FilesystemDiffIntent::MarkDirty).await;
+        if !raced {
+            failures.push((at, "not raced"));
+        }
+        if changes.iter().any(|change| {
+            change.path().as_str() == "dir/target.txt" && change.action == FileAction::Delete
+        }) {
+            failures.push((at, "reported deleted"));
+        }
+        if matches!(
+            staged_state::dirty_actions(&w.repository, &from)
                 .await
-                .expect("the revision loads");
-            let (changes, raced) = w.raced_diff(&from, FilesystemDiffIntent::MarkDirty).await;
-            rounds += 1;
-            if !raced {
-                continue;
-            }
-            windows += 1;
-            if changes.iter().any(|change| {
-                change.path().as_str() == "dir/target.txt" && change.action == FileAction::Delete
-            }) {
-                failures.push((rounds, "reported deleted"));
-            }
-            if matches!(
-                staged_state::dirty_actions(&w.repository, &from)
-                    .await
-                    .get("dir/target.txt"),
-                Some((Action::Delete, _))
-            ) {
-                failures.push((rounds, "marked deleted"));
-            }
-            if children_named(&w.repository, &from, "dir", "target.txt").await != 1 {
-                failures.push((rounds, "duplicated"));
-            }
+                .get("dir/target.txt"),
+            Some((Action::Delete, _))
+        ) {
+            failures.push((at, "marked deleted"));
+        }
+        if children_named(&w.repository, &from, "dir", "target.txt").await != 1 {
+            failures.push((at, "duplicated"));
         }
     })
     .await;
-    stop.store(true, std::sync::atomic::Ordering::Relaxed);
-    saver.await.expect("the saver");
-    assert!(
-        windows >= WINDOWS,
-        "a save landed under the walk in only {windows} of {rounds} rounds"
-    );
-    eprintln!("{windows} windows in {rounds} rounds");
     assert!(failures.is_empty(), "{failures:?}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn report_diffs_raced_by_saves_through_a_temporary_name_only_paths_the_mount_serves() {
-    const WINDOWS: usize = 20;
-    const MAX_ROUNDS: usize = 2000;
+    const ROUNDS: usize = 60;
     let owned = saved_directory();
     let files: Vec<(&str, &[u8])> = owned
         .iter()
         .map(|(path, bytes)| (path.as_str(), bytes.as_slice()))
         .collect();
     let w = Arc::new(Box::pin(working(&files)).await);
-    let dir = lookup_ino(&w.fs, ROOT_INO, "dir").await.expect("dir");
-    let served: std::collections::BTreeSet<String> = owned
+    let served_paths: std::collections::BTreeSet<String> = owned
         .iter()
         .map(|(path, _)| path.clone())
         .chain((0..4).map(|i| format!("dir/tmp{i}")))
         .collect();
-    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let saver = save_through_temporaries(&w, dir, &stop);
     let mut failures = Vec::new();
-    let (mut windows, mut rounds) = (0, 0);
-    in_context(async {
-        while windows < WINDOWS && rounds < MAX_ROUNDS {
-            let (changes, raced) = w.raced_diff(&w.current, FilesystemDiffIntent::Report).await;
-            rounds += 1;
-            if !raced {
-                continue;
+    saves_under_the_walk(&w, ROUNDS, async |at| {
+        let (changes, raced) = w.raced_diff(&w.current, FilesystemDiffIntent::Report).await;
+        if !raced {
+            failures.push((at, String::new(), "not raced"));
+        }
+        let mut paths = std::collections::BTreeSet::new();
+        for change in &changes {
+            let path = change.path().to_string();
+            if !served_paths.contains(&path) {
+                failures.push((at, path.clone(), "never served"));
             }
-            windows += 1;
-            let mut paths = std::collections::BTreeSet::new();
-            for change in &changes {
-                let path = change.path().to_string();
-                if !served.contains(&path) {
-                    failures.push((rounds, path.clone(), "never served"));
-                }
-                if path == "dir/target.txt" && change.action == FileAction::Delete {
-                    failures.push((rounds, path.clone(), "reported deleted"));
-                }
-                if !paths.insert(path.clone()) {
-                    failures.push((rounds, path, "reported twice"));
-                }
+            if path == "dir/target.txt" && change.action == FileAction::Delete {
+                failures.push((at, path.clone(), "reported deleted"));
+            }
+            if !paths.insert(path.clone()) {
+                failures.push((at, path, "reported twice"));
             }
         }
     })
     .await;
-    stop.store(true, std::sync::atomic::Ordering::Relaxed);
-    saver.await.expect("the saver");
-    assert!(
-        windows >= WINDOWS,
-        "a save landed under the walk in only {windows} of {rounds} rounds"
-    );
-    eprintln!("{windows} windows in {rounds} rounds");
     assert!(failures.is_empty(), "{failures:?}");
 }
 
@@ -3932,32 +3956,122 @@ async fn a_read_only_mount_measures_a_local_content_record_as_absent() {
     .await;
 }
 
-/// The pairs of names each a task of its own renames one over the other in `out/`, so a diff's
-/// walk of `out/` meets a rename often enough.
+/// The pairs of names each a task of its own renames one over the other in `out/`, so renames also
+/// land under a diff's walk of `out/` where no test point holds it.
 const RENAME_PAIRS: usize = 4;
 
-/// `out/`, created through `w`'s provider with 60 files and `a0` to `a3`.
+/// The pair of names in `out/` after those of [`RENAME_PAIRS`], which a test renames one over the
+/// other itself, between a walk's reads of the two ([`rename_between_reads`]).
+const STEPPED_PAIR: usize = RENAME_PAIRS;
+
+/// What a held walk's hook runs before the walk reads the collected child it is given, if anything.
+type BeforeRead =
+    Box<dyn Fn(NodeID) -> Option<lore_revision::BoxFuture<'static, ()>> + Send + Sync>;
+
+/// The node at `path` in `w`'s filesystem State.
+async fn served_node(w: &Working, path: &str) -> NodeID {
+    let served = w.fs.served();
+    served
+        .state
+        .find_node_link(served.repository.clone(), path)
+        .await
+        .unwrap_or_else(|error| panic!("{path}: {error}"))
+        .node
+}
+
+/// While it lives, holds the walks of a directory of a filesystem State until the tasks racing
+/// them have landed operations under them ([`Self::new`]), and adds up how long it held them.
+struct HeldWalks {
+    _hook: lore_revision::state::diff::test_util::ListedHookGuard,
+    /// How long walks were held, in nanoseconds.
+    held: Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl HeldWalks {
+    /// Holds each walk of `w`'s filesystem State that lists or collects the directory at `dir`,
+    /// once it has listed or collected it, until the `tasks` racing the walk have counted
+    /// `tasks + 1` operations on `landed` since. Each racing task counts one operation in each of
+    /// its rounds, and a round moves or removes every child of `dir` under the names the task works
+    /// on before it counts. So one task has counted two by then, and has moved or removed every
+    /// child the walk collected under its names: the diff meets a child moved under its walk,
+    /// unless its collection, which those tasks race too, missed every child under that task's
+    /// names. Before the walk reads each collected child, runs what `before_read` gives for it.
+    async fn new(
+        w: &Working,
+        dir: &str,
+        landed: tokio::sync::watch::Receiver<u64>,
+        tasks: u64,
+        before_read: BeforeRead,
+    ) -> Self {
+        let dir = served_node(w, dir).await;
+        let held = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let hook = lore_revision::state::diff::test_util::set_listed_hook(&w.fs.served().state, {
+            let held = held.clone();
+            Arc::new(
+                move |listed, child| -> lore_revision::BoxFuture<'static, ()> {
+                    if listed != dir {
+                        return Box::pin(std::future::ready(()));
+                    }
+                    if let Some(child) = child {
+                        return before_read(child)
+                            .unwrap_or_else(|| Box::pin(std::future::ready(())));
+                    }
+                    let (mut landed, held) = (landed.clone(), held.clone());
+                    Box::pin(async move {
+                        let begun = std::time::Instant::now();
+                        let target = *landed.borrow_and_update() + tasks + 1;
+                        tokio::time::timeout(
+                            HELD_DIFF_LIMIT / 2,
+                            landed.wait_for(|count| *count >= target),
+                        )
+                        .await
+                        .expect("the racing tasks land under the walk in time")
+                        .expect("the racing tasks run");
+                        held.fetch_add(
+                            u64::try_from(begun.elapsed().as_nanos()).expect("nanoseconds"),
+                            Ordering::Relaxed,
+                        );
+                    })
+                },
+            )
+        });
+        Self { _hook: hook, held }
+    }
+
+    /// How long walks were held so far.
+    fn held(&self) -> Duration {
+        Duration::from_nanos(self.held.load(Ordering::Relaxed))
+    }
+}
+
+/// The longest a diff under [`HeldWalks`] may take: a walk that collected its directory again at
+/// each child it found moved would be held again each time, without end. A hold waits at most
+/// half of it.
+const HELD_DIFF_LIMIT: Duration = Duration::from_secs(60);
+
+/// `out/`, created through `w`'s provider with 60 files and `a0` to `a4`.
 async fn created_directory(w: &Working) -> u64 {
     let out = mkdir(&w.fs, ROOT_INO, "out").await;
     for i in 0..60 {
         write_new(&w.fs, out, &format!("o{i:04}.o"), b"object").await;
     }
-    for pair in 0..RENAME_PAIRS {
+    for pair in 0..=STEPPED_PAIR {
         write_new(&w.fs, out, &format!("a{pair}"), b"a").await;
     }
     out
 }
 
 /// Renames the older `out/a<pair>` over a newer `out/b<pair>` of `w` again and again until `stop`
-/// is set: each round unlinks `b<pair>`, creates it, renames `a<pair>` over it and creates
-/// `a<pair>`.
+/// is set: each round unlinks `b<pair>`, creates it, renames `a<pair>` over it, counting the
+/// rename on `renamed`, and creates `a<pair>`.
 fn rename_older_over_newer(
     w: &Arc<Working>,
     out: u64,
     pair: usize,
     stop: &Arc<std::sync::atomic::AtomicBool>,
+    renamed: &tokio::sync::watch::Sender<u64>,
 ) -> tokio::task::JoinHandle<u64> {
-    let (w, stop) = (w.clone(), stop.clone());
+    let (w, stop, renamed) = (w.clone(), stop.clone(), renamed.clone());
     let (a, b) = (format!("a{pair}"), format!("b{pair}"));
     tokio::spawn(
         LORE_CONTEXT.scope(fuse_fixture::setup_test_execution(), async move {
@@ -3970,6 +4084,7 @@ fn rename_older_over_newer(
                 }
                 write_new(&w.fs, out, &b, b"b").await;
                 rename(&w.fs, out, &a, out, &b).await;
+                renamed.send_modify(|count| *count += 1);
                 write_new(&w.fs, out, &a, b"a").await;
                 rounds += 1;
                 tokio::task::yield_now().await;
@@ -3979,15 +4094,81 @@ fn rename_older_over_newer(
     )
 }
 
-/// One renamer per pair of names in `out/`.
+/// One renamer per pair of names in `out/`, and the count of the renames they made.
 fn rename_every_pair(
     w: &Arc<Working>,
     out: u64,
     stop: &Arc<std::sync::atomic::AtomicBool>,
-) -> Vec<tokio::task::JoinHandle<u64>> {
-    (0..RENAME_PAIRS)
-        .map(|pair| rename_older_over_newer(w, out, pair, stop))
-        .collect()
+) -> (
+    Vec<tokio::task::JoinHandle<u64>>,
+    tokio::sync::watch::Receiver<u64>,
+) {
+    let (renamed, renames) = tokio::sync::watch::channel(0);
+    let renamers = (0..RENAME_PAIRS)
+        .map(|pair| rename_older_over_newer(w, out, pair, stop, &renamed))
+        .collect();
+    (renamers, renames)
+}
+
+/// The nodes of the stepped pair's older `a` and newer `b` in `out/`, as a round's walk collects
+/// them, and whether the walk has read one of them.
+struct SteppedPair {
+    older: NodeID,
+    newer: NodeID,
+    read_one: bool,
+}
+
+/// Steps `out/`'s stepped pair of `w` as a renamer's round does, up to where the newer `b` stands
+/// beside the older `a`: unlinks the `b` of the round before, if any, and creates `b`. Arms
+/// `pending` with the two.
+async fn create_newer_b(w: &Working, out: u64, round: usize, pending: &Mutex<Option<SteppedPair>>) {
+    let b = format!("b{STEPPED_PAIR}");
+    if round > 0 {
+        w.fs.unlink(&req(), out, b.as_bytes())
+            .await
+            .expect("unlink b");
+    }
+    write_new(&w.fs, out, &b, b"b").await;
+    let older = served_node(w, &format!("out/a{STEPPED_PAIR}")).await;
+    let newer = served_node(w, &format!("out/{b}")).await;
+    *pending.lock().expect("pending") = Some(SteppedPair {
+        older,
+        newer,
+        read_one: false,
+    });
+}
+
+/// Renames the stepped pair's older `a` over its newer `b` in `out/` of `w`, and creates `a`
+/// again, once a walk has read one of the two `pending` nodes and before it reads the other. So
+/// the walk reads `b` before the rename and the renamed `a` after it, or `a` before and the
+/// replaced `b` after, whichever order it reads them in.
+fn rename_between_reads(
+    w: &Arc<Working>,
+    out: u64,
+    pending: &Arc<Mutex<Option<SteppedPair>>>,
+) -> BeforeRead {
+    let (w, pending) = (w.clone(), pending.clone());
+    Box::new(move |child| {
+        let mut slot = pending.lock().expect("pending");
+        let stepped = slot.as_mut()?;
+        if child != stepped.older && child != stepped.newer {
+            return None;
+        }
+        if !stepped.read_one {
+            stepped.read_one = true;
+            return None;
+        }
+        *slot = None;
+        let w = w.clone();
+        Some(Box::pin(LORE_CONTEXT.scope(
+            fuse_fixture::setup_test_execution(),
+            async move {
+                let (a, b) = (format!("a{STEPPED_PAIR}"), format!("b{STEPPED_PAIR}"));
+                rename(&w.fs, out, &a, out, &b).await;
+                write_new(&w.fs, out, &a, b"a").await;
+            },
+        )))
+    })
 }
 
 /// Every path `changes` reports more than once.
@@ -4000,93 +4181,133 @@ fn reported_twice(changes: &[NodeChange]) -> Vec<String> {
         .collect()
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
-async fn a_marking_diff_of_a_new_directory_raced_by_renames_over_newer_files_leaves_no_duplicate() {
-    const WINDOWS: usize = 50;
-    const MAX_ROUNDS: usize = 8000;
-    let w = Arc::new(working(FIXTURE).await);
-    let out = created_directory(&w).await;
-    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let renamers = rename_every_pair(&w, out, &stop);
+/// Runs `diff` in each of 50 rounds over `out/` of `w`, as [`created_directory`] made it, with a
+/// renamer per pair of names in it running throughout ([`rename_every_pair`]). Each round creates
+/// the newer `b4` beside the older `a4`, and its walk of `out/` renames `a4` over `b4` between its
+/// reads of the two ([`rename_between_reads`]) and is held until the other renames have landed
+/// under it ([`HeldWalks`]): every round meets renames before and between the walk's reads. `diff`
+/// answers whether its diff met a rename and, if so, what it found wrong, if anything. Panics with
+/// what the rounds found wrong, or if a round met no rename.
+async fn renames_under_the_walk(
+    w: &Arc<Working>,
+    out: u64,
+    mut diff: impl AsyncFnMut() -> (bool, Option<String>),
+) {
+    const ROUNDS: usize = 50;
+    let stop = Arc::new(AtomicBool::new(false));
+    let (renamers, renames) = rename_every_pair(w, out, &stop);
+    let pending = Arc::new(Mutex::new(None));
+    let before_read = rename_between_reads(w, out, &pending);
+    let _held = HeldWalks::new(w, "out", renames, RENAME_PAIRS as u64, before_read).await;
     let mut failures = Vec::new();
     let (mut windows, mut rounds) = (0, 0);
     in_context(async {
-        while windows < WINDOWS && rounds < MAX_ROUNDS && failures.len() <= 4 {
-            let from = State::deserialize(w.repository.clone(), w.current.revision())
+        while rounds < ROUNDS && failures.len() <= 4 {
+            create_newer_b(w, out, rounds, &pending).await;
+            let (raced, failure) = tokio::time::timeout(HELD_DIFF_LIMIT, diff())
                 .await
-                .expect("the revision loads");
-            let (changes, raced) = w.raced_diff(&from, FilesystemDiffIntent::MarkDirty).await;
+                .expect("a held diff ends");
+            assert!(
+                pending.lock().expect("pending").is_none(),
+                "the walk of round {rounds} read both of the stepped pair"
+            );
             rounds += 1;
-            if !raced {
-                continue;
-            }
-            windows += 1;
-            for pair in 0..RENAME_PAIRS {
-                for name in [format!("a{pair}"), format!("b{pair}")] {
-                    if children_named(&w.repository, &from, "out", &name).await > 1 {
-                        failures.push((rounds, name, reported_twice(&changes)));
-                    }
-                }
-            }
+            windows += usize::from(raced);
+            failures.extend(failure.map(|failure| (rounds, failure)));
         }
     })
     .await;
-    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    stop.store(true, Ordering::Relaxed);
     for renamer in renamers {
         renamer.await.expect("a renamer");
     }
     assert!(
-        windows >= WINDOWS || !failures.is_empty(),
+        windows == ROUNDS || !failures.is_empty(),
         "a rename landed under the walk in only {windows} of {rounds} rounds"
     );
     eprintln!("{windows} windows in {rounds} rounds");
     assert!(failures.is_empty(), "{failures:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_marking_diff_of_a_new_directory_raced_by_renames_over_newer_files_leaves_no_duplicate() {
+    let w = Arc::new(working(FIXTURE).await);
+    let out = created_directory(&w).await;
+    renames_under_the_walk(&w, out, async || {
+        let from = State::deserialize(w.repository.clone(), w.current.revision())
+            .await
+            .expect("the revision loads");
+        let (changes, raced) = w.raced_diff(&from, FilesystemDiffIntent::MarkDirty).await;
+        if !raced {
+            return (false, None);
+        }
+        let mut twice = Vec::new();
+        for pair in 0..=STEPPED_PAIR {
+            for name in [format!("a{pair}"), format!("b{pair}")] {
+                if children_named(&w.repository, &from, "out", &name).await > 1 {
+                    twice.push(name);
+                }
+            }
+        }
+        let failure = (!twice.is_empty())
+            .then(|| format!("{twice:?} twice, reported {:?}", reported_twice(&changes)));
+        (true, failure)
+    })
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn a_report_diff_of_a_new_directory_raced_by_renames_over_newer_files_reports_each_path_once()
 {
-    const WINDOWS: usize = 50;
-    const MAX_ROUNDS: usize = 8000;
     let w = Arc::new(working(FIXTURE).await);
     let out = created_directory(&w).await;
-    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let renamers = rename_every_pair(&w, out, &stop);
-    let mut failures = Vec::new();
-    let (mut windows, mut rounds) = (0, 0);
-    in_context(async {
-        while windows < WINDOWS && rounds < MAX_ROUNDS && failures.len() <= 4 {
-            let (changes, raced) = w.raced_diff(&w.current, FilesystemDiffIntent::Report).await;
-            rounds += 1;
-            if !raced {
-                continue;
-            }
-            windows += 1;
-            let twice = reported_twice(&changes);
-            if !twice.is_empty() {
-                failures.push((rounds, twice));
-            }
-        }
+    renames_under_the_walk(&w, out, async || {
+        let (changes, raced) = w.raced_diff(&w.current, FilesystemDiffIntent::Report).await;
+        let twice = reported_twice(&changes);
+        let failure = (raced && !twice.is_empty()).then(|| format!("{twice:?}"));
+        (raced, failure)
     })
     .await;
-    stop.store(true, std::sync::atomic::Ordering::Relaxed);
-    for renamer in renamers {
-        renamer.await.expect("a renamer");
-    }
-    assert!(
-        windows >= WINDOWS || !failures.is_empty(),
-        "a rename landed under the walk in only {windows} of {rounds} rounds"
-    );
-    eprintln!("{windows} windows in {rounds} rounds");
-    assert!(failures.is_empty(), "{failures:?}");
+}
+
+/// Saves `dir/target.txt` of `w` through a temporary until `stop` is set, as editors save. Returns
+/// the saver and a receiver of its count of saves.
+fn save_through_temporaries(
+    w: &Arc<Working>,
+    dir: u64,
+    stop: &Arc<std::sync::atomic::AtomicBool>,
+) -> (
+    tokio::task::JoinHandle<u64>,
+    tokio::sync::watch::Receiver<u64>,
+) {
+    let (w, stop) = (w.clone(), stop.clone());
+    let (saved, saves) = tokio::sync::watch::channel(0);
+    let saver = tokio::spawn(LORE_CONTEXT.scope(
+        fuse_fixture::setup_test_execution(),
+        async move {
+            let mut saves = 0u64;
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                let tmp = format!("tmp{}", saves % 4);
+                write_new(&w.fs, dir, &tmp, b"saved").await;
+                rename(&w.fs, dir, &tmp, dir, "target.txt").await;
+                saves += 1;
+                saved.send_replace(saves);
+            }
+            saves
+        },
+    ));
+    (saver, saves)
 }
 
 /// The bound leaves room for the load of the tests running beside this one, which has slowed a
 /// diff under saves to 16 times its quiet time, and is still crossed by a diff that redoes work
-/// for each file at every save.
+/// for each file at every save. Every round's walk of `out/` is held until saves have landed under
+/// it ([`HeldWalks`]), so a round is a window unless its collection missed the files the saves
+/// moved, and the time it was held is not counted. The test allows ten times the rounds its windows
+/// need, so a rare collection that missed them does not fail it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_report_diff_of_a_new_directory_under_saves_stays_near_its_quiet_time() {
-    const MAX_ROUNDS: usize = 200;
+    const WINDOWS: usize = 3;
     let w = Arc::new(working(FIXTURE).await);
     let out = mkdir(&w.fs, ROOT_INO, "out").await;
     for i in 0..400 {
@@ -4103,14 +4324,20 @@ async fn a_report_diff_of_a_new_directory_under_saves_stays_near_its_quiet_time(
     })
     .await;
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let saver = save_through_temporaries(&w, out, &stop);
+    let (saver, saves) = save_through_temporaries(&w, out, &stop);
+    let held = HeldWalks::new(&w, "out", saves, 1, Box::new(|_| None)).await;
     let mut churned = std::time::Duration::ZERO;
     let (mut windows, mut rounds) = (0, 0);
     in_context(async {
-        while windows < 3 && rounds < MAX_ROUNDS {
-            let begun = std::time::Instant::now();
-            let (_, raced) = w.raced_diff(&w.current, FilesystemDiffIntent::Report).await;
-            let took = begun.elapsed();
+        while windows < WINDOWS && rounds < 10 * WINDOWS {
+            let (begun, held_before) = (std::time::Instant::now(), held.held());
+            let (_, raced) = tokio::time::timeout(
+                HELD_DIFF_LIMIT,
+                w.raced_diff(&w.current, FilesystemDiffIntent::Report),
+            )
+            .await
+            .expect("a held diff ends");
+            let took = begun.elapsed().saturating_sub(held.held() - held_before);
             rounds += 1;
             if raced {
                 windows += 1;
@@ -4121,9 +4348,9 @@ async fn a_report_diff_of_a_new_directory_under_saves_stays_near_its_quiet_time(
     .await;
     stop.store(true, std::sync::atomic::Ordering::Relaxed);
     saver.await.expect("the saver");
-    assert!(
-        windows > 0,
-        "a save landed under the walk in none of {rounds} rounds"
+    assert_eq!(
+        windows, WINDOWS,
+        "a save landed under the walk in only {windows} of {rounds} rounds"
     );
     eprintln!(
         "{windows} windows in {rounds} rounds; slowest under saves {churned:?}, quiet {quiet:?}"

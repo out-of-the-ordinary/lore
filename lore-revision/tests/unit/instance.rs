@@ -3,6 +3,8 @@
 // Fixtures write external `.lore` configs directly; what these test is how staleness reads them.
 #![allow(clippy::disallowed_methods)]
 
+pub(crate) mod registry_tests;
+
 use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::path::Path;
@@ -24,6 +26,7 @@ use lore_revision::global::external_dir::record::MoveKind;
 use lore_revision::global::external_dir::record::MovePhase;
 use lore_revision::global::external_dir::record::MoveRecord;
 use lore_revision::global::external_dir::resolve::Lookup;
+use lore_revision::global::external_dir::resolve::Unavailable;
 use lore_revision::global::external_dir::resolve::Unknown;
 use lore_revision::global::external_dir::resolve::resolve;
 use lore_revision::global::external_dir::resolve::test_util::lookups_in;
@@ -782,6 +785,47 @@ async fn records_by_branch_groups_instances_and_lists_once() {
                 .await
                 .expect("look up the shared branch");
             assert_eq!(sorted(on_shared), expected[&shared]);
+        })
+        .await;
+}
+
+/// A listing of the registrations that gives up part way fails the list and the lookup by branch
+/// with its error, rather than answering with the instances it listed.
+#[tokio::test]
+async fn a_registration_listing_that_gives_up_fails_the_list_and_the_lookup() {
+    let global = TempDir::new("lore-registrations-give-up-global-");
+    LORE_CONTEXT
+        .scope(execution_in(global.path()), async {
+            let (immutable, mutable, _) = test_store_create().await.expect("make the stores");
+            let repository_id = RepositoryId::from(uuid::Uuid::now_v7());
+            let parent = TempDir::new("lore-registrations-give-up-");
+            let repository =
+                in_memory::repository_in(immutable.clone(), mutable.clone(), repository_id);
+            let path = parent.path().join("listed");
+            write_checkout(&path, repository.instance_id);
+            register_on(
+                &repository,
+                &path,
+                BranchId::from([1; 16]),
+                Hash::from([2; 32]),
+            )
+            .await;
+            let giving_up = HookedStore::giving_up_listing(mutable, KeyType::Instance);
+            let reader = in_memory::repository_in(immutable, giving_up, repository_id);
+
+            let listed = list_instances(&reader).await;
+            let by_branch = records_by_branch(&reader).await;
+
+            assert!(
+                listed
+                    .as_ref()
+                    .is_err_and(InstanceRegistryError::is_slow_down),
+                "{listed:?}"
+            );
+            assert!(
+                by_branch.as_ref().is_err_and(InstanceError::is_slow_down),
+                "{by_branch:?}"
+            );
         })
         .await;
 }
@@ -1757,6 +1801,212 @@ async fn prune_warns_of_a_removed_instance_whose_vfs_it_cannot_read() {
     );
 }
 
+/// The report of a registration that nothing has classified, with no mount manager, as outside
+/// the service. An ordinary instance reports no VFS and not mounted while something is at its
+/// path or the path is empty, and an unknown VFS once nothing is at its path. A virtual instance
+/// reports the VFS its external directory names and an unknown mount state, whatever is at its
+/// path. A registration that names no instance reports an unknown VFS. A registration whose
+/// config can't be read reports an unreadable VFS, and a warning names it. Each registration
+/// that names an instance has its external directory looked up once, and one that names none is
+/// not looked up. While the external root is missing, every registration reports an unreadable
+/// VFS, and one warning counts them all.
+#[tokio::test]
+async fn an_unclassified_registration_reports_its_vfs_from_one_lookup() {
+    use LoreRepositoryInstanceMountState as Mount;
+    use LoreRepositoryInstanceVfs as Vfs;
+
+    let global = TempDir::new("lore-instance-unclassified-global-");
+    let volume = TempDir::new("lore-instance-unclassified-volume-");
+    let parent = TempDir::new("lore-instance-unclassified-");
+    let (unreadable_instance, events) = recorded_in(
+        global.path(),
+        Box::pin(async {
+            let ordinary = InstanceId::generate();
+            let checkout = parent.path().join("checkout");
+            write_checkout(&checkout, ordinary);
+            let emptied = parent.path().join("emptied");
+            std::fs::create_dir(&emptied).expect("make a directory with no checkout");
+            let gone = parent.path().join("gone");
+            let unreadable_instance = InstanceId::generate();
+            let cases = [
+                (
+                    ordinary,
+                    checkout.as_path(),
+                    External::Absent,
+                    (Vfs::None, Mount::NotMounted),
+                ),
+                (
+                    InstanceId::generate(),
+                    emptied.as_path(),
+                    External::Absent,
+                    (Vfs::None, Mount::NotMounted),
+                ),
+                (
+                    InstanceId::generate(),
+                    Path::new(""),
+                    External::Absent,
+                    (Vfs::None, Mount::NotMounted),
+                ),
+                (
+                    InstanceId::generate(),
+                    gone.as_path(),
+                    External::Absent,
+                    (Vfs::Unknown, Mount::Unknown),
+                ),
+                (
+                    InstanceId::generate(),
+                    gone.as_path(),
+                    External::NoConfig,
+                    (Vfs::Unknown, Mount::Unknown),
+                ),
+                (
+                    InstanceId::generate(),
+                    gone.as_path(),
+                    External::Config(SWFS_CONFIG),
+                    (Vfs::Swfs, Mount::Unknown),
+                ),
+                (
+                    InstanceId::generate(),
+                    emptied.as_path(),
+                    External::Config(FUSE_CONFIG),
+                    (Vfs::Fuse, Mount::Unknown),
+                ),
+                (
+                    InstanceId::generate(),
+                    gone.as_path(),
+                    External::Config(FUSE_CONFIG),
+                    (Vfs::Fuse, Mount::Unknown),
+                ),
+                (
+                    unreadable_instance,
+                    checkout.as_path(),
+                    External::Unreadable,
+                    (Vfs::Unreadable, Mount::Unknown),
+                ),
+                (
+                    InstanceId::default(),
+                    checkout.as_path(),
+                    External::Absent,
+                    (Vfs::Unknown, Mount::Unknown),
+                ),
+            ];
+            for &(instance_id, _, external, _) in &cases {
+                make_external(external, instance_id);
+            }
+            let registration = |instance_id, path: &Path| InstanceMetadata {
+                instance_id,
+                path: path.display().to_string(),
+                created: 0,
+            };
+            let data =
+                lore_revision::global::get_global_data_dir().expect("the global data directory");
+
+            let state = resolve().expect("resolve the external root");
+            let sources = vfs_sources(&state);
+            let mut unreadable = UnreadableInRoot::default();
+            for (instance_id, path, external, expected) in cases {
+                let before = lookups_in(&data);
+                let registered = registration(instance_id, path);
+                let report = unclassified_vfs_report(&sources, &mut unreadable, &registered).await;
+                assert_eq!(
+                    path_examined_report(&sources, &registered, report).await,
+                    expected,
+                    "{external:?} at {}",
+                    path.display()
+                );
+                assert_eq!(
+                    lookups_in(&data) - before,
+                    usize::from(!instance_id.is_zero()),
+                    "{external:?} at {}",
+                    path.display()
+                );
+            }
+            unreadable.warn();
+
+            make_unknown(UnknownRoot::MissingRoot, volume.path(), ordinary).await;
+            let state = resolve().expect("resolve the external root");
+            let sources = vfs_sources(&state);
+            let mut unreadable = UnreadableInRoot::default();
+            for path in [checkout.as_path(), gone.as_path()] {
+                let registered = registration(InstanceId::generate(), path);
+                let report = unclassified_vfs_report(&sources, &mut unreadable, &registered).await;
+                assert_eq!(
+                    path_examined_report(&sources, &registered, report).await,
+                    (Vfs::Unreadable, Mount::Unknown),
+                    "a missing external root, at {}",
+                    path.display()
+                );
+            }
+            unreadable.warn();
+            unreadable_instance
+        }),
+    )
+    .await;
+    let warnings = warning_messages(&events);
+    assert_eq!(warnings.len(), 2, "{warnings:?}");
+    assert!(
+        warnings[0].contains(&unreadable_instance.to_string()),
+        "{warnings:?}"
+    );
+}
+
+/// Each reason that applies to the whole external root and makes a registration's VFS
+/// unreadable gets one warning. It counts the registrations that reason affects. This test
+/// resolves the root twice: first for two registrations while the setting names a missing root,
+/// then for one while a move is also on record.
+#[tokio::test]
+async fn registrations_unreadable_for_two_reasons_in_the_root_get_one_warning_for_each() {
+    let global = TempDir::new("lore-instance-root-reasons-global-");
+    let volume = TempDir::new("lore-instance-root-reasons-volume-");
+    let ((), events) = recorded_in(
+        global.path(),
+        Box::pin(async {
+            let registration = || InstanceMetadata {
+                instance_id: InstanceId::generate(),
+                path: String::new(),
+                created: 0,
+            };
+            let mut unreadable = UnreadableInRoot::default();
+            make_unknown(
+                UnknownRoot::MissingRoot,
+                volume.path(),
+                InstanceId::generate(),
+            )
+            .await;
+            let state = resolve().expect("resolve the external root");
+            let sources = vfs_sources(&state);
+            for _ in 0..2 {
+                unclassified_vfs_report(&sources, &mut unreadable, &registration()).await;
+            }
+            make_unknown(
+                UnknownRoot::Interrupted,
+                volume.path(),
+                InstanceId::generate(),
+            )
+            .await;
+            let state = resolve().expect("resolve the external root");
+            let sources = vfs_sources(&state);
+            unclassified_vfs_report(&sources, &mut unreadable, &registration()).await;
+            unreadable.warn();
+        }),
+    )
+    .await;
+    let warnings = warning_messages(&events);
+    let [missing, interrupted] = warnings.as_slice() else {
+        panic!("two warnings: {warnings:?}");
+    };
+    let missing_root = Unknown::Unavailable(Unavailable::Missing).to_string();
+    assert!(
+        missing.contains(" 2 instance(s)") && missing.ends_with(&missing_root),
+        "{warnings:?}"
+    );
+    let recorded_move = Unknown::Interrupted.to_string();
+    assert!(
+        interrupted.contains(" 1 instance(s)") && interrupted.ends_with(&recorded_move),
+        "{warnings:?}"
+    );
+}
+
 /// What the external directory of a virtual instance registered at a path holds.
 #[derive(Clone, Copy, Debug)]
 enum RegisteredExternal {
@@ -1847,17 +2097,37 @@ async fn registration_refuses_the_path_of_a_registered_virtual_instance() {
     }
 }
 
+/// An instance registered at a path stops another being placed there as a virtual instance only
+/// where its config names a VFS. One whose VFS can't be read stops it as undetermined, with the
+/// reason, and an ordinary one stops nothing.
+#[test]
+fn a_registered_instance_is_called_virtual_only_where_its_config_names_a_vfs() {
+    assert!(path_refusal(Ok(VfsType::None)).is_none());
+    for vfs in [VfsType::Fuse, VfsType::Swfs] {
+        assert!(
+            matches!(path_refusal(Ok(vfs)), Some(PathRefusal::Virtual)),
+            "{vfs:?}"
+        );
+    }
+    assert!(matches!(
+        path_refusal(Err(UnreadableVfs::Lookup(Unknown::Interrupted))),
+        Some(PathRefusal::Undetermined(UnreadableVfs::Lookup(
+            Unknown::Interrupted
+        )))
+    ));
+}
+
 /// An ordinary instance's registration at the path, with an external directory that names no
-/// virtual instance or none at all, is still retired by a registration there.
+/// virtual instance or none at all, is kept by a registration there.
 #[tokio::test]
-async fn registration_still_retires_an_ordinary_instance_at_its_path() {
+async fn registration_keeps_an_ordinary_instance_at_its_path() {
     for external in [
         RegisteredExternal::Names(b"[vfs]\nvfs_type = \"None\"\n"),
         RegisteredExternal::Names(b"remote_url = \"lore://host\"\n"),
     ] {
-        let global = TempDir::new("lore-register-retire-global-");
-        let volume = TempDir::new("lore-register-retire-volume-");
-        let parent = TempDir::new("lore-register-retire-path-");
+        let global = TempDir::new("lore-register-keep-global-");
+        let volume = TempDir::new("lore-register-keep-volume-");
+        let parent = TempDir::new("lore-register-keep-path-");
         LORE_CONTEXT
             .scope(execution_in(global.path()), async {
                 let (immutable, mutable, _) = test_store_create().await.expect("make the stores");
@@ -1877,8 +2147,8 @@ async fn registration_still_retires_an_ordinary_instance_at_its_path() {
                     .await
                     .expect("the registration goes ahead");
 
-                assert!(!is_registered(&new, ordinary).await, "{external:?}");
-                assert!(!is_registered(&new, without).await);
+                assert!(is_registered(&new, ordinary).await, "{external:?}");
+                assert!(is_registered(&new, without).await);
                 assert!(is_registered(&new, new.instance_id).await);
             })
             .await;

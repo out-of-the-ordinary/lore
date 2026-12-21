@@ -8,6 +8,7 @@ use crate::branch;
 use crate::commit::LoreRevisionCommitRevisionEventData;
 use crate::commit::clear_commit_intent;
 use crate::commit::complete_interrupted_commit;
+use crate::commit::observed_latest;
 use crate::commit::store_branch_latest_and_make_current;
 use crate::errors::*;
 use crate::event;
@@ -17,6 +18,8 @@ use crate::metadata;
 use crate::metadata::Metadata;
 use crate::repository::RepositoryContext;
 use crate::repository::RepositoryWriteToken;
+use crate::runtime::check_cancelled;
+use crate::runtime::no_cancel;
 use crate::state::State;
 
 #[error_set]
@@ -80,6 +83,10 @@ pub struct AmendRevisionOptions {
 ///
 /// A commit of this instance cut short before its anchors reached disk is finished first
 /// ([`complete_interrupted_commit`]), so that the revision amended is the one it committed.
+///
+/// A cancel of the call stops it before it loads the current revision's state, before it writes
+/// anything of its own. From the commit intent of the amended revision to its end it takes no
+/// cancel.
 pub(crate) async fn amend_revision(
     repository: Arc<RepositoryContext>,
     token: &RepositoryWriteToken,
@@ -93,6 +100,7 @@ pub(crate) async fn amend_revision(
         .await
         .forward::<AmendRevisionError>("Failed to deserialize current revision anchor")?;
 
+    check_cancelled()?;
     let state_current = State::deserialize(repository.clone(), current_revision)
         .await
         .forward_with::<AmendRevisionError, _>(|| {
@@ -147,9 +155,10 @@ pub(crate) async fn amend_revision(
         .await
         .forward::<AmendRevisionError>("Failed to serialize revision state")?;
 
-    let branch_previous = branch::load_latest(repository.clone(), current_branch)
-        .await
-        .unwrap_or_default();
+    let branch_previous =
+        observed_latest(branch::load_latest_local(repository.clone(), current_branch).await)
+            .forward::<AmendRevisionError>("reading the branch latest")?;
+    let _tail = no_cancel();
     store_branch_latest_and_make_current(
         repository.clone(),
         branch_previous,

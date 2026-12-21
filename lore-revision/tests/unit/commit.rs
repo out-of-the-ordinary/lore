@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
+pub(crate) mod cancel_tests;
 mod file_failure_tests;
+mod interface_tests;
 mod link_commit_tests;
 mod operation_tests;
 mod rehash_bench;

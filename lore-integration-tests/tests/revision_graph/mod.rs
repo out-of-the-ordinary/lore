@@ -8,6 +8,8 @@ mod clone_store_limits;
 mod concurrency;
 mod counting;
 mod create;
+mod find;
+mod instance_sync_far_behind;
 mod isolation;
 mod list;
 mod metadata;

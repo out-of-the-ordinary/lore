@@ -378,8 +378,8 @@ def test_link_pin_update_revision_diff_reports_link_and_content(new_lore_repo):
     entries = parse_revision_diff(output)
     paths = {path: action for action, path in entries}
 
-    assert paths.get(link_path) == "M", (
-        f"`lore revision diff` must report the link path {link_path!r} as a "
+    assert [entry for entry in entries if entry[1] == link_path] == [("M", link_path)], (
+        f"`lore revision diff` must report the link path {link_path!r} once, as a "
         "modification when its pin moved, so a consumer can tell the pin "
         f"changed and which paths belong to the link.\nOutput:\n{output}"
     )
@@ -427,8 +427,8 @@ def test_link_pin_update_revision_diff_reports_link_when_content_identical(
     entries = parse_revision_diff(output)
     paths = {path: action for action, path in entries}
 
-    assert paths.get(link_path) == "M", (
-        "`lore revision diff` must report the link path as a modification "
+    assert [entry for entry in entries if entry[1] == link_path] == [("M", link_path)], (
+        "`lore revision diff` must report the link path once, as a modification "
         "when the pin moved, even though no mounted file changed. Otherwise "
         f"the revision looks empty.\nOutput:\n{output}"
     )
@@ -539,6 +539,44 @@ def test_thin_client_tree_discriminates_tracking_from_pinned(
         f"Tracking is a link property, so a file must report False, "
         f"got {nodes['own.txt']}"
     )
+
+
+@pytest.mark.smoke
+def test_thin_client_tree_at_a_mount_lists_what_the_root_lists_below_it(
+    new_lore_repo, lore_grpc_target
+):
+    """A tree scoped to a mount, of a whole linked repository or of a folder
+    in it, lists the linked entries the tree from the root lists below that
+    mount, in the linked repository's partition."""
+    files = {"inner.txt": "inner\n", "dir/deep.txt": "deep\n"}
+    whole = make_repo(new_lore_repo, files)
+    folder = make_repo(new_lore_repo, files)
+    repo = make_repo(new_lore_repo, {"own.txt": "own\n"})
+    repo.link_add("vendor/lib", whole.get_id(), "/")
+    repo.link_add("vendor/sub", folder.get_id(), "dir")
+    repo.commit()
+    repo.push()
+
+    repository_id, signature = wire_identity(repo)
+    root = revision_tree(lore_grpc_target, repository_id, signature).nodes
+    for mount, source, paths in [
+        (
+            "vendor/lib",
+            whole,
+            ["vendor/lib/dir", "vendor/lib/dir/deep.txt", "vendor/lib/inner.txt"],
+        ),
+        ("vendor/sub", folder, ["vendor/sub/deep.txt"]),
+    ]:
+        scoped = revision_tree(
+            lore_grpc_target, repository_id, signature, path_prefix=mount
+        ).nodes
+        assert sorted(node.path for node in scoped) == paths
+        assert {node.partition for node in scoped} == {source.get_id()}
+        assert [(node.path, node.node_type, node.partition) for node in scoped] == [
+            (node.path, node.node_type, node.partition)
+            for node in root
+            if node.path.startswith(f"{mount}/")
+        ]
 
 
 @pytest.mark.smoke
@@ -704,3 +742,8 @@ def test_branch_diff_file_diff_patches_a_linked_file_the_source_branch_repins(
 
     assert "-before" in patches and "+after" in patches, patches
     assert without_lines(patched, listed) == patches.splitlines(), patched
+    assert [
+        entry
+        for entry in parse_revision_diff(listed)
+        if entry[1].rstrip("/") == DEFAULT_LINK_MOUNT
+    ] == [("M", f"{DEFAULT_LINK_MOUNT}/")], listed

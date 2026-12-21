@@ -27,6 +27,7 @@ pub mod locations;
 pub(crate) mod record;
 #[cfg(feature = "test-util")]
 pub mod record;
+pub mod revision_find;
 pub mod revision_resolve;
 
 use std::convert::Infallible;
@@ -35,6 +36,7 @@ use lore_base::error::AddressNotFound;
 use lore_base::error::BranchAdvanced;
 use lore_base::error::BranchAlreadyExists;
 use lore_base::error::BranchNotFound;
+use lore_base::error::Cancelled;
 use lore_base::error::DeleteCurrent;
 use lore_base::error::DeleteDefault;
 use lore_base::error::DeleteProtected;
@@ -74,6 +76,7 @@ pub enum RevisionGraphError {
     RevisionNotFound,
     NoRemote,
     Oversized,
+    Cancelled,
 }
 
 impl RevisionGraphError {

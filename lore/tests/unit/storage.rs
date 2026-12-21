@@ -10,31 +10,32 @@ use lore_storage::StorageError;
 
 mod call;
 mod close;
+/// The fixtures of this module that tests of other unit test binaries share, each binary using a
+/// part of them.
+#[allow(dead_code)]
+mod fixture;
 mod get;
-mod get_file;
+pub(crate) mod get_file;
 mod get_resolved;
 mod handle;
 mod held;
 mod lent;
 mod lock_interleave;
+mod mutable_list;
 mod open;
 mod put;
 mod put_stats;
 mod store;
+mod upload;
 
 use std::sync::Arc;
 
-use lore::call::setup_execution_with;
-use lore::interface::LoreGlobalArgs;
+pub(crate) use fixture::*;
 use lore::storage::store::BoundFlags;
 use lore::storage::store::StoreInternal;
 use lore::storage::store::in_memory_for_tests;
 use lore::storage::*;
-use lore_base::runtime::LORE_CONTEXT;
 use lore_error_set::FfiError;
-use lore_revision::protocol::RemoteEndpoint;
-use lore_revision::relay::EventDispatcher;
-use lore_storage::local::store_lock::StoreHold;
 
 use crate::revision_tree::support::load_tree;
 
@@ -149,31 +150,37 @@ fn a_miss_never_outranks_a_retry_hint() {
     }
 }
 
-/// Folding two reductions together matches reducing every item at once.
+/// A batch a cancel left part unstarted fails with `Cancelled`, whatever the items it started
+/// reported.
 #[test]
-fn folding_two_reductions_matches_one() {
-    let mut local = ItemOutcomes::default();
-    local.push(Err(address_not_found()));
-    local.push(Ok(()));
-    let mut remote = ItemOutcomes::default();
-    remote.push(Err(invalid_item("bad item")));
+fn an_unstarted_item_makes_the_call_cancelled() {
+    let mut outcomes = ItemOutcomes::default();
+    outcomes.push(Err(invalid_item("bad item")));
+    outcomes.push(Ok(()));
+    outcomes.push_unstarted(Err(StorageError::from(lore_base::error::Cancelled)));
 
-    local.absorb(remote);
-    let err = local
-        .into_call_result(3, "get_metadata")
-        .expect_err("failures must fail the call");
+    let err = outcomes
+        .into_call_result(3, "put")
+        .expect_err("a batch stopped early fails");
 
-    assert!(
-        err.is_invalid_arguments(),
-        "the dominant failure must survive the fold, got {err}"
-    );
-    assert!(
-        err.trace()
-            .locations()
-            .iter()
-            .any(|location| location.context() == Some("2/3 get_metadata items failed")),
-        "both paths' failures must be counted"
-    );
+    assert!(err.is_cancelled(), "the call is cancelled, got {err}");
+}
+
+/// An item that failed with `Cancelled`, having stopped at a wait of its own, makes the call
+/// cancelled whatever the others reported.
+#[test]
+fn an_item_stopped_at_a_cancel_makes_the_call_cancelled() {
+    let err = reduce(
+        [
+            Err(invalid_item("bad item")),
+            Err(StorageError::from(lore_base::error::Cancelled)),
+            Ok(()),
+        ],
+        3,
+    )
+    .expect_err("a batch with a stopped item fails");
+
+    assert!(err.is_cancelled(), "the call is cancelled, got {err}");
 }
 
 /// The failure count reaches the caller on the trace, not in the message.
@@ -286,27 +293,4 @@ async fn build_connection_store(connection_id: u64) -> Arc<StoreInternal> {
             .await
             .with_connection_id(connection_id),
     )
-}
-
-/// A storage handle's state over new in-memory stores, reaching `remote` and opened with `bound`.
-pub(crate) async fn in_memory_store(
-    remote: Option<Arc<RemoteEndpoint>>,
-    bound: BoundFlags,
-) -> StoreInternal {
-    let bare = in_memory_for_tests("in-memory").await;
-    StoreInternal::new(
-        bare.identity.clone(),
-        bare.immutable.clone(),
-        bare.mutable.clone(),
-        remote,
-        bound,
-        false,
-        StoreHold::default(),
-    )
-}
-
-/// Runs `body` under an execution context of its own with `globals`, which sends no events.
-pub(crate) async fn under_globals<T>(globals: LoreGlobalArgs, body: impl Future<Output = T>) -> T {
-    let execution = setup_execution_with(globals, EventDispatcher::no_dispatch());
-    LORE_CONTEXT.scope(execution, body).await
 }

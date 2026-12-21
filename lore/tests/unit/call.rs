@@ -5,6 +5,14 @@ use std::sync::Arc;
 use lore_base::error::RepositoryNotFound;
 use lore_revision::repository::RepositoryError;
 
+/// The fixtures of this module that tests of other unit test binaries share, each binary using a
+/// part of them.
+#[allow(dead_code)]
+mod fixture;
+pub(crate) use fixture::*;
+/// The harness of the dispatch wrappers' tests, which tests of other unit test binaries share, each
+/// binary using a part of it.
+#[allow(dead_code)]
 pub(crate) mod test_support;
 
 use std::sync::Mutex;
@@ -174,26 +182,6 @@ async fn failing_op_lets_consumer_read_trace_locations() {
     assert_eq!(last.line, 7);
     assert_eq!(last.column, 3);
     assert_eq!(last.context.as_str(), "running trace op");
-}
-
-/// A new local repository at `root`, as `lore repository create` leaves it.
-pub(crate) async fn new_local_repository(root: &std::path::Path) {
-    lore_base::runtime::LORE_CONTEXT
-        .scope(setup_execution(LoreGlobalArgs::default(), None), async {
-            let token = lore_revision::repository::RepositoryWriteToken::acquire(root).await;
-            lore_revision::repository::create_local(
-                root,
-                &token,
-                lore_revision::lore::RepositoryId::from(uuid::Uuid::now_v7()),
-                lore_base::types::Context::from(uuid::Uuid::now_v7()),
-                lore_revision::branch::DEFAULT_DEFAULT_NAME.to_string(),
-                lore_revision::repository::RepositoryConfig::default(),
-                false,
-            )
-            .await
-            .expect("create a repository");
-        })
-        .await;
 }
 
 fn globals_at(root: &std::path::Path) -> LoreGlobalArgs {
@@ -786,19 +774,6 @@ async fn completes_promptly(
     assert_eq!(completes[0].status, status);
     assert_eq!(completes[0].error.error_code, status);
     (status, events)
-}
-
-/// Takes the lock of the immutable store in the Lore directory of the instance at `root` through a
-/// lock file of the test's own, as another process takes it, once whatever holds it lets go.
-async fn hold_immutable_store_elsewhere(root: &std::path::Path) -> lore_base::fs::lock::FSLock {
-    let lock = root.join(".lore").join("immutable").join("lock");
-    tokio::time::timeout(
-        std::time::Duration::from_secs(10),
-        lore_base::fs::lock::FSLock::acquire_exact_path(&lock),
-    )
-    .await
-    .expect("the instance's creation lets the store go")
-    .expect("takes the store's lock")
 }
 
 /// A write call made with `no_block`, on an instance whose write token another command of
@@ -1513,4 +1488,41 @@ mod quiet {
         assert!(!ended, "the call completes while the task still runs");
         drop(release);
     }
+}
+
+/// Whether the context of a call on the instance at `root`, run as `arm` runs it, carries a
+/// cancellation.
+async fn carries_a_cancellation<F: Future<Output = bool>>(
+    root: &std::path::Path,
+    arm: impl FnOnce(std::pin::Pin<Box<dyn Future<Output = bool> + Send>>) -> F,
+) -> bool {
+    let globals = globals_at(root);
+    arm(Box::pin(async move {
+        lore_base::runtime::LORE_CONTEXT
+            .scope(setup_execution(globals, None), async {
+                lore_base::cancellation::current_cancellation().is_some()
+            })
+            .await
+    }))
+    .await
+}
+
+/// A call armed on ordinary instances alone carries the call's cancellation on an ordinary
+/// instance and none on an instance whose config names a VFS, where a call armed everywhere carries
+/// one.
+#[tokio::test]
+async fn a_call_armed_on_ordinary_instances_takes_no_cancel_on_a_virtual_instance() {
+    let root = lore_base::test_util::TempDir::new("lore-call-armed-ordinary-");
+    new_local_repository(&root).await;
+    let ordinary = carries_a_cancellation(&root, armed_on_ordinary_instance).await;
+    let config = root.join(".lore").join("config.toml");
+    let held = std::fs::read_to_string(&config).expect("read the config");
+    std::fs::write(&config, format!("{held}\n[vfs]\nvfs_type = \"Fuse\"\n")).expect("name a VFS");
+    let on_a_virtual_instance = carries_a_cancellation(&root, armed_on_ordinary_instance).await;
+    let armed_everywhere = carries_a_cancellation(&root, armed).await;
+
+    assert_eq!(
+        (ordinary, on_a_virtual_instance, armed_everywhere),
+        (true, false, true)
+    );
 }

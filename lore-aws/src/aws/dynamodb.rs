@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
-//! The eight `DynamoDB` operations Lore makes.
+//! The nine `DynamoDB` operations Lore makes.
 //!
 //! All of them are `POST /` with `x-amz-target: DynamoDB_20120810.<Op>` and a JSON body
 //! (<https://docs.aws.amazon.com/amazondynamodb/latest/APIReference/API_Operations.html>). Each
@@ -25,6 +25,7 @@ use crate::aws::error::AwsCallError;
 use crate::aws::error::CancellationReason;
 use crate::aws::error::DynamoErrorCode;
 use crate::aws::error::ErrorPayload;
+use crate::aws::error::RefusedItem;
 use crate::aws::error::ServiceError;
 use crate::aws::error::ServiceErrorCode as _;
 use crate::aws::error::ThrottlingReason;
@@ -37,6 +38,7 @@ use crate::aws::item::ByteStr;
 use crate::aws::item::Item;
 use crate::aws::json::Arena;
 use crate::aws::json::BodyWriter;
+use crate::aws::json::ItemAttributes;
 use crate::aws::json::ItemSeed;
 use crate::aws::json::ParseError;
 use crate::aws::json::SeqSeed;
@@ -175,10 +177,10 @@ impl<'de> Visitor<'de> for ErrorBodySeed<'_> {
                     let message = map.next_value_seed(TextSeed(self.0))?;
                     body.message = Some(service_text(&message));
                 }
-                // The row a conditional write lost against.
+                // The row a conditional write lost against, decoded by the caller.
                 "Item" => {
-                    let item = map.next_value_seed(ItemSeed::new(self.0))?;
-                    body.payload = ErrorPayload::Item(Box::new(item));
+                    map.next_value::<IgnoredAny>()?;
+                    body.payload = ErrorPayload::Item(RefusedItem(self.0.body().clone()));
                 }
                 // One reason per item of the transaction, which holds at most that many.
                 "CancellationReasons" => {
@@ -425,6 +427,16 @@ impl<'de> Visitor<'de> for ReasonSeed<'_> {
 pub type ExprNames = smallvec::SmallVec<[(&'static str, &'static str); 4]>;
 /// Expression attribute values: placeholder to value.
 pub type ExprValues = smallvec::SmallVec<[(&'static str, AttributeValue); 4]>;
+/// An [`Update`]'s expression attribute values. Twelve are held inline, as many as the widest
+/// causal lock write sets, so no update Lore builds puts its values on the heap.
+pub type UpdateValues = smallvec::SmallVec<[(&'static str, AttributeValue); 12]>;
+
+/// The attributes a read asks for: a `ProjectionExpression`, with the placeholders it names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Projection {
+    pub expression: &'static str,
+    pub names: &'static [(&'static str, &'static str)],
+}
 
 /// What a `Query` should return.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -452,6 +464,7 @@ impl Select {
 pub enum ReturnValue {
     None,
     AllOld,
+    AllNew,
 }
 
 impl ReturnValue {
@@ -460,6 +473,7 @@ impl ReturnValue {
         match self {
             Self::None => "NONE",
             Self::AllOld => "ALL_OLD",
+            Self::AllNew => "ALL_NEW",
         }
     }
 }
@@ -476,6 +490,8 @@ pub struct QueryRequest<'a> {
     pub select: Option<Select>,
     pub consistent: bool,
     pub exclusive_start_key: Option<&'a Item>,
+    /// The attributes of each returned item to decode. The cursor is decoded whole.
+    pub keep: ItemAttributes,
 }
 
 /// A `Scan` of one segment of a table.
@@ -494,6 +510,24 @@ pub struct Condition<'a> {
     pub values: &'a [(&'static str, AttributeValue)],
     /// Whether to ask for the losing row when the condition fails.
     pub return_values_on_failure: bool,
+}
+
+/// An `UpdateItem`'s expressions, and what it hands back.
+///
+/// Every expression is a literal, as every name in [`ExprNames`] is, so a write builds no
+/// expression text.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Update {
+    pub expression: &'static str,
+    pub condition: Option<&'static str>,
+    pub names: ExprNames,
+    pub values: UpdateValues,
+    /// The item to hand back on success: none, as it was before the write, or as the write left it.
+    pub return_values: ReturnValue,
+    /// Whether to ask for the item the condition refused.
+    pub return_values_on_failure: bool,
+    /// The attributes decoded from the item a successful update hands back.
+    pub returned_attributes: ItemAttributes,
 }
 
 /// One item in a transaction: exactly one kind of write.
@@ -635,6 +669,32 @@ pub struct BatchGetItemOutput {
     pub request_id: Option<ByteStr>,
 }
 
+/// What `UpdateItem` answers: the item its `ReturnValues` asked for, absent where it asked for none
+/// or there was none.
+#[derive(Debug, Default)]
+pub struct UpdateItemOutput {
+    pub attributes: Option<Item>,
+    pub request_id: Option<ByteStr>,
+}
+
+/// What `DescribeTable` answers, reduced to what Lore reads.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct TableDescription {
+    /// The table's item count, which `DynamoDB` refreshes about every six hours.
+    pub item_count: u64,
+}
+
+/// A table's description carries no request id: it is read rarely, and nothing reports one.
+impl crate::aws::error::RequestId for Option<TableDescription> {
+    fn request_id(&self) -> Option<&str> {
+        None
+    }
+}
+
+/// What `DeleteItem` answers: the item as it was before the delete where its `ReturnValues` asked
+/// for it, in the shape `UpdateItem` answers in.
+pub type DeleteItemOutput = UpdateItemOutput;
+
 /// What a write answers: nothing but its request id.
 #[derive(Debug, Default)]
 pub struct WriteOutput {
@@ -646,6 +706,7 @@ carries_request_id!(
     QueryOutput,
     ScanOutput,
     BatchGetItemOutput,
+    UpdateItemOutput,
     WriteOutput
 );
 
@@ -702,8 +763,25 @@ impl DynamoClient {
             .map(ByteStr::copy_from_str)
     }
 
-    /// Whether a table exists, which is all `ensure_table` needs at startup.
+    /// Whether a table exists: any successful `DescribeTable` answer counts, whatever its body
+    /// holds.
     pub async fn table_exists(&self, table: &str) -> DynamoResult<bool> {
+        Ok(self.describe(table).await?.is_some())
+    }
+
+    /// The table's description, absent where the table doesn't exist.
+    pub async fn describe_table(&self, table: &str) -> DynamoResult<Option<TableDescription>> {
+        let Some(response) = self.describe(table).await? else {
+            return Ok(None);
+        };
+        let description = parse(response.body, |deserializer, arena| {
+            DescribeTableSeed { arena }.deserialize(deserializer)
+        })?;
+        Ok(Some(description))
+    }
+
+    /// The `DescribeTable` response for `table`, absent where the table doesn't exist.
+    async fn describe(&self, table: &str) -> DynamoResult<Option<HttpResponse>> {
         let body = write_body(64, |body| {
             body.raw("{");
             body.string_field("TableName", table);
@@ -711,9 +789,9 @@ impl DynamoClient {
         });
 
         match self.call(Operation::DescribeTable, body).await {
-            Ok(_) => Ok(true),
+            Ok(response) => Ok(Some(response)),
             Err(AwsCallError::Service(error)) if error.code.is_resource_not_found_exception() => {
-                Ok(false)
+                Ok(None)
             }
             Err(error) => Err(error),
         }
@@ -731,7 +809,11 @@ impl DynamoClient {
         let request_id = self.request_id(&response);
 
         let mut output: GetItemOutput = parse(response.body, |deserializer, arena| {
-            GetItemSeed { arena }.deserialize(deserializer)
+            GetItemSeed {
+                arena,
+                keep: ItemAttributes::All,
+            }
+            .deserialize(deserializer)
         })?;
         output.request_id = request_id;
 
@@ -761,7 +843,8 @@ impl DynamoClient {
         Ok(present)
     }
 
-    /// Read up to a hundred keys from one table.
+    /// Read up to a hundred keys from one table, each item whole or, under `projection`, only the
+    /// attributes it names.
     ///
     /// The caller chunks; this sends exactly what it is given. `unprocessed_keys` on the output is
     /// a 200 with work left over, not an error.
@@ -770,11 +853,12 @@ impl DynamoClient {
         table: &str,
         keys: &[Item],
         consistent: bool,
+        projection: Option<&Projection>,
     ) -> DynamoResult<BatchGetItemOutput> {
         let response = self
             .call(
                 Operation::BatchGetItem,
-                batch_get_item_body(table, keys, consistent),
+                batch_get_item_body(table, keys, consistent, projection),
             )
             .await?;
         let request_id = self.request_id(&response);
@@ -807,22 +891,66 @@ impl DynamoClient {
         })
     }
 
+    /// Delete one item, under `condition` where one is given.
+    ///
+    /// Where `returned` is given, asks for the item as it was before the delete, and hands back the
+    /// attributes `returned` names of it; a write's capacity is the same either way.
     pub async fn delete_item(
         &self,
         table: &str,
         key: &Item,
         condition: Option<&Condition<'_>>,
-    ) -> DynamoResult<WriteOutput> {
+        returned: Option<ItemAttributes>,
+    ) -> DynamoResult<DeleteItemOutput> {
         let response = self
             .call(
                 Operation::DeleteItem,
-                delete_item_body(table, key, condition),
+                delete_item_body(
+                    table,
+                    key,
+                    condition,
+                    returned.map_or(ReturnValue::None, |_| ReturnValue::AllOld),
+                ),
             )
             .await?;
+        let request_id = self.request_id(&response);
+        let Some(keep) = returned else {
+            return Ok(DeleteItemOutput {
+                attributes: None,
+                request_id,
+            });
+        };
 
-        Ok(WriteOutput {
-            request_id: self.request_id(&response),
-        })
+        let mut output: DeleteItemOutput = parse(response.body, |deserializer, arena| {
+            UpdateItemSeed { arena, keep }.deserialize(deserializer)
+        })?;
+        output.request_id = request_id;
+
+        Ok(output)
+    }
+
+    /// Update one item, under `update`'s condition where it has one.
+    pub async fn update_item(
+        &self,
+        table: &str,
+        key: &Item,
+        update: &Update,
+    ) -> DynamoResult<UpdateItemOutput> {
+        let response = self
+            .call(Operation::UpdateItem, update_item_body(table, key, update))
+            .await?;
+        let request_id = self.request_id(&response);
+
+        let mut output: UpdateItemOutput = parse(response.body, |deserializer, arena| {
+            UpdateItemSeed {
+                arena,
+                keep: update.returned_attributes,
+            }
+            .deserialize(deserializer)
+        })?;
+        output.request_id = request_id;
+
+        Ok(output)
     }
 
     pub async fn query(&self, request: &QueryRequest<'_>) -> DynamoResult<QueryOutput> {
@@ -833,7 +961,12 @@ impl DynamoClient {
             .map_or(0, |limit| usize::try_from(limit).unwrap_or(0));
 
         let mut output: QueryOutput = parse(response.body, |deserializer, arena| {
-            QuerySeed { arena, capacity }.deserialize(deserializer)
+            QuerySeed {
+                arena,
+                capacity,
+                keep: request.keep,
+            }
+            .deserialize(deserializer)
         })?;
         output.request_id = request_id;
 
@@ -911,6 +1044,7 @@ enum Operation {
     Query,
     Scan,
     TransactWriteItems,
+    UpdateItem,
 }
 
 impl Operation {
@@ -935,6 +1069,7 @@ impl Operation {
             Self::TransactWriteItems => {
                 const { HeaderValue::from_static("DynamoDB_20120810.TransactWriteItems") }
             }
+            Self::UpdateItem => const { HeaderValue::from_static("DynamoDB_20120810.UpdateItem") },
         }
     }
 
@@ -952,7 +1087,8 @@ impl Operation {
             | Self::GetItem
             | Self::PutItem
             | Self::Query
-            | Self::Scan => SINGLE_RESPONSE_CAP,
+            | Self::Scan
+            | Self::UpdateItem => SINGLE_RESPONSE_CAP,
         }
     }
 }
@@ -981,7 +1117,12 @@ fn get_item_body(table: &str, key: &Item, consistent: bool) -> Bytes {
 
 /// The body `BatchGetItem` sends: `keys` under `RequestItems`, keyed by `table`.
 #[lore_macro::test_pub]
-fn batch_get_item_body(table: &str, keys: &[Item], consistent: bool) -> Bytes {
+fn batch_get_item_body(
+    table: &str,
+    keys: &[Item],
+    consistent: bool,
+    projection: Option<&Projection>,
+) -> Bytes {
     write_body(64 + keys.len() * 96, |body| {
         body.raw("{");
         body.key("RequestItems");
@@ -998,6 +1139,11 @@ fn batch_get_item_body(table: &str, keys: &[Item], consistent: bool) -> Bytes {
         }
         body.raw("],");
         body.bool_field("ConsistentRead", consistent);
+        if let Some(projection) = projection {
+            body.raw(",");
+            body.string_field("ProjectionExpression", projection.expression);
+            write_names(body, projection.names);
+        }
         body.raw("}}}");
     })
 }
@@ -1016,10 +1162,15 @@ fn put_item_body(table: &str, item: &Item, condition: Option<&Condition<'_>>) ->
     })
 }
 
-/// The body `DeleteItem` sends, asking for nothing back but, with a condition that asks for it,
-/// the item the condition refused.
+/// The body `DeleteItem` sends, asking for what `returned` names of the deleted item, and, with a
+/// condition that asks for it, for the item the condition refused.
 #[lore_macro::test_pub]
-fn delete_item_body(table: &str, key: &Item, condition: Option<&Condition<'_>>) -> Bytes {
+fn delete_item_body(
+    table: &str,
+    key: &Item,
+    condition: Option<&Condition<'_>>,
+    returned: ReturnValue,
+) -> Bytes {
     write_body(128, |body| {
         body.raw("{");
         body.string_field("TableName", table);
@@ -1027,8 +1178,32 @@ fn delete_item_body(table: &str, key: &Item, condition: Option<&Condition<'_>>) 
         body.key("Key");
         body.item(key);
         body.raw(",");
-        body.string_field("ReturnValues", ReturnValue::None.as_str());
+        body.string_field("ReturnValues", returned.as_str());
         write_condition(body, condition);
+        body.raw("}");
+    })
+}
+
+/// The body `UpdateItem` sends.
+#[lore_macro::test_pub]
+fn update_item_body(table: &str, key: &Item, update: &Update) -> Bytes {
+    write_body(512, |body| {
+        body.raw("{");
+        body.string_field("TableName", table);
+        body.raw(",");
+        body.key("Key");
+        body.item(key);
+        body.raw(",");
+        body.string_field("UpdateExpression", update.expression);
+        body.raw(",");
+        body.string_field("ReturnValues", update.return_values.as_str());
+        write_condition_fields(
+            body,
+            update.condition,
+            &update.names,
+            &update.values,
+            update.return_values_on_failure,
+        );
         body.raw("}");
     })
 }
@@ -1302,13 +1477,16 @@ macro_rules! response_seed {
 }
 
 response_seed!(
-    GetItemSeed {},
+    /// Also reads the item a refused conditional write hands back, which sits under the same name.
+    GetItemSeed {
+        keep: ItemAttributes
+    },
     GetItemOutput,
     "a GetItem response",
     |map, arena, out| {
         while let Some(field) = map.next_key::<&str>()? {
             match field {
-                "Item" => out.item = Some(map.next_value_seed(ItemSeed::new(arena))?),
+                "Item" => out.item = Some(map.next_value_seed(ItemSeed::keeping(arena, keep))?),
                 _ => {
                     map.next_value::<IgnoredAny>()?;
                 }
@@ -1316,6 +1494,100 @@ response_seed!(
         }
     }
 );
+
+response_seed!(
+    UpdateItemSeed {
+        keep: ItemAttributes
+    },
+    UpdateItemOutput,
+    "an UpdateItem response",
+    |map, arena, out| {
+        while let Some(field) = map.next_key::<&str>()? {
+            match field {
+                "Attributes" => {
+                    out.attributes = Some(map.next_value_seed(ItemSeed::keeping(arena, keep))?);
+                }
+                _ => {
+                    map.next_value::<IgnoredAny>()?;
+                }
+            }
+        }
+    }
+);
+
+#[cfg(feature = "test-util")]
+impl RefusedItem {
+    /// What a refusal that hands back `item` carries.
+    pub fn of(item: &Item) -> Self {
+        Self(write_body(64, |body| {
+            body.raw("{");
+            body.key("Item");
+            body.item(item);
+            body.raw("}");
+        }))
+    }
+}
+
+impl RefusedItem {
+    /// The refused row, with only the attributes `keep` names.
+    pub fn decode(&self, keep: ItemAttributes) -> DynamoResult<Item> {
+        let output: GetItemOutput = parse(self.0.clone(), |deserializer, arena| {
+            GetItemSeed { arena, keep }.deserialize(deserializer)
+        })?;
+        Ok(output.item.unwrap_or_default())
+    }
+}
+
+response_seed!(
+    DescribeTableSeed {},
+    TableDescription,
+    "a DescribeTable response",
+    |map, _arena, out| {
+        while let Some(field) = map.next_key::<&str>()? {
+            match field {
+                "Table" => out = map.next_value_seed(TableDescriptionSeed)?,
+                _ => {
+                    map.next_value::<IgnoredAny>()?;
+                }
+            }
+        }
+    }
+);
+
+/// A table's description, of which only the item count is read.
+struct TableDescriptionSeed;
+
+impl<'de> serde::de::DeserializeSeed<'de> for TableDescriptionSeed {
+    type Value = TableDescription;
+
+    fn deserialize<D: serde::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_map(self)
+    }
+}
+
+impl<'de> Visitor<'de> for TableDescriptionSeed {
+    type Value = TableDescription;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "a table description")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let mut description = TableDescription::default();
+        while let Some(field) = map.next_key::<&str>()? {
+            match field {
+                "ItemCount" => description.item_count = map.next_value()?,
+                _ => {
+                    map.next_value::<IgnoredAny>()?;
+                }
+            }
+        }
+        Ok(description)
+    }
+}
 
 response_seed!(
     /// Only whether the item was there; its value is stepped over rather than decoded.
@@ -1334,18 +1606,21 @@ response_seed!(
 
 response_seed!(
     /// `capacity` is how many items the query asked for at most, which sizes the list up front.
-    QuerySeed { capacity: usize },
+    /// Of each item, only the attributes `keep` names are decoded.
+    QuerySeed {
+        capacity: usize,
+        keep: ItemAttributes
+    },
     QueryOutput,
     "a Query response",
     |map, arena, out| {
         while let Some(field) = map.next_key::<&str>()? {
             match field {
                 "Items" => {
-                    out.items =
-                        Some(map.next_value_seed(SeqSeed::with_capacity(
-                            ItemSeed::new(arena),
-                            capacity,
-                        ))?);
+                    out.items = Some(map.next_value_seed(SeqSeed::with_capacity(
+                        ItemSeed::keeping(arena, keep),
+                        capacity,
+                    ))?);
                 }
                 "Count" => out.count = map.next_value()?,
                 "ScannedCount" => out.scanned_count = map.next_value()?,

@@ -24,7 +24,7 @@ use lore_revision::event::LoreEvent;
 use lore_revision::interface::LoreEventCallbackConfig;
 use lore_revision::interface::LoreGlobalArgs;
 
-use crate::service_unavailable;
+use crate::service_socket::service_unavailable;
 
 // A concrete error whose `NotFound` variant carries error code 79, so the
 // async failure path has a known non-`1` code to assert against.
@@ -243,6 +243,26 @@ fn a_batch_entry_name_that_is_not_utf8_is_rejected() {
         handle: lore::revision_tree::handle::LoreRevisionTree::INVALID,
         entries: lore_revision::interface::LoreArray::from_vec(vec![
             lore::revision_tree::add::LoreRevisionTreeAddEntry {
+                name: invalid_utf8(),
+                ..Default::default()
+            },
+        ]),
+    };
+
+    let (status, handler_ran) = dispatch(&LoreGlobalArgs::default(), &args);
+
+    assert_eq!(status, rejected_status());
+    assert!(!handler_ran, "the verb must not run on a rejected call");
+}
+
+/// A link add entry's name, reached only by descending into the entry type.
+#[test]
+fn a_link_add_entry_name_that_is_not_utf8_is_rejected() {
+    let args = lore::revision_tree::link_add::LoreRevisionTreeLinkAddArgs {
+        batch_id: 1,
+        handle: lore::revision_tree::handle::LoreRevisionTree::INVALID,
+        entries: lore_revision::interface::LoreArray::from_vec(vec![
+            lore::revision_tree::link_add::LoreRevisionTreeLinkAddEntry {
                 name: invalid_utf8(),
                 ..Default::default()
             },
@@ -583,7 +603,7 @@ fn a_default_vfs_clone_resolves_to_fuse_and_requires_the_service() {
 /// service isn't maintaining.
 #[tokio::test]
 async fn fuse_instance_without_a_service_to_reach_or_start_reports_where_to_name_one() {
-    let _socket = crate::SERVICE_SOCKET_TESTS.lock().await;
+    let _socket = crate::service_socket::SERVICE_SOCKET_TESTS.lock().await;
     let root = repository_with_config("fuse-unavailable", "[vfs]\nvfs_type = \"Fuse\"\n");
     let globals = globals_for(&root);
 
@@ -646,7 +666,7 @@ async fn fuse_instance_without_a_service_to_reach_or_start_reports_where_to_name
 /// socket answers it with the move reply: it fails with `ServiceUnavailable`.
 #[tokio::test]
 async fn a_forced_call_answered_with_the_move_reply_is_unavailable() {
-    let _socket = crate::SERVICE_SOCKET_TESTS.lock().await;
+    let _socket = crate::service_socket::SERVICE_SOCKET_TESTS.lock().await;
     let replier = crate::test_util::Replier::move_reply(lore::remote::service_socket_name());
     let root = repository_with_config("fuse-moving", "[vfs]\nvfs_type = \"Fuse\"\n");
     let (sink, callback, done) = recording_callback();
@@ -736,7 +756,7 @@ async fn dispatched_without_a_service<ArgsType: LoreArgs>(
 /// `ServiceUnavailable` and its own reason.
 #[tokio::test]
 async fn fuse_clone_and_create_arguments_without_a_running_service_report_their_reasons() {
-    let _socket = crate::SERVICE_SOCKET_TESTS.lock().await;
+    let _socket = crate::service_socket::SERVICE_SOCKET_TESTS.lock().await;
     let clone = lore::repository::LoreRepositoryCloneArgs {
         vfs: lore::repository::LoreVfsType::Fuse,
         ..Default::default()
@@ -768,10 +788,10 @@ async fn fuse_clone_and_create_arguments_without_a_running_service_report_their_
 /// run here.
 #[tokio::test]
 async fn a_fuse_clone_command_without_a_running_service_reports_the_clone_reason() {
-    let _socket = crate::SERVICE_SOCKET_TESTS.lock().await;
+    let _socket = crate::service_socket::SERVICE_SOCKET_TESTS.lock().await;
     let (sink, callback, done) = recording_callback();
 
-    let status = dispatch_command(
+    let status = lore::call_delegation::test_util::dispatch_command_boxed(
         LoreGlobalArgs::default(),
         clone_command(lore::repository::LoreVfsType::Fuse),
         callback,
@@ -922,7 +942,7 @@ mod cancelled_token {
             &globals,
             &lore::storage::get::LoreStorageGetArgs::default(),
             config,
-            dispatch_command,
+            lore::call_delegation::test_util::dispatch_command_boxed,
         );
         let (status, _) = reported(sink, &done);
         cancel::destroy(globals.cancel_token);

@@ -24,6 +24,7 @@ mod native_client_tests {
     use lore_aws::aws::item::AttributeValue;
     use lore_aws::aws::item::ByteStr;
     use lore_aws::aws::item::Item;
+    use lore_aws::aws::json::ItemAttributes;
     use lore_aws::aws::s3::ObjectMetadata;
     use lore_aws::aws::s3::ObjectVersion;
     use lore_aws::aws::s3::S3Client;
@@ -100,7 +101,9 @@ mod native_client_tests {
                     "a binary key must survive the round trip byte for byte"
                 );
 
-                client.delete_item(FRAGMENTS_TABLE_NAME, &key, None).await?;
+                client
+                    .delete_item(FRAGMENTS_TABLE_NAME, &key, None, None)
+                    .await?;
                 assert!(
                     client
                         .get_item(FRAGMENTS_TABLE_NAME, &key, true)
@@ -156,15 +159,19 @@ mod native_client_tests {
 
                 let service = error.as_service_error().expect("a service error");
                 assert!(service.code.is_conditional_check_failed_exception());
+                let item = service
+                    .item()
+                    .expect("the refusal carries the losing row")
+                    .decode(ItemAttributes::All)
+                    .expect("the losing row decodes");
                 assert!(
-                    service
-                        .item()
-                        .and_then(|item| item.get(FRAGMENTS_DYNAMO_PARTITION_KEY_ATTRIBUTE))
-                        .is_some(),
+                    item.get(FRAGMENTS_DYNAMO_PARTITION_KEY_ATTRIBUTE).is_some(),
                     "the losing row is how a lock's current owner is identified"
                 );
 
-                client.delete_item(FRAGMENTS_TABLE_NAME, &key, None).await?;
+                client
+                    .delete_item(FRAGMENTS_TABLE_NAME, &key, None, None)
+                    .await?;
 
                 Ok(())
             })
@@ -199,13 +206,14 @@ mod native_client_tests {
                         select: None,
                         consistent: true,
                         exclusive_start_key: None,
+                        keep: ItemAttributes::All,
                     })
                     .await?;
 
                 assert_eq!(query.count(), 5, "every row in the partition");
 
                 let batch = client
-                    .batch_get_item(FRAGMENTS_TABLE_NAME, &keys, true)
+                    .batch_get_item(FRAGMENTS_TABLE_NAME, &keys, true, None)
                     .await?;
 
                 assert!(
@@ -230,7 +238,9 @@ mod native_client_tests {
                 assert_eq!(served, written, "the rows served are the rows asked for");
 
                 for key in &keys {
-                    client.delete_item(FRAGMENTS_TABLE_NAME, key, None).await?;
+                    client
+                        .delete_item(FRAGMENTS_TABLE_NAME, key, None, None)
+                        .await?;
                 }
 
                 Ok(())
@@ -272,6 +282,7 @@ mod native_client_tests {
                         select: None,
                         consistent: true,
                         exclusive_start_key: None,
+                        keep: ItemAttributes::All,
                     })
                     .await?;
 
@@ -279,7 +290,7 @@ mod native_client_tests {
 
                 for item in query.items.into_iter().flatten() {
                     client
-                        .delete_item(FRAGMENTS_TABLE_NAME, &item, None)
+                        .delete_item(FRAGMENTS_TABLE_NAME, &item, None, None)
                         .await?;
                 }
 

@@ -104,14 +104,7 @@ fn find_hits_exact_and_case_variant_spelling() {
 fn find_miss_returns_none_without_allocating() {
     let listing = hand_built_listing(&[("Rock.mesh", 0, None)]);
 
-    lore_base::allocator::set_allocation_counting(true);
-    struct Restore;
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            lore_base::allocator::set_allocation_counting(false);
-        }
-    }
-    let _restore = Restore;
+    let _counting = lore_base::allocator::count_allocations();
 
     let before = lore_base::allocator::thread_allocation_count();
     let result = std::hint::black_box(listing.find(b"paper.txt"));
@@ -385,7 +378,7 @@ fn placeholder_address(marker: u64) -> Address {
 /// A repository over the same stores, path, id and instance id as `fixture`'s,
 /// but with `globs` loaded into the view slot instead of an empty default.
 ///
-/// Inlines what `tests/helper.rs`'s `test_filter_context` does, since that
+/// Inlines what `tests/support/helper.rs`'s `test_filter_context` does, since that
 /// helper takes a `&TestRepository` and `fuse_fixture::committed` does not
 /// hand one back (it consumes it building `FuseFixture`). A leading `!`
 /// re-includes, exactly as it does in an authored view file.

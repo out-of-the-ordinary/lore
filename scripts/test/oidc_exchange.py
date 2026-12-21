@@ -11,8 +11,10 @@ and the exchange grant, minting a `resources` claim for the partitions a test
 grants in `provider.grants`.
 """
 
+import re
 import uuid
 from contextlib import contextmanager
+from pathlib import Path
 from types import SimpleNamespace
 
 from lore_server import (
@@ -21,13 +23,21 @@ from lore_server import (
     generate_server_config,
     launch_lore_server,
 )
-from mock_oidc_provider import USER, MockOidcProvider
+from mock_oidc_provider import TOKEN_EXCHANGE_GRANT, USER, MockOidcProvider
 
 from lore import Lore
 
 RESOURCE_TEMPLATE = "https://lore.test.invalid/partitions/{id}"
 SCOPE_TEMPLATE = "partition:{id}"
 GRANTED = ["admin", "write", "read"]
+#: The auth exchange's own debug lines, which name the repository a token is asked for.
+EXCHANGE_DIAGNOSTICS = (
+    "OIDC token exchange at ",
+    "Auth exchange failed for repository ",
+    "Authorization for repository ",
+    "Using the supplied access token for ",
+    "Selected identity ",
+)
 
 OIDC_CONFIG = """
 
@@ -107,6 +117,31 @@ def repository_maker(exchange_env, new_lore_repo, scratch_dir):
     return _make_repo
 
 
+def client_with_own_token_store(
+    exchange_env, new_lore_repo, scratch_dir, store: str, repo_id: str | None = None
+) -> Lore:
+    """A client logged in from a token store of its own, which holds no
+    partition token another client's calls fetched."""
+    client = new_lore_repo(
+        remote_url=exchange_env.remote_url,
+        repo_id=repo_id,
+        create_repo=False,
+        environment_vars={"LORE_AUTH_PATH": str(scratch_dir(store, create=True))},
+    )
+    client.run(urc_args=["auth", "login", exchange_env.remote_url, "--no-browser"])
+    return client
+
+
+def clone_with_own_token_store(
+    exchange_env, new_lore_repo, scratch_dir, store: str, parent: Lore
+) -> Lore:
+    """A fresh clone of `parent` by a client logged in from a token store of its own."""
+    clone = client_with_own_token_store(exchange_env, new_lore_repo, scratch_dir, store)
+    Path(clone.path).mkdir()
+    clone.run(["repository", "clone", parent.remote_path, clone.path])
+    return clone
+
+
 def created_repository(
     exchange_env,
     make_repo,
@@ -153,3 +188,30 @@ def granting_token(provider: MockOidcProvider, repo_ids) -> str:
             for repo_id in repo_ids
         ],
     )
+
+
+def exchanges(provider: MockOidcProvider):
+    return [
+        r
+        for r in provider.requests_to("/token")
+        if r.form.get("grant_type") == TOKEN_EXCHANGE_GRANT
+    ]
+
+
+def exchanges_naming(exchange_env, repo_id: str) -> int:
+    """The partition exchanges naming `repo_id` the stub received since its requests were last
+    reset."""
+    named = exchange_env.template.replace("{id}", repo_id)
+    return sum(
+        request.form.get(exchange_env.carrier) == named
+        for request in exchanges(exchange_env.provider)
+    )
+
+
+def assert_names_none_of(output: str, names: tuple[str, ...]):
+    """No line of `output` names one of `names`, but the auth exchange's diagnostics."""
+    for line in output.splitlines():
+        if any(diagnostic in line for diagnostic in EXCHANGE_DIAGNOSTICS):
+            continue
+        for name in names:
+            assert not re.search(rf"(?<![\w-]){re.escape(name)}(?![\w-])", line), line

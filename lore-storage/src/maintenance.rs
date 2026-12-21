@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use crate::gc_event::GcEventSinkRef;
 use crate::immutable_store::ImmutableStore;
+use crate::immutable_store::StoreError;
 use crate::local::immutable_store::ImmutableStoreCreateOptions;
 
 /// Apply the limits of `options` to `store` and run its background incremental evictor and
@@ -30,7 +31,7 @@ pub fn spawn_gc(store: &Arc<dyn ImmutableStore>, options: &ImmutableStoreCreateO
     let max_size = options.max_size.unwrap_or(0);
     counters.set_caps(max_size, max_capacity, false);
     if max_capacity > 0 {
-        lore_base::lore_debug!(
+        lore_base::lore_trace!(
             "Store evictor enforcing max capacity of {}",
             evictor_capacity(max_capacity)
         );
@@ -44,7 +45,7 @@ pub fn spawn_gc(store: &Arc<dyn ImmutableStore>, options: &ImmutableStoreCreateO
         }
     }
     if max_size > 0 {
-        lore_base::lore_debug!("Store compactor enforcing max size of {max_size}");
+        lore_base::lore_trace!("Store compactor enforcing max size of {max_size}");
         if !counters.compactor_spawned.swap(true, Ordering::AcqRel) {
             drop(lore_base::lore_spawn_nocontext!(compactor(
                 Arc::downgrade(store),
@@ -165,33 +166,104 @@ pub async fn compactor(
     lore_base::lore_debug!("Store compactor exiting");
 }
 
-/// Run eviction, then compaction, in a single pass, so that compaction reclaims the payloads of the
-/// entries eviction removes.
-pub async fn gc(
+/// Run eviction, then compaction, in a single pass, as [`collect`] does, claiming the store as
+/// [`ImmutableStore::evict`] and [`ImmutableStore::compact`] do: eviction and each compaction
+/// step leave a store in use to a later pass, and a compaction step that has begun waits for its
+/// claim to write.
+///
+/// # Errors
+///
+/// `Cancelled` alone, where the cancel of the call the pass runs for stopped it before its end.
+pub fn gc(
     store: Arc<dyn ImmutableStore>,
     max_size: usize,
     max_capacity: usize,
     sync_data: bool,
     sink: Option<GcEventSinkRef>,
-) {
+) -> impl Future<Output = Result<(), StoreError>> {
+    collect(
+        store,
+        max_size,
+        max_capacity,
+        sync_data,
+        sink,
+        |store, max_capacity, sync_data, sink| store.evict(max_capacity, sync_data, sink),
+        |store, max_size, at, sync_data, sink| store.compact(max_size, at, sync_data, sink),
+    )
+}
+
+/// Run eviction, then compaction, in a single pass, as [`collect`] does, waiting for a store in
+/// use, as [`ImmutableStore::evict_waiting_for_store`] and
+/// [`ImmutableStore::compact_waiting_for_store`] do.
+///
+/// # Errors
+///
+/// `Cancelled` alone, where the cancel of the call the pass runs for stopped it before its end.
+pub fn gc_waiting_for_store(
+    store: Arc<dyn ImmutableStore>,
+    max_size: usize,
+    max_capacity: usize,
+    sync_data: bool,
+    sink: Option<GcEventSinkRef>,
+) -> impl Future<Output = Result<(), StoreError>> {
+    collect(
+        store,
+        max_size,
+        max_capacity,
+        sync_data,
+        sink,
+        |store, max_capacity, sync_data, sink| {
+            store.evict_waiting_for_store(max_capacity, sync_data, sink)
+        },
+        |store, max_size, at, sync_data, sink| {
+            store.compact_waiting_for_store(max_size, at, sync_data, sink)
+        },
+    )
+}
+
+/// Run eviction with `evict`, then compaction with `compact`, in a single pass, so that
+/// compaction reclaims the payloads of the entries eviction removes. Compaction runs after a
+/// failed eviction. A failed compaction step is logged and ends the compaction; a later pass takes
+/// up the work left.
+///
+/// # Errors
+///
+/// `Cancelled` alone, where the cancel of the call the pass runs for stopped it before its end. A
+/// compaction step that fails as the cancel stops it ends the compaction as a failed step does.
+async fn collect<Evicting, Compacting>(
+    store: Arc<dyn ImmutableStore>,
+    max_size: usize,
+    max_capacity: usize,
+    sync_data: bool,
+    sink: Option<GcEventSinkRef>,
+    evict: impl FnOnce(Arc<dyn ImmutableStore>, usize, bool, Option<GcEventSinkRef>) -> Evicting,
+    compact: impl Fn(
+        Arc<dyn ImmutableStore>,
+        usize,
+        Option<usize>,
+        bool,
+        Option<GcEventSinkRef>,
+    ) -> Compacting,
+) -> Result<(), StoreError>
+where
+    Evicting: Future<Output = Result<usize, StoreError>>,
+    Compacting: Future<Output = Result<Option<usize>, StoreError>>,
+{
     #[cfg(feature = "test-util")]
     let _task = crate::test_util::store_task(crate::test_util::StoreTask::GcPass);
     if max_capacity > 0 {
-        let _ = store
-            .clone()
-            .evict(max_capacity, sync_data, sink.clone())
-            .await;
+        if let Err(err) = evict(store.clone(), max_capacity, sync_data, sink.clone()).await
+            && err.is_cancelled()
+        {
+            return Err(err);
+        }
         lore_base::lore_debug!("Store evictor done");
     }
 
     if max_size > 0 {
         let mut at = store.clone().compact_resume_at().await;
         loop {
-            match store
-                .clone()
-                .compact(max_size, at, sync_data, sink.clone())
-                .await
-            {
+            match compact(store.clone(), max_size, at, sync_data, sink.clone()).await {
                 Ok(Some(step_at)) => {
                     at = Some(step_at);
                     lore_base::lore_debug!(
@@ -203,6 +275,7 @@ pub async fn gc(
                     lore_base::lore_debug!("Store compactor finished");
                     break;
                 }
+                Err(err) if err.is_cancelled() => return Err(err),
                 Err(err) => {
                     lore_base::lore_warn!("Store compactor failed: {err}");
                     break;
@@ -215,6 +288,7 @@ pub async fn gc(
             counters.rearm_compaction();
         }
     }
+    Ok(())
 }
 
 const MEASURED_UNSET: u64 = u64::MAX;
@@ -468,7 +542,7 @@ impl GcCounters {
         // long-running process.
         let sink = crate::gc_event::current_gc_event_sink();
         drop(lore_base::lore_spawn_nocontext!(async move {
-            gc(store, max_size, max_capacity, sync_data, sink).await;
+            let _ = gc(store, max_size, max_capacity, sync_data, sink).await;
         }));
     }
 }

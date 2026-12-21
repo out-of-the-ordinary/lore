@@ -2,7 +2,6 @@
 // SPDX-License-Identifier: MIT
 use std::sync::Arc;
 
-use async_trait::async_trait;
 use lore_base::runtime::LORE_CONTEXT;
 use lore_base::types::Address;
 use lore_base::types::BranchPoint;
@@ -27,10 +26,8 @@ use lore_revision::node::ROOT_NODE;
 use lore_revision::repository::RepositoryContext;
 use lore_revision::state;
 use lore_revision::state::allow_all_repositories;
-use lore_server::authnz::repository_authorizer::Action;
 use lore_server::authnz::repository_authorizer::AllowAllRepositoryAuthorizer;
 use lore_server::authnz::repository_authorizer::RepositoryAuthorizer;
-use lore_server::authnz::repository_authorizer::VerifiedToken;
 use lore_server::grpc::get_write_token;
 use lore_server::grpc::handlers::branch_push;
 use lore_server::grpc::handlers::branch_push::PushHandler;
@@ -50,6 +47,7 @@ use tonic::Response;
 use tonic::Status;
 
 use crate::store::test_support::test_store_create;
+use crate::util::test_support::HostOnlyAuthorizer;
 
 fn allow_all() -> Arc<dyn RepositoryAuthorizer> {
     Arc::new(AllowAllRepositoryAuthorizer)
@@ -121,10 +119,32 @@ async fn push_merge_revision(
 async fn push_linked_revision(
     repository: &Arc<RepositoryContext>,
     branch_id: BranchId,
+    parents: [Hash; 2],
+    revision_number: u64,
+    files: &[(&str, &[u8])],
+    link: Option<(&str, RepositoryId, Hash, NodeID)>,
+) -> Hash {
+    push_linked_revision_reading(
+        repository,
+        branch_id,
+        parents,
+        revision_number,
+        files,
+        link,
+        BranchId::default(),
+    )
+    .await
+}
+
+/// [`push_linked_revision`] with the link reading `link_branch`.
+async fn push_linked_revision_reading(
+    repository: &Arc<RepositoryContext>,
+    branch_id: BranchId,
     [parent, parent_other]: [Hash; 2],
     revision_number: u64,
     files: &[(&str, &[u8])],
     link: Option<(&str, RepositoryId, Hash, NodeID)>,
+    link_branch: BranchId,
 ) -> Hash {
     let write_token = get_write_token();
     let mut metadata = Metadata::new();
@@ -192,7 +212,7 @@ async fn push_linked_revision(
             .link_add(
                 repository.clone(),
                 link_repository,
-                BranchId::default(),
+                link_branch,
                 link_revision,
                 node_id,
                 LinkFlags::NoFlags,
@@ -617,6 +637,107 @@ async fn three_way_diff_populates_base_and_emits_conflict() {
                 .iter()
                 .any(|item| matches!(item.payload, Some(Payload::Conflict(_)))),
             "expected at least one conflict",
+        );
+    }))
+    .await;
+}
+
+/// Two branches whose recorded branch points share no revision have no base that both histories
+/// hold, so the diff is refused. The stream carries the status, since the base is resolved once
+/// the response has started.
+#[tokio::test]
+async fn three_way_diff_of_histories_that_share_no_revision_is_refused() {
+    let repository = random::<RepositoryId>();
+    let (immutable_store, mutable_store, execution) =
+        test_store_create().await.expect("test stores");
+
+    Box::pin(LORE_CONTEXT.scope(execution, async move {
+        let repository_context = Arc::new(RepositoryContext::new_server_context(
+            immutable_store.clone(),
+            mutable_store.clone(),
+            repository,
+            allow_all_repositories(),
+        ));
+        let main = create_branch(&repository_context, "main", vec![]).await;
+        let main_rev = push_revision(
+            &repository_context,
+            main,
+            Hash::default(),
+            1,
+            &[("file.txt", b"main".as_slice())],
+        )
+        .await;
+        // A second root on a branch of its own, so main's history holds none of its revisions.
+        let other = create_branch(&repository_context, "other", vec![]).await;
+        let other_rev = push_revision(
+            &repository_context,
+            other,
+            Hash::default(),
+            1,
+            &[("file.txt", b"other".as_slice())],
+        )
+        .await;
+        let branch_a = create_branch(
+            &repository_context,
+            "branch_a",
+            vec![BranchPoint {
+                branch: main,
+                revision: main_rev,
+            }],
+        )
+        .await;
+        let a_rev = push_revision(
+            &repository_context,
+            branch_a,
+            main_rev,
+            2,
+            &[("file.txt", b"changed-by-a".as_slice())],
+        )
+        .await;
+        let branch_b = create_branch(
+            &repository_context,
+            "branch_b",
+            vec![BranchPoint {
+                branch: main,
+                revision: other_rev,
+            }],
+        )
+        .await;
+        let b_rev = push_revision(
+            &repository_context,
+            branch_b,
+            other_rev,
+            2,
+            &[("file.txt", b"changed-by-b".as_slice())],
+        )
+        .await;
+
+        let response = handler(
+            make_request(
+                repository,
+                QueryFrom::SignatureFrom(a_rev.into()),
+                QueryTo::SignatureTo(b_rev.into()),
+                false,
+            ),
+            immutable_store,
+            mutable_store,
+            allow_all(),
+            RevisionDiffConfig::default(),
+            DEFAULT_HISTORY_STEP_SIZE,
+            RevisionListAcceleration::default(),
+        )
+        .await
+        .expect("handler ok");
+
+        let status = collect(response)
+            .await
+            .into_iter()
+            .find_map(Result::err)
+            .expect("the stream must end in a status");
+        assert_eq!(
+            status.code(),
+            tonic::Code::FailedPrecondition,
+            "got {status:?}"
         );
     }))
     .await;
@@ -1381,22 +1502,6 @@ async fn partition_table_receiver_dropped_propagates() {
     );
 }
 
-/// Admits the caller to the request's repository and to no repository a link
-/// points into.
-struct HostOnlyAuthorizer;
-
-#[async_trait]
-impl RepositoryAuthorizer for HostOnlyAuthorizer {
-    async fn check_repository_access(
-        &self,
-        _token: Option<&VerifiedToken<'_>>,
-        _repository_id: RepositoryId,
-        _action: Action,
-    ) -> Result<(), Status> {
-        Ok(())
-    }
-}
-
 /// Serializes a revision of a linked repository holding `sub/a.txt`, and
 /// returns it with the node of `sub`. Revisions with the same `contents` mount
 /// the same tree under different signatures.
@@ -1626,6 +1731,138 @@ async fn touched_link_is_announced_to_every_caller() {
     .await;
 }
 
+const MERGED_LINES: &str = "one\ntwo\nthree\nfour\nfive\n";
+
+/// An edit a branch makes to a file's base content.
+type Edit = fn(&str) -> String;
+
+/// Converts `contents` to a file list for a push.
+fn as_files(contents: &[(String, Vec<u8>)]) -> Vec<(&str, &[u8])> {
+    contents
+        .iter()
+        .map(|(name, content)| (name.as_str(), content.as_slice()))
+        .collect()
+}
+
+/// Pushes each of `files` on main, then pushes non-conflicting edits to each on two branches from
+/// main. Returns main's revision, the two branch tips, and the hash of each file's base content.
+/// Only the 3-way merge of a file reads its base content.
+async fn auto_merging_branches(
+    repository: &Arc<RepositoryContext>,
+    files: &[&str],
+) -> (Hash, [Hash; 2], Vec<Hash>) {
+    let bases: Vec<String> = files
+        .iter()
+        .map(|name| format!("{name}\n{MERGED_LINES}"))
+        .collect();
+    let contents = |edit: Edit| -> Vec<(String, Vec<u8>)> {
+        files
+            .iter()
+            .zip(&bases)
+            .map(|(name, base)| (name.to_string(), edit(base).into_bytes()))
+            .collect()
+    };
+
+    let main = create_branch(repository, "main", vec![]).await;
+    let base_files = contents(str::to_string);
+    let main_rev =
+        push_revision(repository, main, Hash::default(), 1, &as_files(&base_files)).await;
+    let mut tips = [Hash::default(); 2];
+    let edits: [(&str, Edit); 2] = [
+        ("branch_a", |base| base.replace("one", "ONE")),
+        ("branch_b", |base| base.replace("five", "FIVE")),
+    ];
+    for (tip, (name, edit)) in tips.iter_mut().zip(edits) {
+        let branch = create_branch(
+            repository,
+            name,
+            vec![BranchPoint {
+                branch: main,
+                revision: main_rev,
+            }],
+        )
+        .await;
+        let edited = contents(edit);
+        *tip = push_revision(repository, branch, main_rev, 1, &as_files(&edited)).await;
+    }
+    let mut base_contents = Vec::with_capacity(bases.len());
+    for base in bases {
+        let address = lore_revision::immutable::write(
+            repository.clone(),
+            lore_storage::Context::default(),
+            bytes::Bytes::from(base),
+            lore_storage::WriteOptions::default(),
+        )
+        .await
+        .expect("immutable::write");
+        base_contents.push(address.hash);
+    }
+    (main_rev, tips, base_contents)
+}
+
+/// Waits until `gated` holds a read, failing rather than hanging if none arrives.
+async fn wait_for_held_read(gated: &crate::store::test_support::GatedGetStore) {
+    tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        gated.wait_for_in_flight(|held| *held > 0),
+    )
+    .await
+    .expect("the producer reaches the gated read");
+}
+
+/// Opens `gated` and asserts that the producer's held read resumes. An aborted producer is never
+/// polled again, so its held read never resumes.
+async fn assert_held_read_resumes(gated: &crate::store::test_support::GatedGetStore) {
+    gated.open();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        gated.wait_for_released(|released| *released > 0),
+    )
+    .await
+    .expect("the producer's held read resumes once the gate opens");
+}
+
+/// Reads `stream` up to its final status, the item a transport ends the response with, and asserts
+/// that the stream stays open after it while `gated` holds the producer's read.
+async fn until_status(
+    stream: &mut RevisionDiffStream,
+    gated: &crate::store::test_support::GatedGetStore,
+) -> Vec<Result<RevisionDiffResponse, Status>> {
+    let mut items = Vec::new();
+    loop {
+        let item = tokio::time::timeout(std::time::Duration::from_secs(10), stream.next())
+            .await
+            .expect("the final status arrives while the producer's read is held")
+            .expect("the stream carries a final status");
+        let ended = item.is_err();
+        items.push(item);
+        if ended {
+            break;
+        }
+    }
+    assert!(gated.in_flight() > 0, "the producer's read is still held");
+    assert!(
+        futures::FutureExt::now_or_never(stream.next()).is_none(),
+        "the stream stays open while the producer's read is held",
+    );
+    items
+}
+
+/// Opens `gated` and asserts that the stream then ends, once the handler has joined its producer.
+async fn assert_ends_once_opened(
+    stream: &mut RevisionDiffStream,
+    gated: &crate::store::test_support::GatedGetStore,
+) {
+    gated.open();
+    let next = tokio::time::timeout(std::time::Duration::from_secs(30), stream.next())
+        .await
+        .expect("the stream ends once the producer's read resumes");
+    assert!(
+        next.is_none(),
+        "nothing follows the final status, got {next:?}"
+    );
+}
+
 mod cancelled_request {
     use lore_revision::runtime::Cancellation;
     use lore_server::util::core_hop::with_request_cancellation;
@@ -1770,4 +2007,611 @@ mod cancelled_request {
         }))
         .await;
     }
+
+    /// If a 3-way diff is cancelled while its producer waits at a point that doesn't accept
+    /// cancellation, CANCELLED is sent without waiting for the producer. The producer's wait is
+    /// left to finish rather than cut off, and the stream ends once the producer has.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_three_way_diff_cancelled_while_producing_answers_cancelled_without_the_diff() {
+        let repository = random::<RepositoryId>();
+        let (immutable_store, mutable_store, execution) =
+            test_store_create().await.expect("test stores");
+
+        Box::pin(LORE_CONTEXT.scope(execution, async move {
+            let repository_context = Arc::new(RepositoryContext::new_server_context(
+                immutable_store.clone(),
+                mutable_store.clone(),
+                repository,
+                allow_all_repositories(),
+            ));
+            let (_, tips, base_contents) =
+                auto_merging_branches(&repository_context, &["merged.txt"]).await;
+            let gated =
+                crate::store::test_support::GatedGetStore::new(immutable_store, base_contents);
+
+            let cancellation = Cancellation::new();
+            let response = with_request_cancellation(
+                cancellation.clone(),
+                handler(
+                    make_request(
+                        repository,
+                        QueryFrom::SignatureFrom(tips[0].into()),
+                        QueryTo::SignatureTo(tips[1].into()),
+                        true,
+                    ),
+                    gated.clone(),
+                    mutable_store,
+                    allow_all(),
+                    RevisionDiffConfig::default(),
+                    DEFAULT_HISTORY_STEP_SIZE,
+                    RevisionListAcceleration::default(),
+                ),
+            )
+            .await
+            .expect("the revisions resolve before the diff starts");
+
+            wait_for_held_read(&gated).await;
+            cancellation.cancel();
+            let mut stream = response.into_inner();
+            let items = until_status(&mut stream, &gated).await;
+            assert_cancelled_without_changes(&items);
+            assert_ends_once_opened(&mut stream, &gated).await;
+        }))
+        .await;
+    }
+}
+
+mod header_lookup_failure {
+    use lore_revision::runtime::Cancellation;
+    use lore_server::util::core_hop::with_request_cancellation;
+
+    use super::*;
+
+    /// If a 3-way diff's header can't be built while its producer waits at a point that doesn't
+    /// accept cancellation, the error is sent without waiting for the producer and the request is
+    /// cancelled. The producer's wait is left to finish rather than cut off, and the stream ends
+    /// once the producer has.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_three_way_diff_whose_header_fails_answers_the_error_without_waiting_for_the_diff() {
+        let repository = random::<RepositoryId>();
+        let (immutable_store, mutable_store, execution) =
+            test_store_create().await.expect("test stores");
+
+        Box::pin(LORE_CONTEXT.scope(execution, async move {
+            let repository_context = Arc::new(RepositoryContext::new_server_context(
+                immutable_store.clone(),
+                mutable_store.clone(),
+                repository,
+                allow_all_repositories(),
+            ));
+            let (main_rev, tips, base_contents) =
+                auto_merging_branches(&repository_context, &["merged.txt"]).await;
+            // The header names the base revision through its metadata, which the producer doesn't
+            // read.
+            let base_metadata =
+                lore_revision::state::State::deserialize(repository_context.clone(), main_rev)
+                    .await
+                    .expect("the base state loads")
+                    .metadata_hash();
+            let gated = crate::store::test_support::GatedGetStore::failing_after_held(
+                immutable_store,
+                base_contents,
+                [base_metadata],
+            );
+
+            let cancellation = Cancellation::new();
+            let response = with_request_cancellation(
+                cancellation.clone(),
+                handler(
+                    make_request(
+                        repository,
+                        QueryFrom::SignatureFrom(tips[0].into()),
+                        QueryTo::SignatureTo(tips[1].into()),
+                        true,
+                    ),
+                    gated.clone(),
+                    mutable_store,
+                    allow_all(),
+                    RevisionDiffConfig::default(),
+                    DEFAULT_HISTORY_STEP_SIZE,
+                    RevisionListAcceleration::default(),
+                ),
+            )
+            .await
+            .expect("the revisions resolve before the diff starts");
+
+            wait_for_held_read(&gated).await;
+            let mut stream = response.into_inner();
+            let items = until_status(&mut stream, &gated).await;
+            let [only] = items.as_slice() else {
+                panic!("the stream carries only the error, got {items:?}");
+            };
+            let status = only.as_ref().expect_err("the stream ends in an error");
+            assert_eq!(status.code(), tonic::Code::Internal, "{status:?}");
+            assert!(
+                cancellation.is_cancelled(),
+                "the request is cancelled so the producer stops",
+            );
+            assert_ends_once_opened(&mut stream, &gated).await;
+        }))
+        .await;
+    }
+}
+
+mod client_stopped_reading {
+    use super::*;
+
+    /// If a 3-way diff's client stops reading while the producer still has work to do, the
+    /// producer finishes its wait without interruption.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_three_way_diff_whose_client_stops_reading_leaves_the_producer_to_finish() {
+        let repository = random::<RepositoryId>();
+        let (immutable_store, mutable_store, execution) =
+            test_store_create().await.expect("test stores");
+
+        Box::pin(LORE_CONTEXT.scope(execution, async move {
+            let repository_context = Arc::new(RepositoryContext::new_server_context(
+                immutable_store.clone(),
+                mutable_store.clone(),
+                repository,
+                allow_all_repositories(),
+            ));
+            let (_, tips, base_contents) =
+                auto_merging_branches(&repository_context, &["a.txt", "b.txt"]).await;
+            // Whichever file the producer merges first is held until the client has gone, which
+            // makes its item undeliverable. The merge after it is held so the producer still has a
+            // read in flight once that item can't be sent.
+            let second = crate::store::test_support::GatedGetStore::passing_first(
+                immutable_store,
+                base_contents.clone(),
+                1,
+            );
+            let first =
+                crate::store::test_support::GatedGetStore::new(second.clone(), base_contents);
+
+            let response = handler(
+                make_request(
+                    repository,
+                    QueryFrom::SignatureFrom(tips[0].into()),
+                    QueryTo::SignatureTo(tips[1].into()),
+                    true,
+                ),
+                first.clone(),
+                mutable_store,
+                allow_all(),
+                RevisionDiffConfig::default(),
+                DEFAULT_HISTORY_STEP_SIZE,
+                RevisionListAcceleration::default(),
+            )
+            .await
+            .expect("the revisions resolve before the diff starts");
+
+            let mut stream = response.into_inner();
+            let header = tokio::time::timeout(std::time::Duration::from_secs(30), stream.next())
+                .await
+                .expect("the header arrives")
+                .expect("the stream carries the header")
+                .expect("the header is not an error");
+            assert!(
+                matches!(header.payload, Some(Payload::Header(_))),
+                "the stream opens with the header, got {header:?}",
+            );
+            wait_for_held_read(&first).await;
+            drop(stream);
+            first.open();
+            wait_for_held_read(&second).await;
+            assert_held_read_resumes(&second).await;
+        }))
+        .await;
+    }
+}
+
+/// Runs `RevisionDiff(from, to)` for a caller `authorizer` admits and returns
+/// the changes it streams at `path`.
+async fn changes_at(
+    repository: RepositoryId,
+    stores: (Arc<dyn ImmutableStore>, Arc<dyn MutableStore>),
+    authorizer: Arc<dyn RepositoryAuthorizer>,
+    (from, to): (Hash, Hash),
+    path: &str,
+) -> Vec<thin_client_v1::DiffChange> {
+    let response = handler(
+        make_request(
+            repository,
+            QueryFrom::SignatureFrom(from.into()),
+            QueryTo::SignatureTo(to.into()),
+            false,
+        ),
+        stores.0,
+        stores.1,
+        authorizer,
+        RevisionDiffConfig::default(),
+        DEFAULT_HISTORY_STEP_SIZE,
+        RevisionListAcceleration::default(),
+    )
+    .await
+    .expect("handler ok");
+    collect(response)
+        .await
+        .into_iter()
+        .filter_map(|item| match item.expect("stream item").payload {
+            Some(Payload::Change(change)) if change.path == path => Some(change),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A link that changes on one branch is reported once at its mount, as a change of the link node
+/// from the pin it left to the pin it took, the same to a caller who may read the linked
+/// repository and to one who may not.
+#[tokio::test]
+async fn a_changed_link_is_reported_once_to_every_caller() {
+    let (immutable_store, mutable_store, execution) =
+        test_store_create().await.expect("test stores");
+
+    Box::pin(LORE_CONTEXT.scope(execution, async move {
+        let linked_repository = |id| {
+            Arc::new(RepositoryContext::new_server_context(
+                immutable_store.clone(),
+                mutable_store.clone(),
+                id,
+                allow_all_repositories(),
+            ))
+        };
+        let (linked_id, other_id) = (random::<RepositoryId>(), random::<RepositoryId>());
+        let (pin, _) = write_linked_revision(&linked_repository(linked_id), 1, b"v1").await;
+        let (new_pin, sub) = write_linked_revision(&linked_repository(linked_id), 2, b"v2").await;
+        let (other_pin, _) = write_linked_revision(&linked_repository(other_id), 1, b"o1").await;
+
+        let cases = [
+            ("re-pinned", (linked_id, new_pin, ROOT_NODE)),
+            ("re-pinned and remounted", (linked_id, new_pin, sub)),
+            (
+                "replaced by a link to another repository",
+                (other_id, other_pin, ROOT_NODE),
+            ),
+        ];
+        for (case, (to_repository, to_pin, mount_source)) in cases {
+            let repository = random::<RepositoryId>();
+            let repository_context = linked_repository(repository);
+            let main = create_branch(&repository_context, "main", vec![]).await;
+            let before = push_linked_revision(
+                &repository_context,
+                main,
+                [Hash::default(); 2],
+                1,
+                &[],
+                Some(("linked", linked_id, pin, ROOT_NODE)),
+            )
+            .await;
+            let after = push_linked_revision(
+                &repository_context,
+                main,
+                [before, Hash::default()],
+                2,
+                &[],
+                Some(("linked", to_repository, to_pin, mount_source)),
+            )
+            .await;
+
+            let mut reported = Vec::new();
+            for authorizer in [
+                allow_all(),
+                Arc::new(HostOnlyAuthorizer) as Arc<dyn RepositoryAuthorizer>,
+            ] {
+                reported.push(
+                    changes_at(
+                        repository,
+                        (immutable_store.clone(), mutable_store.clone()),
+                        authorizer,
+                        (before, after),
+                        "linked",
+                    )
+                    .await,
+                );
+            }
+            let address = |hash: Hash, repository: RepositoryId| model_v1::Address {
+                hash: hash.into(),
+                context: repository.into(),
+            };
+            let [reader, host_only] = reported.try_into().expect("two callers");
+            let [change] = reader.as_slice() else {
+                panic!("{case}: one change at the mount, got {reader:?}");
+            };
+            assert_eq!(
+                (
+                    change.node_type,
+                    change.content_from.clone(),
+                    change.content_to.clone()
+                ),
+                (
+                    thin_client_v1::NodeType::Link as i32,
+                    Some(address(pin, linked_id)),
+                    Some(address(to_pin, to_repository)),
+                ),
+                "{case}",
+            );
+            assert_eq!(host_only, reader, "{case}: the same to every caller");
+        }
+    }))
+    .await;
+}
+
+/// What a 3-way diff reports at a link's mount: the kind of item, then the pin each side of it
+/// leaves, the source's change first.
+type AtMount = (
+    &'static str,
+    Option<model_v1::Address>,
+    Option<model_v1::Address>,
+);
+
+/// Runs the thin-client `RevisionDiff(from, to)` and the legacy `BranchDiff` of the same sides for
+/// a caller `authorizer` admits, and returns what each reports at `path`.
+async fn three_way_at(
+    repository: RepositoryId,
+    stores: (Arc<dyn ImmutableStore>, Arc<dyn MutableStore>),
+    authorizer: Arc<dyn RepositoryAuthorizer>,
+    (from, to): ((BranchId, Hash), (BranchId, Hash)),
+    autoresolve: bool,
+    path: &str,
+) -> (Vec<AtMount>, Vec<AtMount>) {
+    let response = handler(
+        make_request(
+            repository,
+            QueryFrom::SignatureFrom(from.1.into()),
+            QueryTo::SignatureTo(to.1.into()),
+            autoresolve,
+        ),
+        stores.0.clone(),
+        stores.1.clone(),
+        authorizer.clone(),
+        RevisionDiffConfig::default(),
+        DEFAULT_HISTORY_STEP_SIZE,
+        RevisionListAcceleration::default(),
+    )
+    .await
+    .expect("handler ok");
+    let thin = collect(response)
+        .await
+        .into_iter()
+        .filter_map(|item| match item.expect("stream item").payload {
+            Some(Payload::Change(change)) if change.path == path => {
+                Some(("change", change.content_from, change.content_to))
+            }
+            Some(Payload::Conflict(conflict))
+                if conflict
+                    .change_from
+                    .as_ref()
+                    .is_some_and(|change| change.path == path) =>
+            {
+                let pin = |change: Option<thin_client_v1::DiffChange>| {
+                    change.and_then(|change| change.content_to)
+                };
+                Some((
+                    "conflict",
+                    pin(conflict.change_from),
+                    pin(conflict.change_to),
+                ))
+            }
+            _ => None,
+        })
+        .collect();
+
+    let mut request = Request::new(lore_proto::BranchDiffRequest {
+        branch_target: to.0.into(),
+        branch_source: from.0.into(),
+        revision_target: Some(to.1.into()),
+        revision_source: Some(from.1.into()),
+        autoresolve,
+    });
+    request.metadata_mut().insert_bin(
+        REPOSITORY_ID_KEY,
+        tonic::metadata::BinaryMetadataValue::from_bytes(repository.data()),
+    );
+    let legacy =
+        lore_server::grpc::handlers::branch_diff::handler(request, stores.0, stores.1, authorizer)
+            .await
+            .expect("branch diff")
+            .into_inner();
+    let address = |side: &Option<lore_proto::Path>| {
+        side.as_ref().map(|side| {
+            let address = lore_base::types::Address::from(side.address.clone());
+            model_v1::Address {
+                hash: address.hash.into(),
+                context: address.context.into(),
+            }
+        })
+    };
+    let at_path = |diff: &lore_proto::PathDiff| {
+        diff.to
+            .as_ref()
+            .or(diff.from.as_ref())
+            .is_some_and(|side| side.path == path)
+    };
+    let legacy = legacy
+        .diffs
+        .iter()
+        .filter(|diff| at_path(diff))
+        .map(|diff| ("change", address(&diff.from), address(&diff.to)))
+        .chain(
+            legacy
+                .conflicts
+                .iter()
+                .filter(|conflict| conflict.diff_base.as_ref().is_some_and(at_path))
+                .map(|conflict| {
+                    let pin = |diff: &Option<lore_proto::PathDiff>| {
+                        diff.as_ref().and_then(|diff| address(&diff.to))
+                    };
+                    (
+                        "conflict",
+                        pin(&conflict.diff_base),
+                        pin(&conflict.diff_compare),
+                    )
+                }),
+        )
+        .collect();
+    (thin, legacy)
+}
+
+/// A 3-way diff reports a link either side changed once at its mount, as a change where the
+/// source alone changed it, as a conflict where the two leave different links, and not at all
+/// where the two leave it alike, the same to a caller who may read the linked repository and to
+/// one who may not.
+#[tokio::test]
+async fn a_link_either_side_changed_is_reported_once_in_a_three_way_diff() {
+    let (immutable_store, mutable_store, execution) =
+        test_store_create().await.expect("test stores");
+
+    Box::pin(LORE_CONTEXT.scope(execution, async move {
+        let linked_id = random::<RepositoryId>();
+        let linked = Arc::new(RepositoryContext::new_server_context(
+            immutable_store.clone(),
+            mutable_store.clone(),
+            linked_id,
+            allow_all_repositories(),
+        ));
+        let (pin, _) = write_linked_revision(&linked, 1, b"v1").await;
+        let (new_pin, sub) = write_linked_revision(&linked, 2, b"v2").await;
+        let (other_pin, _) = write_linked_revision(&linked, 3, b"v3").await;
+        let other_branch = BranchId::from(uuid::Uuid::now_v7());
+        let address = |hash: Hash| {
+            Some(model_v1::Address {
+                hash: hash.into(),
+                context: linked_id.into(),
+            })
+        };
+
+        // The link each side leaves, as its pin, mount source and branch, what the diff reports at
+        // the mount, and whether the legacy `BranchDiff`, which takes branch moves from the source
+        // alone, reports the same.
+        let cases = [
+            (
+                "the source re-pins",
+                (new_pin, ROOT_NODE, BranchId::default()),
+                (pin, ROOT_NODE, BranchId::default()),
+                vec![("change", address(pin), address(new_pin))],
+                true,
+            ),
+            (
+                "the source moves only the branch",
+                (pin, ROOT_NODE, other_branch),
+                (pin, ROOT_NODE, BranchId::default()),
+                vec![("change", address(pin), address(pin))],
+                true,
+            ),
+            (
+                "both move only the branch, alike",
+                (pin, ROOT_NODE, other_branch),
+                (pin, ROOT_NODE, other_branch),
+                vec![],
+                false,
+            ),
+            (
+                "the source moves only the branch and the target re-pins",
+                (pin, ROOT_NODE, other_branch),
+                (new_pin, ROOT_NODE, BranchId::default()),
+                vec![("conflict", address(pin), address(new_pin))],
+                false,
+            ),
+            (
+                "the source re-pins and the target moves only the branch",
+                (new_pin, ROOT_NODE, BranchId::default()),
+                (pin, ROOT_NODE, other_branch),
+                vec![("conflict", address(new_pin), address(pin))],
+                false,
+            ),
+            (
+                "both re-pin to different pins",
+                (new_pin, ROOT_NODE, BranchId::default()),
+                (other_pin, ROOT_NODE, BranchId::default()),
+                vec![("conflict", address(new_pin), address(other_pin))],
+                true,
+            ),
+            (
+                "both re-pin to one pin with different mounts",
+                (new_pin, ROOT_NODE, BranchId::default()),
+                (new_pin, sub, BranchId::default()),
+                vec![("conflict", address(new_pin), address(new_pin))],
+                true,
+            ),
+        ];
+        for (
+            case,
+            (source_pin, source_mount, source_branch),
+            (target_pin, target_mount, target_branch),
+            expected,
+            legacy_alike,
+        ) in cases
+        {
+            let repository = random::<RepositoryId>();
+            let context = Arc::new(RepositoryContext::new_server_context(
+                immutable_store.clone(),
+                mutable_store.clone(),
+                repository,
+                allow_all_repositories(),
+            ));
+            let main = create_branch(&context, "main", vec![]).await;
+            let base = push_linked_revision(
+                &context,
+                main,
+                [Hash::default(); 2],
+                1,
+                &[],
+                Some(("linked", linked_id, pin, ROOT_NODE)),
+            )
+            .await;
+            let stack = vec![BranchPoint {
+                branch: main,
+                revision: base,
+            }];
+            let branch_a = create_branch(&context, "branch_a", stack.clone()).await;
+            let source = push_linked_revision_reading(
+                &context,
+                branch_a,
+                [base, Hash::default()],
+                1,
+                &[("a.txt", b"a".as_slice())],
+                Some(("linked", linked_id, source_pin, source_mount)),
+                source_branch,
+            )
+            .await;
+            let branch_b = create_branch(&context, "branch_b", stack).await;
+            let target = push_linked_revision_reading(
+                &context,
+                branch_b,
+                [base, Hash::default()],
+                1,
+                &[("b.txt", b"b".as_slice())],
+                Some(("linked", linked_id, target_pin, target_mount)),
+                target_branch,
+            )
+            .await;
+
+            for autoresolve in [false, true] {
+                for (caller, authorizer) in [
+                    ("reader", allow_all()),
+                    (
+                        "host-only",
+                        Arc::new(HostOnlyAuthorizer) as Arc<dyn RepositoryAuthorizer>,
+                    ),
+                ] {
+                    let (thin, legacy) = three_way_at(
+                        repository,
+                        (immutable_store.clone(), mutable_store.clone()),
+                        authorizer,
+                        ((branch_a, source), (branch_b, target)),
+                        autoresolve,
+                        "linked",
+                    )
+                    .await;
+                    let context = format!("{case}, autoresolve {autoresolve}, {caller} caller");
+                    assert_eq!(thin, expected, "RevisionDiff: {context}");
+                    if legacy_alike {
+                        assert_eq!(legacy, expected, "BranchDiff: {context}");
+                    }
+                }
+            }
+        }
+    }))
+    .await;
 }

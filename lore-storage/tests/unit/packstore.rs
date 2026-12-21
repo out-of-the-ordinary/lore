@@ -5,11 +5,14 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use lore_base::test_util::TempDir;
+use lore_storage::CallerBuffer;
+use lore_storage::fs_util::RETRY_LIMIT;
 use lore_storage::packstore::PackStore;
 use lore_storage::packstore::PackfileSize;
 use lore_storage::test_util::PausePoint;
 use lore_storage::test_util::fail_directory_stats;
 use lore_storage::test_util::fail_packfile_opens;
+use lore_storage::test_util::fail_packfile_opens_transiently;
 use lore_storage::test_util::fail_packfile_stats;
 use lore_storage::test_util::fail_packfile_syncs;
 use lore_storage::test_util::fail_packfile_writes;
@@ -93,6 +96,96 @@ async fn a_write_after_a_failed_packfile_open_opens_one() {
 
     assert_eq!(packstore.store(payload(3)).await.unwrap().id, 2);
     limit_packfile_size(0);
+}
+
+/// An open of a packfile that fails transiently, as on Windows while another handle holds the
+/// file without sharing writes, is tried again, so the load of the packfiles that a read makes
+/// succeeds rather than failing the read.
+#[tokio::test]
+async fn a_read_after_a_transiently_failed_packfile_open_loads_the_payload() {
+    let dir = TempDir::new("packstore-open-transient-");
+    {
+        let packstore = PackStore::new(Some(dir.to_path_buf()), 1, None);
+        assert_eq!(packstore.store(payload(1)).await.unwrap().id, 1);
+    }
+
+    let packstore = PackStore::new(Some(dir.to_path_buf()), 1, None);
+    fail_packfile_opens_transiently(2);
+    assert_eq!(packstore.load(1, 0, 64).await.unwrap(), payload(1));
+}
+
+/// An open of a packfile that fails transiently is tried once inline and then as many times as
+/// the retry limit allows: a read loads the packfiles while the last attempt succeeds, and fails
+/// once every attempt has failed.
+#[tokio::test(start_paused = true)]
+async fn a_packfile_open_is_tried_again_up_to_the_retry_limit() {
+    let dir = TempDir::new("packstore-open-transient-limit-");
+    {
+        let packstore = PackStore::new(Some(dir.to_path_buf()), 1, None);
+        assert_eq!(packstore.store(payload(1)).await.unwrap().id, 1);
+    }
+
+    let packstore = PackStore::new(Some(dir.to_path_buf()), 1, None);
+    fail_packfile_opens_transiently(RETRY_LIMIT + 2);
+    assert!(packstore.load(1, 0, 64).await.unwrap_err().is_internal());
+    fail_packfile_opens_transiently(RETRY_LIMIT + 1);
+    assert_eq!(packstore.load(1, 0, 64).await.unwrap(), payload(1));
+}
+
+/// An open of a packfile that fails other than transiently is not tried again: the read that
+/// loads the packfiles fails, and a later read loads them.
+#[tokio::test]
+async fn a_read_after_a_failed_packfile_open_fails_and_the_next_loads_the_payload() {
+    let dir = TempDir::new("packstore-open-failed-");
+    {
+        let packstore = PackStore::new(Some(dir.to_path_buf()), 1, None);
+        assert_eq!(packstore.store(payload(1)).await.unwrap().id, 1);
+    }
+
+    let packstore = PackStore::new(Some(dir.to_path_buf()), 1, None);
+    fail_packfile_opens(1);
+    assert!(packstore.load(1, 0, 64).await.unwrap_err().is_internal());
+    assert_eq!(packstore.load(1, 0, 64).await.unwrap(), payload(1));
+}
+
+/// A packfile another handle holds open without sharing writes, as a virus scanner or a search
+/// indexer does, loads once that handle lets go after the first open failed, rather than failing
+/// the read that loads it.
+#[cfg(target_family = "windows")]
+#[tokio::test]
+async fn a_read_of_a_packfile_another_handle_holds_loads_once_it_lets_go() {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::Ordering;
+
+    use lore_storage::test_util::on_transient_packfile_open_failure;
+    use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
+    let dir = TempDir::new("packstore-open-shared-");
+    {
+        let packstore = PackStore::new(Some(dir.to_path_buf()), 1, None);
+        assert_eq!(packstore.store(payload(1)).await.unwrap().id, 1);
+    }
+    let held = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ)
+        .open(dir.join("pack").join("1"))
+        .expect("hold the packfile");
+    let let_go = Arc::new(AtomicBool::new(false));
+    let letting_go = Arc::clone(&let_go);
+    on_transient_packfile_open_failure(move || {
+        drop(held);
+        letting_go.store(true, Ordering::Release);
+    });
+
+    let packstore = PackStore::new(Some(dir.to_path_buf()), 1, None);
+    let loaded = tokio::time::timeout(Duration::from_secs(60), packstore.load(1, 0, 64))
+        .await
+        .expect("the load ends once the handle lets go");
+    assert!(
+        let_go.load(Ordering::Acquire),
+        "the first open fails while the handle holds it"
+    );
+    assert_eq!(loaded.unwrap(), payload(1));
 }
 
 /// Truncating a packfile discards every empty packfile at the end, keeping the minimum count
@@ -506,6 +599,97 @@ async fn a_packfile_in_memory_stops_at_the_size_limit() {
             payload(byte)
         );
     }
+}
+
+/// A packfile held in memory reads back each payload whole, by `load` and by `load_into`, a payload
+/// that lies across two of its segments included, and the whole of what it holds in one read, and
+/// reserves less than twice what it holds. Payloads of 4, 4 and 6 bytes go in segments of 4, 4 and
+/// 8 bytes, so the next payload of 4 bytes lies in the last 2 bytes of the third segment and the
+/// first 2 of a fourth, of 16 bytes. A read of a range it does not hold all of fails: before any
+/// write, at or past the end, and running past the end from inside a segment.
+#[tokio::test]
+async fn a_packfile_in_memory_reads_back_payloads_across_its_segments() {
+    let packstore = PackStore::new(None, 1, None);
+    assert!(packstore.load(1, 0, 4).await.unwrap_err().is_internal());
+
+    let mut stored = vec![];
+    let mut written = vec![];
+    for (byte, size) in (1u8..).zip([4usize, 4, 6, 4, 9, 1, 30, 17]) {
+        let payload = Bytes::from(vec![byte; size]);
+        stored.push((packstore.store(payload.clone()).await.unwrap(), payload));
+        written.extend(vec![byte; size]);
+    }
+
+    for (at, payload) in &stored {
+        let size = payload.len() as u32;
+        assert_eq!(
+            &packstore.load(at.id, at.offset, size).await.unwrap(),
+            payload
+        );
+        let mut buffer = vec![0u8; payload.len()];
+        // SAFETY: the buffer outlives the read and nothing else touches it until `dst` is dropped.
+        let mut dst = unsafe { CallerBuffer::new(buffer.as_mut_ptr(), buffer.len()) };
+        packstore
+            .load_into(at.id, at.offset, size, &mut dst)
+            .await
+            .unwrap();
+        drop(dst);
+        assert_eq!(buffer, payload.as_ref());
+    }
+    assert_eq!(
+        packstore.load(1, 0, written.len() as u32).await.unwrap(),
+        written
+    );
+
+    let (held, reserved) = packstore.memory_held_and_reserved().await;
+    assert_eq!(held, 75);
+    assert!(reserved < 2 * held, "{reserved} bytes reserved for {held}");
+    for (offset, size) in [(75, 1), (76, 1), (100, 1), (73, 4), (62, 14)] {
+        assert!(
+            packstore
+                .load(1, offset, size)
+                .await
+                .unwrap_err()
+                .is_internal(),
+            "{size} bytes at {offset}"
+        );
+    }
+    let mut buffer = vec![0u8; 4];
+    // SAFETY: the buffer outlives the read and nothing else touches it until `dst` is dropped.
+    let mut dst = unsafe { CallerBuffer::new(buffer.as_mut_ptr(), buffer.len()) };
+    assert!(
+        packstore
+            .load_into(1, 73, 4, &mut dst)
+            .await
+            .unwrap_err()
+            .is_internal()
+    );
+}
+
+/// A packfile held in memory opens no segment larger than it takes before its size limit, unless a
+/// payload needs it: with a limit of 96 bytes, payloads of 48 and 40 bytes go in segments of 48,
+/// and the next payload of 16 bytes, which still starts below the limit, fills the second segment
+/// and puts its last 8 bytes in a segment of 8 bytes, not one of 96.
+#[tokio::test]
+async fn a_packfile_in_memory_reserves_less_than_its_size_limit_and_a_payload() {
+    limit_packfile_size(96);
+    let packstore = PackStore::new(None, 1, None);
+
+    for (byte, size) in (1u8..).zip([48usize, 40, 16]) {
+        let at = packstore
+            .store(Bytes::from(vec![byte; size]))
+            .await
+            .unwrap();
+        assert_eq!(at.id, 1);
+    }
+    limit_packfile_size(0);
+
+    let (held, reserved) = packstore.memory_held_and_reserved().await;
+    assert_eq!(held, 104);
+    assert!(
+        reserved < 96 + 48,
+        "{reserved} bytes reserved for {held}, under a limit of 96"
+    );
 }
 
 /// A write abandoned in flight holds the packfile list until the driver is done with its buffer,

@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING
 
 from lore_parsers import (
     SharedStoreList,
+    assert_store_lists_instance,
     parse_jsonl,
     parse_shared_store_list,
     parse_status_json,
@@ -38,12 +39,12 @@ def commit_and_push_files(
     repo: "Lore", files: list[str], directories: tuple[str, ...] = ()
 ) -> None:
     """Commits and pushes `files`, each holding its own path, and the empty
-    `directories`."""
+    `directories`, staged and committed offline."""
     repo.write_files({path: path for path in files})
     for path in directories:
         repo.make_dirs(path)
-    repo.stage(scan=True)
-    repo.commit()
+    repo.stage(scan=True, offline=True)
+    repo.commit(offline=True)
     repo.push()
 
 
@@ -90,8 +91,9 @@ def unstaged_actions(repo: "Lore", path: str) -> list[tuple[str, str]]:
     return [(entry["path"], entry["action"]) for entry in unstaged_entries(repo, path)]
 
 
-def status_paths(repo: "Lore", flag: str, offline: bool = False) -> list[str]:
-    """The paths `status` reports with `flag` set, sorted."""
+def status_paths(repo: "Lore", flag: str, offline: bool = True) -> list[str]:
+    """The paths of the local file entries `status` reports with `flag` set, sorted. Runs `status`
+    with `--offline` where `offline`."""
     return sorted(
         entry["path"]
         for entry in parse_status_json(repo.status(json=True, offline=offline))
@@ -108,6 +110,23 @@ def is_executable(repo: "Lore", path: str) -> bool:
     return bool(os.stat(os.path.join(repo.path, path)).st_mode & stat.S_IXUSR)
 
 
+def assert_merges_agree(control: "Lore", merged: "Lore"):
+    """The merge `merged` made under a view leaves the tree the merge `control`
+    made with no view leaves."""
+    output = control.revision_diff(
+        merged.branch_info().local_latest, target=control.branch_info().local_latest
+    )
+    differences = [
+        line
+        for line in output.splitlines()
+        if line[:2] in {"A ", "M ", "D ", "V ", "C "}
+    ]
+    assert not differences, (
+        "the merge under the view left a tree other than the merge with no view:\n"
+        + output
+    )
+
+
 def view_file(scratch_dir, name: str, rules: list[str]) -> str:
     """A view filter file holding `rules`, one per line, beside the repositories.
 
@@ -121,10 +140,12 @@ def view_file(scratch_dir, name: str, rules: list[str]) -> str:
     return path
 
 
-def status_by_path(repo: "Lore", **kwargs) -> dict[str, dict]:
-    """The `status` entries keyed by path."""
+def status_by_path(repo: "Lore", offline: bool = True, **kwargs) -> dict[str, dict]:
+    """The local file entries `status` reports, keyed by path. Runs `status` with `--offline`
+    where `offline`."""
     return {
-        e.get("path"): e for e in parse_status_json(repo.status(json=True, **kwargs))
+        e.get("path"): e
+        for e in parse_status_json(repo.status(json=True, offline=offline, **kwargs))
     }
 
 
@@ -181,6 +202,34 @@ def get_unstage_counts(output: str) -> dict:
     events = parse_jsonl(output, "fileUnstageEnd")
     assert len(events) == 1, f"Expected 1 fileUnstageEnd event, got {len(events)}"
     return events[0]["count"]
+
+
+#: The size of each metadata value `hold_large_metadata` sets, with one per command line, which keeps
+#: each command line well under the shortest limit of the platforms the tests run on.
+HELD_METADATA_VALUE_SIZE = 20_000
+
+#: How many values `hold_large_metadata` sets: together they stay under the 1 MiB metadata limit
+#: with the keys a commit writes, and go over it with an entry of `CALLER_ENTRY_SIZE` beside them.
+HELD_METADATA_VALUES = 52
+
+#: The size of a metadata value a test passes on the command line beside held metadata.
+CALLER_ENTRY_SIZE = 10_000
+
+
+def hold_large_metadata(repo: "Lore") -> None:
+    """Sets the keys `held-<index>` on the staged revision of `repo`, one command per key, to
+    `HELD_METADATA_VALUES` values of `HELD_METADATA_VALUE_SIZE` characters."""
+    for index in range(HELD_METADATA_VALUES):
+        repo.revision_metadata_set(
+            [f"held-{index}", "h" * HELD_METADATA_VALUE_SIZE], offline=True
+        )
+
+
+def metadata_value(output: str) -> str:
+    """The value from a single-key `revision metadata get`, which prints the
+    key's display label ahead of it."""
+    _, _, value = output.partition(":")
+    return value.strip()
 
 
 def revision_metadata_keys(repo: "Lore") -> set[str]:
@@ -249,6 +298,63 @@ def store_listing(stores: SharedStoreList, instance: "Lore") -> str | None:
         if any(os.path.realpath(path) == wanted for _, path in entry.instances or []):
             return store
     return None
+
+
+def register_a_file_as_a_shared_store(global_dir_name: str) -> Path:
+    """Adds an entry to the shared store registry of `global_dir_name`, after
+    the entries already there, whose path is an empty file, and returns that
+    path. No store can be opened at a file. The file lies in the global
+    directory, which the harness removes when the test ends."""
+    broken_store = Path(global_dir_name) / "a-file-in-place-of-a-shared-store"
+    broken_store.write_text("")
+    registry_path = Path(global_dir_name) / "data" / "stores" / "registry.toml"
+    registry_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(registry_path, "a") as registry_file:
+        registry_file.write(
+            f"\n[[entries]]\nremote_url = \"lore://broken\"\npath = '{broken_store}'\n"
+        )
+    return broken_store
+
+
+def shared_stores_listed_in_text_and_json(repo: "Lore") -> tuple[str, str]:
+    """The output of `lore shared-store list --include-instances true` run in
+    `repo`, as text and with `--json`."""
+    command = ["shared-store", "list", "--include-instances", "true"]
+    return repo.run(command), repo.run(command, json=True)
+
+
+def assert_shared_store_list_reports_a_mounted_instance(
+    repo: "Lore", mounted: "Lore", vfs: str
+):
+    """Check how `lore shared-store list --include-instances true` lists
+    `mounted`, an instance cloned from `repo` over a shared store. The running
+    service has mounted it with `vfs`, which is `swfs` or `fuse`. While the
+    service runs, the listing gives the instance's VFS and lists it as mounted.
+    Once the service has stopped, the listing still gives the VFS, with an
+    unknown mount state: only a service holds the mounts. An ordinary instance
+    over the same store lists as not mounted both times, and its line ends at
+    its path.
+
+    Clones an ordinary instance from `repo` over the shared store, and stops
+    the service of `repo`. Both listings run from the ordinary instance with
+    relaying off. A running service still runs the first, as the listing goes
+    to a service that is already running. An instance that `Lore.clone` returns
+    shares its origin's environment, so the ordinary instance gets an
+    environment of its own."""
+    ordinary = repo.clone(use_shared_store=True)
+    ordinary.environment_vars = {
+        **ordinary.environment_vars,
+        "LORE_USE_SERVICE": "0",
+    }
+
+    text, in_service = shared_stores_listed_in_text_and_json(ordinary)
+    assert_store_lists_instance(text, in_service, mounted.path, vfs, "mounted")
+    assert_store_lists_instance(text, in_service, ordinary.path, "none", "notMounted")
+
+    repo.service_stop()
+    text, in_process = shared_stores_listed_in_text_and_json(ordinary)
+    assert_store_lists_instance(text, in_process, mounted.path, vfs, "unknown")
+    assert_store_lists_instance(text, in_process, ordinary.path, "none", "notMounted")
 
 
 def shared_stores_listed_outside_the_service(

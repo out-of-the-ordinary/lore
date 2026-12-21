@@ -34,6 +34,7 @@ use lore_revision::relay::EventDispatcher;
 use lore_revision::service_state::ServiceStateImpl;
 use lore_revision::util::config::SaveableConfig;
 
+use crate::call::armed;
 use crate::call::no_repository_call;
 use crate::interface::LoreArray;
 use crate::interface::LoreEvent;
@@ -191,7 +192,8 @@ pub enum ServiceStopError {
 /// something holds it refuses the stop with `MountsBusy`, unless the global
 /// `force` argument is set, which detaches busy mounts lazily. Fails with
 /// `ServiceUnavailable` while a move of the external root holds the service
-/// socket.
+/// socket, and where the service closes the connection without answering, as a
+/// service of an earlier release or one that is stopping does.
 ///
 /// # Events
 ///
@@ -457,7 +459,12 @@ fn set_external_directory_local(
     args: LoreServiceSetExternalDirectoryArgs,
     callback: LoreEventCallback,
 ) -> impl Future<Output = i32> {
-    set_external_directory_until(globals, args, callback, std::future::pending())
+    armed(set_external_directory_until(
+        globals,
+        args,
+        callback,
+        std::future::pending(),
+    ))
 }
 
 /// [`set_external_directory`], with `termination`, which cancels the move: completed before the
@@ -934,4 +941,48 @@ async fn quit_local(
         Ok::<(), ServiceProcessError>(())
     })
     .await
+}
+
+/// [`run`] and [`set_external_directory_until`], boxed so that a test binary awaits them without
+/// compiling them again.
+///
+/// The service's run holds its start-up and its shutdown, and the move of the external directories
+/// is generic over its termination. Awaited inline, each future is compiled again in
+/// every test binary that awaits it. Each function here is neither generic nor inlined, so its
+/// boxed future is compiled once, in this crate.
+#[cfg(feature = "test-util")]
+pub mod test_util {
+    use lore_revision::BoxFuture;
+    use lore_revision::interface::LoreGlobalArgs;
+
+    use super::LoreServiceRunArgs;
+    use super::LoreServiceSetExternalDirectoryArgs;
+    use crate::interface::LoreEventCallback;
+
+    /// [`super::run`], boxed.
+    #[inline(never)]
+    pub fn run(
+        globals: LoreGlobalArgs,
+        args: LoreServiceRunArgs,
+        callback: LoreEventCallback,
+    ) -> BoxFuture<'static, i32> {
+        Box::pin(super::run(globals, args, callback))
+    }
+
+    /// [`super::set_external_directory_until`], boxed, with `termination` boxed as well, so that
+    /// one form serves every termination a test passes.
+    #[inline(never)]
+    pub fn set_external_directory_until(
+        globals: LoreGlobalArgs,
+        args: LoreServiceSetExternalDirectoryArgs,
+        callback: LoreEventCallback,
+        termination: BoxFuture<'static, ()>,
+    ) -> BoxFuture<'static, i32> {
+        Box::pin(super::set_external_directory_until(
+            globals,
+            args,
+            callback,
+            termination,
+        ))
+    }
 }

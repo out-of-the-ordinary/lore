@@ -24,6 +24,7 @@ use crate::node::ROOT_NODE;
 use crate::repository::RepositoryContext;
 use crate::repository::RepositoryWriteToken;
 use crate::revision;
+use crate::runtime::check_cancelled;
 use crate::state;
 use crate::util;
 use crate::util::path::RelativePath;
@@ -172,6 +173,10 @@ async fn host_file_info(destination: &Path) -> Result<FileInfo, WriteError> {
     }
 }
 
+/// Writes `path` of `options.revision`, or of the staged tree, to `output`.
+///
+/// A cancel of the call stops it while it resolves the revision, before it writes, and between two
+/// fragments of a file of several fragments.
 pub(crate) async fn write_file(
     repository: Arc<RepositoryContext>,
     token: Option<&RepositoryWriteToken>,
@@ -192,10 +197,13 @@ pub(crate) async fn write_file(
         )
         .await
         .map_err(|err| {
-            forward_refusal_or(err, "resolving the revision", |_err| {
-                WriteError::from(RevisionNotFound {
-                    revision: revision.clone(),
-                })
+            forward_refusal_or_cancel(err, "resolving the revision", |err| {
+                WriteError::RevisionNotFound(
+                    RevisionNotFound {
+                        revision: revision.clone(),
+                    }
+                    .chain_err_from(err, "revision not found"),
+                )
             })
         })?;
         (resolved, Hash::default())
@@ -247,6 +255,7 @@ pub(crate) async fn write_file(
         .into());
     }
 
+    check_cancelled()?;
     if let Some(tracked) = &tracked {
         with_operation(repository.file_system(), async |operation| {
             require_free_destination(
@@ -316,6 +325,12 @@ pub fn write_file_boxed(
     Box::pin(write_file(repository, token, path, output, options))
 }
 
+/// Writes the content `address` names to `output`.
+///
+/// A cancel of the call stops it before it writes and between two fragments of a file of several
+/// fragments: `output` is left as it was, but with direct write, which leaves it part written. A
+/// file of one fragment is written whole once its write starts, and once written, nothing stops
+/// the call before it reports the write.
 pub async fn write_address(
     repository: Arc<RepositoryContext>,
     token: Option<&RepositoryWriteToken>,
@@ -333,6 +348,7 @@ pub async fn write_address(
 
     let (destination, tracked) = write_destination(repository.require_path()?, output.as_str())?;
 
+    check_cancelled()?;
     if let Some(tracked) = &tracked {
         with_operation::<_, WriteError, _>(repository.file_system(), async |operation| {
             require_free_destination(

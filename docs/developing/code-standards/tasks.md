@@ -17,6 +17,7 @@ described below) to ensure `LORE_CONTEXT` propagation.
 | `lore_spawn_guarded!(task)` | Spawn task that must complete before runtime shutdown |
 | `lore_spawn_nocontext!(task)`, `lore_spawn_core_nocontext!(task)`, `lore_spawn_net_nocontext!(task)` | Spawn a task that reads no context and belongs to no call, on the current, core or net runtime |
 | `lore_drain_tasks!(tasks, err)` | Drain JoinSet, propagate first error |
+| `lore_drain_tasks!(tasks, err, on_value)` | Drain JoinSet, hand each task's value to `on_value`, propagate first error |
 | `lore_limit_drain_tasks!(tasks, max, err)` | Non-blocking drain with bounded concurrency |
 
 All `lore_spawn!` variants automatically propagate `LORE_CONTEXT` if one is set in the calling task. If no context is
@@ -36,6 +37,7 @@ kind of work has one home:
 | Network transport: QUIC endpoints, tonic channels and anything that dials out | Net runtime | Built under `lore_spawn_net!`. Request futures are awaited from core |
 | File I/O | `lore-io` engine | `lore-io` calls, not `tokio::fs` or `std::fs` |
 | Blocking OS calls with no async form: keyring, AWS SDK initialization, IPC pipe reads, a `flock` | Core blocking pool, a few threads for the whole process (`CORE_BLOCKING_THREADS`) | `lore_spawn_blocking!` |
+| A blocking wait that lasts as long as the service or process, such as the service's accept loop | A thread of its own, outside the thread limit (`LORE_MAX_THREADS`), as the log writer, heap reap and FUSE notify threads are: one thread beside those the limit grants the pools, so N+1 where the pools take all of a limit of N | `std::thread::Builder`. The thread must enter the core runtime (`core.enter()` on the `core_runtime()` handle) before it spawns: a tokio call that reads the current runtime, such as a timer or `Handle::current()`, panics on a thread with none entered. Where the work belongs to a call, it runs a closure made by `spawned_blocking_task` |
 
 ### CPU work runs inline, and is bounded first
 
@@ -77,9 +79,9 @@ Join every task a function spawns before the function returns, on every return p
 for through a counter or a notification instead, is a defect. Only a task spawned to keep running in the background
 outlives the function that spawned it, and that is rare.
 
-Prefer `JoinSet` over storing individual `JoinHandle`s for multi-task coordination. Use `lore_drain_tasks!` for simple
-parallel operations with first-error semantics. When you need to process individual results, drain the JoinSet manually
-with `join_next().await`.
+Prefer `JoinSet` over storing individual `JoinHandle`s for multi-task coordination. Use `lore_drain_tasks!` for parallel
+operations with first-error semantics, with an `on_value` closure when you need each task's value. Drain the JoinSet
+manually with `join_next().await` where a result needs more than a closure.
 
 ## Task cancellation
 
@@ -93,7 +95,7 @@ than one such task, spawn them into a `DetachingJoinSet` (from `lore_base::runti
 dropped. The owner still joins them before it returns: they are detached only where the owner is dropped first. Other
 tasks go in a `JoinSet`, which aborts them when dropped.
 
-A panic aborts the process: the release profile, which the shipped build inherits, sets `panic = "abort"`. So no task
+A panic aborts the process: the shipped build's profile, `release-lto`, sets `panic = "abort"`. So no task
 carries a guard against a panic, and no test checks what a panic that unwinds leaves.
 
 Stop request work through the request's cancellation rather than by aborting its tasks. A spawned task inherits the

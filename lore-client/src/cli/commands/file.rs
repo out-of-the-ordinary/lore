@@ -462,7 +462,8 @@ pub struct FileResetArgs {
 
     /// If given, the files will be reset to the last point of merge
     /// from this branch, or the branch point from this branch if no
-    /// merge has been performed.
+    /// merge has been performed. The branch is one the current branch
+    /// was created from, or one created from the current branch.
     #[clap(long, value_name = "branch")]
     last_merged_from: Option<String>,
 
@@ -972,6 +973,16 @@ pub fn handle_file_info(globals: LoreGlobalArgs, args: &FileInfoArgs) -> u8 {
                     anstyle::Reset,
                     status.join(", ")
                 );
+                if !data.link_repository.is_zero() {
+                    println!(
+                        "{}Linked from:{} {} ({}) at revision {}",
+                        CommonStyles::HEADERS,
+                        anstyle::Reset,
+                        display_path(data.link_path.as_str()),
+                        data.link_repository,
+                        data.link_revision
+                    );
+                }
             }
             LoreEvent::Metadata(data) => print_metadata(data, None, None),
             LoreEvent::Maintenance(data) => {

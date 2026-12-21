@@ -9,19 +9,27 @@ use crate::errors::InvalidArguments;
 use crate::errors::LockNotFound;
 use crate::errors::LockNotOwned;
 use crate::errors::SlowDown;
+use crate::errors::Unavailable;
 use crate::lore::BranchId;
 use crate::lore::Hash;
 use crate::lore::RepositoryId;
 
+pub mod causal;
 pub mod file;
 pub mod util;
 
+/// What a lock store can fail with. [`InvalidArguments`] is a request the store refuses,
+/// [`LockNotFound`] a lock that doesn't exist and [`LockNotOwned`] one another owner holds.
+/// [`SlowDown`] is a store that sheds a call under load, and [`Unavailable`] one that couldn't be
+/// reached, didn't answer in time or failed on its side: a retry can clear either. Any other
+/// failure is internal.
 #[error_set]
 pub enum LockError {
     InvalidArguments,
     LockNotFound,
     LockNotOwned,
     SlowDown,
+    Unavailable,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -47,6 +55,9 @@ pub enum LockQuery {
 pub trait LockStore: Send + Sync {
     /// Acquire locks for all of the requested resources. If any resource cannot be locked the
     /// entire operation will fail.
+    ///
+    /// Returns the locks this call newly granted: a resource whose lock `owner_id` already holds
+    /// is left out.
     async fn lock_resources(
         &self,
         owner_id: &str,

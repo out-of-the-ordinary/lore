@@ -383,8 +383,15 @@ async fn flush_locked_group_to_end(
     flush_guard: tokio::sync::OwnedMutexGuard<()>,
 ) -> Result<(), LocalImmutableStoreError> {
     lore_base::lore_spawn!(async move {
-        let _flush_guard = flush_guard;
-        flush_locked_group(group, group_index, path, options).await
+        flush_locked_group(
+            &flush_guard,
+            group,
+            group_index,
+            path,
+            options,
+            ImmutableStoreGroup::needs_flush,
+        )
+        .await
     })
     .await
     .internal("Group flush task failed")

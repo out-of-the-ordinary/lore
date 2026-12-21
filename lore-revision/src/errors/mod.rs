@@ -57,6 +57,8 @@ pub(crate) use lore_base::error::RevisionNotFound;
 pub(crate) use lore_base::error::SharedStoreNotFound;
 pub(crate) use lore_base::error::SlowDown;
 pub(crate) use lore_base::error::TokenNotFound;
+pub(crate) use lore_base::error::Unavailable;
+pub(crate) use lore_base::error::WouldBlock;
 pub(crate) use lore_base::error::WriteRequired;
 pub(crate) use lore_base::error::forward_refusal_or;
 pub(crate) use lore_base::error::is_refusal;
@@ -111,6 +113,14 @@ pub enum StateErrors {
     MissingIdentity,
 }
 
+impl StateErrors {
+    /// Whether the store asked for less work or the request was cancelled: a failure no fallback
+    /// may answer.
+    pub fn is_slow_down_or_cancelled(&self) -> bool {
+        self.is_slow_down() || self.is_cancelled()
+    }
+}
+
 /// Reduces a fallible result to an optional value, holding back the failures
 /// the caller must still see.
 ///
@@ -136,8 +146,20 @@ where
     }
 }
 
-/// [`absent_unless`] holding back a refusal of the caller. `Target` must declare both refusal
-/// variants, as [`forward_refusal_or`] requires, so a refusal cannot become `Internal`.
+/// Whether `error` is the remote's refusal of the caller or a cancel of the call.
+pub(crate) fn refused_or_cancelled<E: FfiError>(error: &E) -> bool {
+    is_refusal(error) || error.ffi_code() == Cancelled::FFI_CODE
+}
+
+/// Whether `error` is a throttled request or a cancel of the call.
+pub(crate) fn slowed_or_cancelled<E: FfiError>(error: &E) -> bool {
+    error.ffi_code() == SlowDown::FFI_CODE || error.ffi_code() == Cancelled::FFI_CODE
+}
+
+/// [`absent_unless`] holding back a refusal of the caller and a cancel of the call. `Target` must
+/// declare both refusal variants, as [`forward_refusal_or`] requires, and `Cancelled`, so none can
+/// become `Internal`.
+#[lore_macro::test_pub]
 #[track_caller]
 pub(crate) fn absent_unless_refused<T, Source, Target>(
     result: Result<T, Source>,
@@ -145,7 +167,27 @@ pub(crate) fn absent_unless_refused<T, Source, Target>(
 ) -> Result<Option<T>, Target>
 where
     Source: ErrorSet + FfiError,
-    Target: ErrorSet + Has<NotAuthenticated> + Has<NotAuthorized>,
+    Target: ErrorSet + Has<NotAuthenticated> + Has<NotAuthorized> + Has<Cancelled>,
 {
-    absent_unless(result, is_refusal, context)
+    absent_unless(result, refused_or_cancelled, context)
+}
+
+/// [`forward_refusal_or`] holding back a cancel of the call as well: `error` forwarded into
+/// `Target` when it is a refusal of the caller or a cancel, which keeps its variant there, and
+/// `otherwise(error)` when it is any other failure.
+#[track_caller]
+pub(crate) fn forward_refusal_or_cancel<Source, Target>(
+    error: Source,
+    context: &str,
+    otherwise: impl FnOnce(Source) -> Target,
+) -> Target
+where
+    Source: ErrorSet + FfiError,
+    Target: ErrorSet + Has<NotAuthenticated> + Has<NotAuthorized> + Has<Cancelled>,
+{
+    if error.ffi_code() != Cancelled::FFI_CODE {
+        return forward_refusal_or(error, context, otherwise);
+    }
+    let Err(target) = Err::<std::convert::Infallible, Source>(error).forward_any::<Target>(context);
+    target
 }

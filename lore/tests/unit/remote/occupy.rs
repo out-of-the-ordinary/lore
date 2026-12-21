@@ -29,8 +29,8 @@ use lore::remote::occupy::READ_TIMEOUT;
 use lore::remote::occupy::skip_request;
 use lore_revision::event::LoreEvent;
 
-use super::network::remove_claim_lock;
-use super::network::socket_name;
+use crate::test_util::remove_claim_lock;
+use crate::test_util::socket_name;
 
 /// Whether `connection` was answered with this build's hello and then the move reply.
 fn answered_with_the_move_reply(connection: &mut UdsStream) -> bool {
@@ -63,7 +63,7 @@ fn write_request(connection: &mut UdsStream, size: usize) {
 /// which only the service may run, then fails with `ServiceUnavailable`.
 #[test]
 fn a_relayed_call_gets_service_unavailable() {
-    let _socket = crate::SERVICE_SOCKET_TESTS.blocking_lock();
+    let _socket = crate::service_socket::SERVICE_SOCKET_TESTS.blocking_lock();
     let occupied = OccupiedSocket::claim(lore::remote::service_socket_name(), READ_TIMEOUT)
         .expect("the claim is made")
         .expect("no service holds the process's socket");
@@ -95,7 +95,7 @@ fn a_relayed_call_gets_service_unavailable() {
         matches!(relayed, Relayed::HandedBack(_)),
         "the held socket hands the call back"
     );
-    assert_eq!(status, crate::service_unavailable());
+    assert_eq!(status, crate::service_socket::service_unavailable());
 }
 
 /// The payload of a request is read through a fixed buffer, so a request far larger than the
@@ -120,11 +120,11 @@ fn a_large_payload_is_skipped_without_an_allocation_of_its_size() {
 
     let (skipped, allocations) = {
         let mut skip = std::pin::pin!(skip_request(&mut reader, READ_TIMEOUT));
-        lore_base::allocator::set_allocation_counting(true);
+        let counting = lore_base::allocator::count_allocations();
         let before = lore_base::allocator::thread_allocation_count();
         let skipped = runtime.block_on(skip.as_mut());
         let allocations = lore_base::allocator::thread_allocation_count() - before;
-        lore_base::allocator::set_allocation_counting(false);
+        drop(counting);
         (skipped, allocations)
     };
 
@@ -247,7 +247,7 @@ fn a_stop_is_refused_with_the_move() {
     let (status, message) = answer
         .expect("the answer is read")
         .expect("the stop is answered");
-    assert_eq!(status, crate::service_unavailable());
+    assert_eq!(status, crate::service_socket::service_unavailable());
     assert_eq!(message, lore::remote::occupy::stop_refusal());
     assert!(
         message.ends_with(lore::remote::call::EXTERNAL_ROOT_MOVING),

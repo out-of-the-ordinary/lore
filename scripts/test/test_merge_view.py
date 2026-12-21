@@ -6,7 +6,7 @@ import shutil
 
 import pytest
 from lore_parsers import parse_jsonl, parse_status_json
-from test_utils import registered_links
+from test_utils import assert_merges_agree, registered_links
 
 from lore import Lore
 
@@ -320,23 +320,6 @@ def _merge_with_no_view(repo: Lore) -> Lore:
     return control
 
 
-def _assert_merges_agree(control: Lore, merged: Lore):
-    """The merge `merged` made under a view leaves the tree the merge `control`
-    made with no view leaves."""
-    output = control.revision_diff(
-        merged.branch_info().local_latest, target=control.branch_info().local_latest
-    )
-    differences = [
-        line
-        for line in output.splitlines()
-        if line[:2] in {"A ", "M ", "D ", "V ", "C "}
-    ]
-    assert not differences, (
-        "the merge under the view left a tree other than the merge with no view:\n"
-        + output
-    )
-
-
 def _merge_links_under_view(
     new_lore_repo,
     scratch_dir,
@@ -392,7 +375,7 @@ def _merge_links_under_view(
     )
     if control:
         clone.branch_push()
-        _assert_merges_agree(control, clone)
+        assert_merges_agree(control, clone)
     return clone, link_repo
 
 
@@ -734,7 +717,7 @@ def test_merge_grafts_a_repinned_link_as_its_pin(new_lore_repo, scratch_dir):
         "output was:\n" + merge_output
     )
     clone.branch_push()
-    _assert_merges_agree(control, clone)
+    assert_merges_agree(control, clone)
 
     verify = repo.clone(branch="feature-branch")
     for path, content in own.items():
@@ -1015,3 +998,105 @@ def test_merge_out_of_view_conflict_takes_an_incoming_delete(
         "the incoming delete did not reach the tree: " + out_of_view_file
     )
     assert verify.file_exists("shown/y.txt")
+
+
+@pytest.mark.smoke
+def test_cherry_pick_takes_moves_across_the_view(new_lore_repo, scratch_dir):
+    """A cherry-pick under a view takes a move into and a move out of a path the view excludes, as
+    without the view, and writes only the ends of the moves the view holds."""
+    repo: Lore = new_lore_repo()
+    repo.write_commit_push(
+        "Base", {"top.txt": "base\n", "in.txt": "in\n", "a/out.txt": "out\n"}
+    )
+    repo.branch_create("feature")
+    repo.move("in.txt", "a/in.txt")
+    repo.stage_move("in.txt", "a/in.txt")
+    repo.move("a/out.txt", "out.txt")
+    repo.stage_move("a/out.txt", "out.txt")
+    repo.commit("Move across the view")
+    picked = repo.revision_info().signature
+    repo.push()
+
+    clone = repo.clone(branch="main", view=_write_view_filter(scratch_dir, "/a\n"))
+    clone.revision_cherry_pick(picked, "Pick the moves")
+    assert clone.read_files() == {"top.txt": "base\n", "out.txt": "out\n"}
+    clone.push()
+
+    verify = repo.clone(branch="main")
+    assert verify.read_files() == {
+        "top.txt": "base\n",
+        "a/in.txt": "in\n",
+        "out.txt": "out\n",
+    }
+
+
+@pytest.mark.smoke
+@pytest.mark.xfail(
+    strict=True,
+    raises=AssertionError,
+    reason="restore under a view leaves out the changes at paths the view excludes",
+)
+def test_restore_takes_changes_out_of_view(new_lore_repo, scratch_dir):
+    """A restore under a view makes the same revision as without it: the restored revision holds
+    the older content at paths the view excludes too."""
+    repo: Lore = new_lore_repo()
+    repo.write_commit_push("Base", {"top.txt": "base\n", "a/x.txt": "base\n"})
+    base = repo.revision_info().signature
+    repo.write_commit_push("Change", {"top.txt": "changed\n", "a/x.txt": "changed\n"})
+
+    clone = repo.clone(view=_write_view_filter(scratch_dir, "/a\n"))
+    clone.sync(base)
+    clone.revision_restore("Restore the base")
+    clone.push()
+
+    verify = repo.clone()
+    assert verify.read_files() == {"top.txt": "base\n", "a/x.txt": "base\n"}
+
+
+@pytest.mark.smoke
+def test_merge_into_takes_changes_out_of_view(new_lore_repo, scratch_dir):
+    """A merge into the target under a view makes the same revision as without it: the target
+    takes the branch's changes at paths the view excludes too."""
+    repo: Lore = new_lore_repo()
+    repo.write_commit_push(
+        "Base", {"top.txt": "base\n", "a/x.txt": "base\n", "a/gone.txt": "base\n"}
+    )
+    repo.branch_create("feature")
+    repo.write_files(
+        {"top.txt": "feature\n", "a/x.txt": "feature\n", "a/new.txt": "feature\n"}
+    )
+    repo.remove_file("a/gone.txt")
+    repo.stage(scan=True)
+    repo.commit("Feature")
+    repo.push()
+
+    clone = repo.clone(branch="feature", view=_write_view_filter(scratch_dir, "/a\n"))
+    clone.branch_merge_into("main", "Merge into main")
+
+    verify = repo.clone(branch="main")
+    assert verify.read_files() == {
+        "top.txt": "feature\n",
+        "a/x.txt": "feature\n",
+        "a/new.txt": "feature\n",
+    }
+
+
+@pytest.mark.smoke
+def test_merge_into_takes_moves_across_the_view(new_lore_repo, scratch_dir):
+    """A merge into the target under a view takes a move into and a move out of a path the view
+    excludes, as without the view."""
+    repo: Lore = new_lore_repo()
+    repo.write_commit_push("Base", {"in.txt": "in\n", "a/out.txt": "out\n"})
+    repo.branch_create("feature")
+    repo.move("in.txt", "a/in.txt")
+    repo.stage_move("in.txt", "a/in.txt")
+    repo.move("a/out.txt", "out.txt")
+    repo.stage_move("a/out.txt", "out.txt")
+    repo.commit("Move across the view")
+    repo.push()
+
+    clone = repo.clone(branch="feature", view=_write_view_filter(scratch_dir, "/a\n"))
+    clone.branch_merge_into("main", "Merge into main")
+
+    verify = repo.clone(branch="main")
+    assert verify.read_files() == {"a/in.txt": "in\n", "out.txt": "out\n"}

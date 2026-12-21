@@ -29,6 +29,7 @@ renders as a trailing separator, which the whitespace hook rejects — write the
 * [`lore repository list`↴](#lore-repository-list)
 * [`lore repository create`↴](#lore-repository-create)
 * [`lore repository clone`↴](#lore-repository-clone)
+* [`lore repository prefetch`↴](#lore-repository-prefetch)
 * [`lore repository delete`↴](#lore-repository-delete)
 * [`lore repository rename`↴](#lore-repository-rename)
 * [`lore repository verify`↴](#lore-repository-verify)
@@ -183,6 +184,7 @@ renders as a trailing separator, which the whitespace hook rejects — write the
 * [`lore scope info`↴](#lore-scope-info)
 * [`lore scope rename`↴](#lore-scope-rename)
 * [`lore scope archive`↴](#lore-scope-archive)
+* [`lore scope purge`↴](#lore-scope-purge)
 * [`lore service`↴](#lore-service)
 * [`lore service run`↴](#lore-service-run)
 * [`lore service start`↴](#lore-service-start)
@@ -239,6 +241,7 @@ renders as a trailing separator, which the whitespace hook rejects — write the
 * `--repository <path>` — Use given path as repository path
 * `--log-level <level>` — Set the logging level
 * `-d`, `--debug` — Enable debug output
+* `--no-log-file` — Write no log file. `LORE_LOG_FILE` set to `0`, `false`, `no` or `off` does the same
 * `-f`, `--force` — Force the operation if possible
 * `--dry-run` — Dry run mode, only report what would have been changed and perform no changes, locally or on the remote
 * `-j`, `--json` — Write the command's events as JSON instead of formatted text: one object per line, with the event's
@@ -296,6 +299,7 @@ Repository commands
 * `list` — List repositories
 * `create` — Create a repository in the given directory
 * `clone` — Clone a remote repository into the given path
+* `prefetch` — Fetch a revision's tree and file content into a local store ahead of demand
 * `delete` — Delete a repository
 * `rename` — Rename a repository
 * `verify` — Verify repository state consistency
@@ -455,6 +459,39 @@ cannot. A bare or virtual instance writes no files and reads them from the remot
 
 * `--max-capacity <fragments>` — Fragments the new instance's store holds before eviction removes some, defaults to 2000000. The periodic eviction pass treats a value below 1048576 as 1048576. Ignored over a shared store and with --no-tracking
 * `--max-size <bytes>` — Bytes the new instance's store holds before compaction reclaims space, defaults to 10 GiB. Ignored over a shared store and with --no-tracking
+
+## `lore repository prefetch`
+
+Fetch a revision's tree and file content into a local store ahead of demand
+
+Fetches into the store of the repository instance the command runs in, or with `--url`, into the shared store for that
+remote URL, which is created if it does not exist. The command returns when the prefetch ends. It fetches the paths a
+prefetch file names, or with `--all`, the content of every file of the revision. Either way it fetches what the
+revision's links mount. Inside an instance it keeps to the instance's view filter, and `--all` also fetches what the
+instance's layers mount. A prefetch file's path below a layer is fetched only in an SWFS instance that serves the
+revision, and is skipped elsewhere. A path the revision does not hold is skipped.
+
+An item that fails to fetch does not stop the prefetch. The first items that fail are each printed, and past a limit the
+rest are counted. An item that fails for a cause already printed, as a path below a link that failed to load, is counted
+and not printed. The command then exits with the error code of its highest-severity failure.
+
+**Usage:** `lore repository prefetch [OPTIONS] [file]`
+
+###### **Arguments:**
+
+* `<file>` — Path to a prefetch file, as `lore clone --prefetch` takes one: one repository-relative path per line, a
+  directory ending with `/`, `/` for the root
+
+###### **Options:**
+
+* `--all` — Fetch the content of every file of the revision instead of the paths a prefetch file names
+* `--url <url>` — URL of the repository to fetch, as `lore clone` takes it. Fetches into the shared store for that URL
+  instead of the store of the instance the command runs in
+* `--revision <revision>` — Revision to fetch. Defaults to the latest revision on the remote of the instance's current
+  branch, or of the repository's default branch with `--url`
+* `--branch <branch>` — Branch whose latest revision on the remote to fetch
+* `--shared-store-path <path>` — Directory holding the shared store to fetch into, instead of the default one for the
+  remote
 
 ## `lore repository delete`
 
@@ -647,7 +684,10 @@ Instance management
 * `prune` — Remove stale instance registrations: paths that no longer exist, paths that hold no revision, paths that now
   hold a different instance, and registrations whose data is missing from the local store or malformed. An SWFS instance
   is kept while its `.lore` remains in the external root, even when it's not mounted, and so is an instance whose
-  external directory can't be checked, as while the external root is unavailable
+  external directory can't be checked, as while the external root is unavailable. Paths are judged as this machine sees
+  them, so this can discard work: an instance in use on another machine or in another container is removed too, and
+  loses its current branch, current revision and staged state. Its files stay, but it no longer opens and has to be
+  cloned again. Run with --dry-run first to list what would be removed and remove nothing
 * `delete` — Delete the current instance: unmount (if a virtual instance), deregister from mutable store, and delete
   associated directories
 * `move` — Move the current instance to a new path
@@ -675,7 +715,10 @@ warning gives the reason
 Remove stale instance registrations: paths that no longer exist, paths that hold no revision, paths that now hold a
 different instance, and registrations whose data is missing from the local store or malformed. An SWFS instance is kept
 while its `.lore` remains in the external root, even when it's not mounted, and so is an instance whose external
-directory can't be checked, as while the external root is unavailable
+directory can't be checked, as while the external root is unavailable. Paths are judged as this machine sees them, so
+this can discard work: an instance in use on another machine or in another container is removed too, and loses its
+current branch, current revision and staged state. Its files stay, but it no longer opens and has to be cloned again.
+Run with --dry-run first to list what would be removed and remove nothing
 
 **Usage:** `lore repository instance prune`
 
@@ -871,6 +914,9 @@ Merge two branches
 * `--message <MESSAGE>` — Change the message for committing when no conflicts arise from the merge
 * `--inherit-metadata <KEY>` — Carry this metadata key from the source revision onto the merge revision. Repeatable.
   Pass `*` to carry every key that is not reserved to the merge itself. Carries nothing when not given
+* `--metadata <KEY=VALUE>` — Set this metadata on the merge revision, over what the merge carries and `merged-by`, as a
+  string. The commit of the merge writes its own keys, such as `message` and `committed-by`, over it. Repeatable. The
+  value starts after the first `=`. The key `branch` is refused
 
 ## `lore branch merge unresolve`
 
@@ -890,6 +936,9 @@ Marks the merge unresolved
 
 Merge into branch
 
+A target branch whose latest revision the current branch has not merged is refused with exit status 41: merge the
+target branch into the current branch first.
+
 **Usage:** `lore branch merge into [OPTIONS] <branch|--id <branch-id>> <MESSAGE>`
 
 ###### **Arguments:**
@@ -905,6 +954,8 @@ Merge into branch
 * `--inherit-metadata <KEY>` — Carry this metadata key from the current branch onto the revision created on the target
   branch. Repeatable. Pass `*` to carry every key that is not reserved to the merge itself. Carries nothing when not
   given
+* `--metadata <KEY=VALUE>` — Set this metadata on the revision created on the target branch, over what the merge carries
+  and writes, as a string. Repeatable. The value starts after the first `=`. The key `branch` is refused
 
 ## `lore branch merge start`
 
@@ -927,6 +978,11 @@ Start a merge process
 * `--ignore-links` — Merge only the main repository, skipping all linked repositories
 * `--inherit-metadata <KEY>` — Carry this metadata key from the source revision onto the merge revision. Repeatable.
   Pass `*` to carry every key that is not reserved to the merge itself. Carries nothing when not given
+* `--metadata <KEY=VALUE>` — Set this metadata on the merge revision, over what the merge carries and `merged-by`, as a
+  string. The commit of the merge writes its own keys, such as `message` and `committed-by`, over it. With `--link`,
+  after the merge stops on a conflict or runs with `--no-commit`, the `lore commit` of the whole instance that finishes
+  it records this metadata only when given it as `--metadata`. Repeatable. The value starts after the first `=`. The key
+  `branch` is refused
 
 ## `lore branch merge restart`
 
@@ -1246,6 +1302,9 @@ Commit the staged state
 * `--layer-message <PATH>` — Per-layer commit message. Takes two values: <path> <message>. Can be specified multiple
   times
 * `--no-verify` — Skip the pre-commit hook
+* `--metadata <KEY=VALUE>` — Set this metadata on each revision the commit creates, over what the commit writes, as a
+  string. In a commit of the whole instance, a `--link-message` or `--layer-message` replaces `message` on its revision.
+  Repeatable. The value starts after the first `=`. The key `branch` is refused
 
 ## `lore revision amend`
 
@@ -1278,7 +1337,9 @@ Synchronize to a given state of a repository
 
 ###### **Options:**
 
-* `--forward-changes` — Fast forward any local changes if syncing to a local revision
+* `--forward-changes` — Keep local changes: where the revision changes, deletes or moves a file that is modified,
+  added or deleted locally, leave the local file as it is and apply the rest of the revision. Without it such a sync is
+  refused. Cannot be combined with `--force`, which overwrites local changes
 * `--reset` — Reset any local modified files to match the incoming revision
 * `--root-file <path>` — Root files for dependency-based selective sync (only sync changes for these files and their
   dependencies, and the whole folder that replaces a link they lie in). A root file inside a link is skipped. Don't
@@ -2043,7 +2104,8 @@ Reset changes to a path or file to the current revision, discarding your local c
 * `--targets <file>` — Path to a targets file containing all the paths to all files
 * `--revision <revision>` — Revision to reset files to
 * `--last-merged-from <branch>` — If given, the files will be reset to the last point of merge from this branch, or the
-  branch point from this branch if no merge has been performed
+  branch point from this branch if no merge has been performed. The branch is one the current branch was created
+  from, or one created from the current branch
 * `--mine` — Reset to the version this branch held going into that merge rather than the version the conflict was
   resolved with
 * `--theirs` — Reset to the version the merged branch brought in rather than the version the conflict was resolved with
@@ -2358,8 +2420,8 @@ Link to the given point in the repository and subpath from the given repository
 
 ###### **Options:**
 
-* `--pin <pin>` — Branch or specific revision to pin the link to, defaulting to latest on the main branch, or to the
-  revision the other mounts of the repository pin
+* `--pin <pin>` — A branch or revision of the linked repository to pin the link to, defaulting to latest on the main
+  branch, or to the revision the other mounts of the repository pin
 * `--disable-branching` — Disable automatic branch creation in the linked repository
 
 ## `lore link remove`
@@ -2384,7 +2446,8 @@ Update every mount of the linked repository to a new pin
 
 ###### **Options:**
 
-* `--pin <pin>` — Branch or specific revision to pin the link to, defaulting to latest on the current branch
+* `--pin <pin>` — A branch or revision of the linked repository to pin the link to, defaulting to latest on the
+  current branch
 
 ## `lore link list`
 
@@ -2664,7 +2727,8 @@ Reset changes to a file or directory
 * `--targets <file>` — Path to a targets file containing all the paths to all files
 * `--revision <revision>` — Revision to reset files to
 * `--last-merged-from <branch>` — If given, the files will be reset to the last point of merge from this branch, or the
-  branch point from this branch if no merge has been performed
+  branch point from this branch if no merge has been performed. The branch is one the current branch was created
+  from, or one created from the current branch
 * `--mine` — Reset to the version this branch held going into that merge rather than the version the conflict was
   resolved with
 * `--theirs` — Reset to the version the merged branch brought in rather than the version the conflict was resolved with
@@ -2728,6 +2792,9 @@ Commit the staged revision
 * `--layer-message <PATH>` — Per-layer commit message. Takes two values: <path> <message>. Can be specified multiple
   times
 * `--no-verify` — Skip the pre-commit hook
+* `--metadata <KEY=VALUE>` — Set this metadata on each revision the commit creates, over what the commit writes, as a
+  string. In a commit of the whole instance, a `--link-message` or `--layer-message` replaces `message` on its revision.
+  Repeatable. The value starts after the first `=`. The key `branch` is refused
 
 ## `lore sync`
 
@@ -2746,7 +2813,9 @@ Synchronize to a repository state
 
 ###### **Options:**
 
-* `--forward-changes` — Fast forward any local changes if syncing to a local revision
+* `--forward-changes` — Keep local changes: where the revision changes, deletes or moves a file that is modified,
+  added or deleted locally, leave the local file as it is and apply the rest of the revision. Without it such a sync is
+  refused. Cannot be combined with `--force`, which overwrites local changes
 * `--reset` — Reset any local modified files to match the incoming revision
 * `--root-file <path>` — Root files for dependency-based selective sync (only sync changes for these files and their
   dependencies, and the whole folder that replaces a link they lie in). A root file inside a link is skipped. Don't
@@ -2852,10 +2921,18 @@ Manage the scopes of the repository
 
 * `create` — Create a scope, and print its ID. The name `default` is reserved. With the ID of an archived scope,
   restore that scope under the name
-* `info` — Show a scope, named by its ID or by the name of a live scope
+* `info` — Show a scope, named by its ID or by the name of a live scope, with its live latest count: how many latest
+  entries, tombstones and pending marks the server's lock store holds for it, where the server has a causal lock store
 * `rename` — Rename a live scope. The default scope can't be renamed
 * `archive` — Archive a scope: its name stops naming it, and its branches keep working. The default scope can't be
   archived
+* `purge` — Purge a scope permanently: remove its record, its name and every latest entry, tombstone and pending mark
+  the server's lock store holds for it. Refused while a live branch is in the scope, which leaves the scope archived, as
+  a purge that is interrupted or fails part way does: purging it again finishes it. Once a purge has passed its check
+  for live branches, the scope can't be restored, and a purge whose scope another purge removed stops before it clears
+  or removes more. A scope already purged isn't found, and its ID can create a fresh scope with `lore scope create
+  --id`. Needs `owner` or `admin` on the repository, or `write` on a server without authentication. The default scope
+  can't be purged
 
 ## `lore scope create`
 
@@ -2875,7 +2952,8 @@ that scope under the name
 
 ## `lore scope info`
 
-Show a scope, named by its ID or by the name of a live scope
+Show a scope, named by its ID or by the name of a live scope, with its live latest count: how many latest entries,
+tombstones and pending marks the server's lock store holds for it, where the server has a causal lock store
 
 **Usage:** `lore scope info <id|name>`
 
@@ -2903,6 +2981,21 @@ Archive a scope: its name stops naming it, and its branches keep working. The de
 ###### **Arguments:**
 
 * `<id>` — ID of the scope
+
+## `lore scope purge`
+
+Purge a scope permanently: remove its record, its name and every latest entry, tombstone and pending mark the server's
+lock store holds for it. Refused while a live branch is in the scope, which leaves the scope archived, as a purge that
+is interrupted or fails part way does: purging it again finishes it. Once a purge has passed its check for live
+branches, the scope can't be restored, and a purge whose scope another purge removed stops before it clears or removes
+more. A scope already purged isn't found, and its ID can create a fresh scope with `lore scope create --id`. Needs
+`owner` or `admin` on the repository, or `write` on a server without authentication. The default scope can't be purged
+
+**Usage:** `lore scope purge <id|name>`
+
+###### **Arguments:**
+
+* `<id|name>` — ID of the scope, or name of a live scope
 
 ## `lore service`
 
@@ -2977,10 +3070,10 @@ Stops the running service and holds its socket until the move ends, then starts 
 root within its volume, and copies it to another volume, keeping holes, owners, permissions, attributes, access control
 lists and times, and refusing what a copy can't keep, such as a hard link. Refuses a service that runs inside another
 program, and a stop while a program is inside a virtual instance, unless --force, which detaches busy mounts lazily.
-Ctrl-C before the final switch undoes a move; an --adopt or --abandon it interrupts is finished later, by recovery.
-Ctrl-C while the command finishes an earlier interrupted move ends it, and leaves that move to recovery. With --dry-run,
-runs every check that needs nothing stopped and reports what the move would do; while a move is interrupted, it reports
-that move, and the target is checked once recovery has finished it.
+Ctrl-C before the final switch undoes a move, and up to just before an --adopt or --abandon writes anything ends it; one
+it interrupts after that is finished, not undone. Ctrl-C while the command finishes an earlier interrupted move ends it,
+and leaves that move to recovery. With --dry-run, runs every check that needs nothing stopped and reports what the move
+would do; while a move is interrupted, it reports that move, and the target is checked once recovery has finished it.
 
 **Usage:** `lore service set-external-directory [OPTIONS] <path>`
 
@@ -3075,8 +3168,10 @@ Show information about the registry of shared stores
 
 ###### **Options:**
 
-* `--include-instances <INCLUDE_INSTANCES>` — Look up the instances using each shared store. A store another process
-  still holds after a 3-second wait is listed without them, with a warning
+* `--include-instances <INCLUDE_INSTANCES>` — Look up the instances using each shared store. A virtual instance is
+  listed with its VFS, `swfs` or `fuse`. If the Lore service runs the command, the listing also says whether the
+  instance is mounted. A store another process still holds after a 3-second wait is listed without its instances, with a
+  warning
 
   Possible values: `true`, `false`
 

@@ -35,6 +35,8 @@ use crate::repository::RepositoryContext;
 use crate::repository::RepositoryWriteToken;
 use crate::repository::merge_copy_owner;
 use crate::repository::status;
+use crate::runtime::check_cancelled;
+use crate::runtime::no_cancel;
 use crate::stage;
 use crate::stage::KnownChild;
 use crate::stage::LoreFileStageBeginEventData;
@@ -412,12 +414,13 @@ async fn precreate_shared_ancestors<'a>(
 /// ([`RespelledDirectories`]) that the working tree holds under each spelling apart, as a
 /// case-sensitive file system can.
 ///
-/// Under `Error` such a directory fails the stage, naming both spellings. Under `Keep` and
-/// `Rename` each target below such a directory is resolved from the instance root one component
-/// at a time, through `checked`, the stage's record, which the walks then read, a dry run's
-/// included ([`stage::resolve_spelled_apart`]), and is taken at the path it resolves to on disk,
-/// as a walk listing the spellings takes them: a directory the tree holds, held on disk under two
-/// or more spellings, takes the tree's spelling under `Keep` and under `Rename` the last in byte
+/// Under `Error` such a directory fails the stage, naming both spellings, and as invalid arguments
+/// where the tree holds two nodes of its name on the way ([`stage::refuse_folded_pair_on`]). Under
+/// `Keep` and `Rename` each target below such a directory is resolved from the instance root one
+/// component at a time, through `checked`, the stage's record, which the walks then read, a dry
+/// run's included ([`stage::resolve_spelled_apart`]), and is taken at the path it resolves to on
+/// disk, as a walk listing the spellings takes them: a directory the tree holds, held on disk under
+/// two or more spellings, takes the tree's spelling under `Keep` and under `Rename` the last in byte
 /// order of those that differ from the tree's; one the tree holds no spelling of takes the last
 /// in byte order; every other spelling is merged into it. The record lists each directory once and
 /// settles it once, however many targets lie below it. A target its own spelling resolves to
@@ -435,22 +438,23 @@ async fn settle_targets_spelled_apart(
     case_change: stage::StageCaseChange,
     checked: &crate::util::fs::ResolvedPrefixes,
 ) -> Result<Vec<RelativePath>, StageError> {
-    for (kept, other) in &noted.0 {
-        if matches!(case_change, stage::StageCaseChange::Error)
-            && held_apart(operation, kept, other).await?
-        {
-            lore_error!(
-                "The paths to stage spell one name as {kept} and as {other}, which differ only in case - use case keep to merge them into the repository's spelling, or case rename to take the other"
-            );
-            return Err(StageError::internal("A name case mismatch was detected"));
-        }
-    }
     let base = NodeMapping {
         repository: repository.clone(),
         state: state.clone(),
         path: RelativePath::new(),
         node: ROOT_NODE,
     };
+    for (kept, other) in &noted.0 {
+        if matches!(case_change, stage::StageCaseChange::Error)
+            && held_apart(operation, kept, other).await?
+        {
+            stage::refuse_folded_pair_on(&base, kept).await?;
+            lore_error!(
+                "The paths to stage spell one name as {kept} and as {other}, which differ only in case - use case keep to merge them into the repository's spelling, or case rename to take the other"
+            );
+            return Err(StageError::internal("A name case mismatch was detected"));
+        }
+    }
     let mut settled = Vec::with_capacity(antichain.len());
     for target in antichain {
         if !noted.0.iter().any(|(kept, _)| kept.covers(&target)) {
@@ -695,8 +699,9 @@ impl TargetDirectories {
 ///
 /// The shared ancestors exist by now and the targets are disjoint, so every remaining
 /// creation is single-writer or a distinct sibling, which `node_add` publishes with an
-/// atomic CAS prepend. Reports the first failure, having stopped spawning at it; what is
-/// already in flight is the caller's to drain.
+/// atomic CAS prepend. Reports the first failure, having stopped spawning at it, and `Cancelled`
+/// where the call is cancelled before a walk is spawned; what is already in flight is the caller's
+/// to drain.
 async fn spawn_target_walks(
     walk: &StageWalk,
     antichain: Vec<RelativePath>,
@@ -707,6 +712,10 @@ async fn spawn_target_walks(
     let mut failure = None;
     let mut directories = TargetDirectories::default();
     for target in antichain {
+        if let Err(cancelled) = check_cancelled() {
+            failure = Some(cancelled.into());
+            break;
+        }
         let walk_path = walk.walk(target, ancestors);
         let known = match directories.known(&walk_path.at, &walk_path.remainder).await {
             Ok(known) => known,
@@ -863,6 +872,10 @@ async fn spawn_layer_walks(
 ) -> Option<StageError> {
     let mut failure = None;
     for (layer_index, remain) in layer_paths {
+        if let Err(cancelled) = check_cancelled() {
+            failure = Some(cancelled.into());
+            break;
+        }
         let (layer, layer_state) = &layers[layer_index];
         if let Err(err) = stage_into_single_layer(
             walk.operation.clone(),
@@ -977,7 +990,7 @@ async fn mark_through_provider_diff(
             .collect()
     };
     status::scan_paths(
-        operation.clone(),
+        operation.read_operation().clone(),
         repository,
         &targets,
         state_current,
@@ -1007,6 +1020,18 @@ async fn mark_through_provider_diff(
 ///   `true`, and over every provider when the stage is forced, the directory is
 ///   walked recursively on the filesystem, every contained file is reconciled,
 ///   and the dirty flags are disregarded.
+///
+/// Where it saves the State, the stage first sweeps the slots its walks left detached or in
+/// flight, once every walk drained, as nothing else frees them.
+///
+/// What it stages it holds in memory until its walks end, and a cancel stops it at a check before
+/// then: before each path it resolves, each target or layer it walks, and each directory a walk
+/// reads. A stop stores nothing: the staged anchor and the layers' staged pins stay as they were.
+/// Names whose case a stage with case handling changed on disk stay changed, and the walks write
+/// modified-time records as they find files holding the current revision's content, each of which
+/// is true. Once the walks end it takes no cancel: it settles the links the walks changed and
+/// stores the staged tree and each layer's, which bounds the stretch by the links settled, the
+/// blocks of the staged trees it changed and the layers.
 pub async fn stage(
     repository: Arc<RepositoryContext>,
     token: &RepositoryWriteToken,
@@ -1191,6 +1216,8 @@ pub async fn stage(
         Ok::<_, StageError>((diff_discarded, main_count, staged_layers))
     })
     .await?;
+    check_cancelled()?;
+    let _stored_to_its_end = no_cancel();
     let (diff_discarded, main_count, staged_layers) = walked;
 
     let queued = discards.take();
@@ -1243,8 +1270,6 @@ pub async fn stage(
         )
         .await?;
 
-        // Before the save, with every walk drained, as nothing else frees a slot a walk left
-        // detached or in flight (C15).
         state
             .node_sweep_detached(&repository)
             .await
@@ -1369,7 +1394,8 @@ struct RoutedTargets {
 ///
 /// A failure is the first to land rather than the first in input order, and does
 /// not return until every resolution in flight has finished, since each is
-/// reading state it has to finish reading.
+/// reading state it has to finish reading. A cancel of the call is a failure
+/// before the next path is resolved.
 async fn route_and_resolve_targets(
     repository: &Arc<RepositoryContext>,
     state_current: &Arc<State>,
@@ -1393,6 +1419,10 @@ async fn route_and_resolve_targets(
 
     for path in paths.as_slice().iter() {
         if failure.is_some() {
+            break;
+        }
+        if let Err(cancelled) = check_cancelled() {
+            failure = Some(cancelled.into());
             break;
         }
         let Some(relative_path) = normalize_stage_path(repository, path).await else {
@@ -1706,7 +1736,7 @@ pub async fn stage_promoted_moves_of_call(
 /// [`stage_promoted_moves_of_call`] where a staged climb in `state` promoted a move: boxed behind
 /// [`State::holds_promoted_moves`], as only a climb through a directory marked dirty as moved
 /// queues one.
-pub(crate) async fn stage_queued_promoted_moves(
+pub async fn stage_queued_promoted_moves(
     repository: &Arc<RepositoryContext>,
     state: &State,
 ) -> Result<(), StageError> {
@@ -1874,6 +1904,10 @@ async fn stage_merge_paths(
     Ok(())
 }
 
+/// Stages `paths` as resolutions of the branch merge in progress.
+///
+/// A cancel of the call stops it in the three-way diff of each path and at one check before it
+/// stores the staged state, which takes no cancel.
 pub async fn stage_merge(
     repository: Arc<RepositoryContext>,
     token: &RepositoryWriteToken,
@@ -1917,6 +1951,8 @@ pub async fn stage_merge(
     // TODO(vri): UCS-17955 - Merging and conflict resolution for links
     // Serialize all staged links states recursively
 
+    check_cancelled()?;
+    let _storing = no_cancel();
     let signature = state_stage
         .serialize(repository.clone(), token)
         .await
@@ -1979,6 +2015,10 @@ async fn refuse_moving_onto_a_merge_copy(
 ///
 /// One operation covers the move: measuring the target and staging the directory it lands in both
 /// read the working tree, and a filesystem holds one operation at a time.
+///
+/// The move is marked in memory, and a cancel stops it before it is stored, which leaves the staged
+/// changes as they were. From there it takes no cancel: it stores the staged tree, a stretch bounded
+/// by the blocks of the tree the move changed.
 #[allow(clippy::too_many_arguments)]
 pub async fn stage_move(
     repository: Arc<RepositoryContext>,
@@ -2212,6 +2252,8 @@ pub async fn stage_move(
     // TODO(vri): UCS-18009 - Implement stage move for linked changes
     // Serialize all staged links states recursively
 
+    check_cancelled()?;
+    let _stored_to_its_end = no_cancel();
     let count = LoreFileStageCountData::new(stats.clone());
     event::LoreEvent::FileStageEnd(LoreFileStageEndEventData { count }).send();
 

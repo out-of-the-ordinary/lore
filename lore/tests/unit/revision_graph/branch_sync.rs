@@ -47,12 +47,14 @@ use crate::call::test_support::recording_callback;
 use crate::call::test_support::take_without_log_lines;
 use crate::revision_graph::support::NamingRevision;
 use crate::revision_graph::support::QueryAnswer;
+use crate::revision_graph::support::by_hash;
 use crate::revision_graph::support::close_handle;
 use crate::revision_graph::support::counting_reads;
 use crate::revision_graph::support::create;
 use crate::revision_graph::support::create_in_store;
 use crate::revision_graph::support::hash;
 use crate::revision_graph::support::in_setup_context;
+use crate::revision_graph::support::latest_in;
 use crate::revision_graph::support::metadata_naming;
 use crate::revision_graph::support::new_branch;
 use crate::revision_graph::support::new_repository;
@@ -314,14 +316,6 @@ async fn sync(
     .await
 }
 
-/// The identifier of the revision with `hash`.
-fn by_hash(hash: Hash) -> LoreRevisionIdentifier {
-    LoreRevisionIdentifier {
-        hash,
-        ..Default::default()
-    }
-}
-
 /// The options of a forced sync.
 fn forced() -> LoreRevisionGraphBranchSyncOptions {
     LoreRevisionGraphBranchSyncOptions {
@@ -351,17 +345,6 @@ fn assert_terminal_only(events: &[LoreEvent]) {
     let [LoreEvent::Complete(_), LoreEvent::End(_)] = events else {
         panic!("expected Complete, then End");
     };
-}
-
-/// The local latest of `branch` in the local store of `store`, `None` where it holds none.
-async fn latest_in(store: &StoreInternal, repository: Partition, branch: BranchId) -> Option<Hash> {
-    in_setup_context(branch::mutable_value(
-        local_read_context(store, repository),
-        branch::LATEST,
-        branch,
-    ))
-    .await
-    .expect("loads the local latest")
 }
 
 /// A new branch in the local store of `store` with a line of `count` revisions, whose local latest

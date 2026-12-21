@@ -30,6 +30,7 @@ use crate::repository;
 use crate::repository::RepositoryContext;
 use crate::revision;
 use crate::runtime::CancellationCheck;
+use crate::runtime::check_cancelled;
 use crate::runtime::execution_context;
 use crate::state;
 use crate::state::State;
@@ -197,6 +198,23 @@ pub struct InfoOptions {
 /// A revision naming metadata that cannot be read is reported without the branch, date and
 /// message that blob carries, and warned about, rather than leaving those fields silently
 /// empty.
+///
+/// It changes nothing a later call can observe: it writes to the local store only whole blobs read
+/// from the remote, as a process that dies part way also leaves them. A cancelled call returns
+/// `Cancelled` from its next check: before each revision a `~<count>` suffix walks back, each
+/// revision a search by number reads, each round of the walk that compares a branch's local and
+/// remote latest, each change of the delta, each directory the walk of the moved links compares,
+/// and each change inside a moved link. It also returns `Cancelled` from a wait for the connection
+/// to the remote, or for its revision service, where it looks up a revision or a branch there
+/// ([`RepositoryContext::remote_unless_cancelled`],
+/// [`Connection::revision_unless_cancelled`](lore_transport::Connection::revision_unless_cancelled)),
+/// and from a lookup there that a cancel ends while it waits to be sent again, after the remote
+/// asked it to slow down, or while the connection to the remote reconnects, waiting for another
+/// reconnect or between its connect attempts. These finish first: the store reads, which wait for
+/// the connection where they need the remote; the requests to the remote up to that point; a
+/// connect attempt in flight, which ends within 10 seconds, and the request sent again on the
+/// connection it makes; and the update of the client after a reconnect, which waits for the
+/// requests in flight on that client.
 pub(crate) async fn info(
     repository: Arc<RepositoryContext>,
     options: InfoOptions,
@@ -232,8 +250,12 @@ pub(crate) async fn info(
     event::LoreEvent::RevisionInfo(LoreRevisionInfoEventData::new(repository.id, state.clone()))
         .send();
 
-    if let Some(metadata) =
-        revision::reported_metadata(repository.clone(), state.metadata_hash()).await
+    let metadata_hash = state.metadata_hash();
+    if let Some(metadata) = revision::reported_metadata(
+        metadata_hash,
+        Metadata::deserialize(repository.clone(), metadata_hash),
+    )
+    .await
     {
         event::metadata::send(&metadata);
     }
@@ -250,7 +272,9 @@ pub(crate) async fn info(
             .forward::<InfoError>("deserializing delta block")
         {
             let delta_buffer = delta_buffer.to_aligned::<NodeDelta>();
+            let cancellation = CancellationCheck::current();
             for delta in delta_buffer.as_type_slice::<NodeDelta>().iter() {
+                cancellation.check()?;
                 let is_delete = delta.action == FileAction::Delete as u16;
                 let is_move = delta.action == FileAction::Move as u16;
                 let is_parent_loaded = parent_state.is_some();
@@ -374,8 +398,11 @@ struct MetadataBlocks {
 /// remounted, as its node alone, so nothing inside it is listed. A walk that fails lists none, with
 /// a warning. A node or metadata read that fails after the walk stops the listing there, with a
 /// warning that it is incomplete, rather than holding every entry's node and metadata until all of
-/// them have been read. A cancelled walk fails the command instead, and cancellation is checked
-/// before each entry is listed, so a command cancelled while it lists does not read as complete.
+/// them have been read. A cancelled walk fails the command instead, also where the walk reports
+/// another failure of its tasks first, and cancellation is checked before each entry is listed, so
+/// a command cancelled while it lists does not read as complete. The loop that takes the walk's
+/// changes only filters what the walk streams, so it takes no check: the walk's check and its
+/// lookahead bound it.
 #[lore_macro::test_pub]
 async fn send_moved_link_deltas(
     repository: &Arc<RepositoryContext>,
@@ -425,6 +452,7 @@ async fn send_moved_link_deltas(
             return Err(err).forward::<InfoError>("listing the changes inside the links");
         }
         Err(err) => {
+            check_cancelled()?;
             lore_warn!("Changes inside the links not listed: {err}");
             return Ok(());
         }

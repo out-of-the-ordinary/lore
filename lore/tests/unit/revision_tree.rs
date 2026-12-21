@@ -7,6 +7,9 @@ mod commit;
 mod delete;
 mod handle;
 mod info;
+mod link_add;
+mod link_list;
+mod link_update;
 mod list_children;
 mod load;
 mod metadata_clear;
@@ -17,6 +20,9 @@ mod move_node;
 mod node_info;
 mod node_path;
 mod resolve_path;
+/// The fixtures of this module that tests of other unit test binaries share, each binary using a
+/// part of them.
+#[allow(dead_code)]
 pub(crate) mod support;
 
 /// Round-trip a `RevisionTreeInternal` through the registry: a fresh

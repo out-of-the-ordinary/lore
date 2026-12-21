@@ -5,8 +5,9 @@ use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Instant;
 
+use futures::future::Either;
 use lore_base::runtime::LORE_CONTEXT;
-use lore_base::runtime::runtime_flush_guarded;
+use lore_base::runtime::runtime_flush_guarded_unless_cancelled;
 use lore_error_set::prelude::*;
 use lore_macro::LoreArgs;
 use lore_macro::ValidateText;
@@ -32,12 +33,16 @@ use lore_revision::repository::clone::CloneOptions;
 use lore_revision::repository::create::CreateError;
 use lore_revision::repository::create::CreateMetadata;
 use lore_revision::repository::create::CreateOptions;
+use lore_revision::repository::prefetch::command::PrefetchError;
+use lore_revision::repository::prefetch::command::PrefetchOptions;
 use lore_revision::repository::status::StatusOptions;
 use lore_revision::revision;
 use lore_revision::util;
 use lore_revision::util::config::SaveableConfig;
 use lore_revision::util::path::RelativePath;
 
+use crate::call::armed;
+use crate::call::armed_on_ordinary_instance;
 use crate::call::missing_repository;
 use crate::call::no_repository_call;
 use crate::call::open_without_waiting;
@@ -218,7 +223,23 @@ pub fn clone(
     dispatch_call(globals, args, callback, clone_local)
 }
 
-async fn clone_local(
+/// Clones as `args` ask, armed where the call makes an ordinary instance: a call that makes a
+/// virtual instance takes no cancel.
+#[lore_macro::test_pub]
+fn clone_local(
+    globals: LoreGlobalArgs,
+    args: LoreRepositoryCloneArgs,
+    callback: LoreEventCallback,
+) -> impl Future<Output = i32> {
+    if args.vfs.to_config().vfs_type.is_virtual() {
+        Either::Right(clone_call(globals, args, callback))
+    } else {
+        Either::Left(armed(clone_call(globals, args, callback)))
+    }
+}
+
+/// The call [`clone_local`] runs.
+async fn clone_call(
     globals: LoreGlobalArgs,
     args: LoreRepositoryCloneArgs,
     callback: LoreEventCallback,
@@ -597,7 +618,23 @@ pub fn create(
     dispatch_call(globals, args, callback, create_local)
 }
 
-async fn create_local(
+/// Runs the create `args` ask for, armed where it makes an ordinary instance: a create that makes
+/// a virtual instance takes no cancel.
+#[lore_macro::test_pub]
+fn create_local(
+    globals: LoreGlobalArgs,
+    args: LoreRepositoryCreateArgs,
+    callback: LoreEventCallback,
+) -> impl Future<Output = i32> {
+    if args.vfs.to_config().vfs_type.is_virtual() {
+        Either::Right(create_call(globals, args, callback))
+    } else {
+        Either::Left(armed(create_call(globals, args, callback)))
+    }
+}
+
+/// The create [`create_local`] runs.
+async fn create_call(
     globals: LoreGlobalArgs,
     args: LoreRepositoryCreateArgs,
     callback: LoreEventCallback,
@@ -766,13 +803,19 @@ fn delete_local(
     args: LoreRepositoryDeleteArgs,
     callback: LoreEventCallback,
 ) -> impl Future<Output = i32> {
-    no_repository_call(globals, callback, args, delete, |args| async move {
-        repository::delete::delete(
-            args.repository_url.as_str(),
-            execution_context().globals().identity().unwrap_or_default(),
-        )
-        .await
-    })
+    armed(no_repository_call(
+        globals,
+        callback,
+        args,
+        delete,
+        |args| async move {
+            repository::delete::delete(
+                args.repository_url.as_str(),
+                execution_context().globals().identity().unwrap_or_default(),
+            )
+            .await
+        },
+    ))
 }
 
 /// Arguments for renaming a remote repository.
@@ -824,6 +867,124 @@ fn rename_local(
             execution_context().globals().identity().unwrap_or_default(),
         )
         .await
+    })
+}
+
+/// Arguments for fetching a revision's tree and file content into a local store.
+#[repr(C)]
+#[derive(
+    Debug, Clone, PartialEq, LoreArgs, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema,
+)]
+#[handler(prefetch_local)]
+pub struct LoreRepositoryPrefetchArgs {
+    /// URL of the repository to fetch, as `lore clone` takes it. The prefetch then fetches into
+    /// the shared store that cloning that URL uses. Empty fetches into the store of the instance
+    /// at `repository_path`.
+    pub repository_url: LoreString,
+    /// (Optional) Revision to fetch. Empty fetches the latest revision on the remote: of the
+    /// instance's current branch, or of the repository's default branch with `repository_url`.
+    pub revision: LoreString,
+    /// Access recording whose paths and node blocks are fetched: one repository-relative path
+    /// per line, a directory ending with `/`, `/` for the root. A relative file path resolves
+    /// against the caller's working directory. Empty with `all` set.
+    pub prefetch: LoreString,
+    /// Fetch the content of every file of the revision, in place of `prefetch`.
+    pub all: u8,
+    /// (Optional) Directory holding the shared store to fetch into with `repository_url`. Empty
+    /// uses the default one for the remote.
+    pub shared_store_path: LoreString,
+}
+
+/// Fetches a revision's tree and file content into a local store and returns when the fetch
+/// ends: into the store of the instance at the repository path, or with a repository URL, into
+/// the shared store for that URL, which is created where it does not exist. Each item that fails
+/// to fetch is reported as it fails, and the call then fails with the highest-severity failure.
+///
+/// # Events
+///
+/// ## Standard Events
+///
+/// These events are emitted by all interface functions:
+///
+/// | Event | Description |
+/// |-------|-------------|
+/// | [`LoreEvent::Log`](crate::interface::LoreEvent::Log) | Diagnostic messages throughout execution |
+/// | [`LoreEvent::Complete`](crate::interface::LoreEvent::Complete) | Always emitted at the end; `status` is `0` on success or the error code on failure |
+/// | [`LoreEvent::End`](crate::interface::LoreEvent::End) | Always emitted after `Complete` to signal callback termination |
+///
+/// ## Function-Specific Events
+///
+/// | Event | Description |
+/// |-------|-------------|
+/// | [`LoreEvent::RepositoryPrefetchBegin`](crate::interface::LoreEvent::RepositoryPrefetchBegin) | Emitted once the revision is resolved, before anything is fetched |
+/// | [`LoreEvent::RepositoryPrefetchProgress`](crate::interface::LoreEvent::RepositoryPrefetchProgress) | Emitted periodically while the prefetch runs |
+/// | [`LoreEvent::RepositoryPrefetchItemFailed`](crate::interface::LoreEvent::RepositoryPrefetchItemFailed) | Emitted for each of the first items that fail to fetch |
+/// | [`LoreEvent::RepositoryPrefetchManyFailed`](crate::interface::LoreEvent::RepositoryPrefetchManyFailed) | Emitted once, when more items have failed than are reported one by one |
+/// | [`LoreEvent::RepositoryPrefetchEnd`](crate::interface::LoreEvent::RepositoryPrefetchEnd) | Emitted after every begin event, when the prefetch ends, fails or is cancelled, with its counts and whether every item was fetched |
+pub fn prefetch(
+    globals: LoreGlobalArgs,
+    args: LoreRepositoryPrefetchArgs,
+    callback: LoreEventCallback,
+) -> impl Future<Output = i32> {
+    dispatch_call(globals, args, callback, prefetch_local)
+}
+
+fn prefetch_local(
+    globals: LoreGlobalArgs,
+    args: LoreRepositoryPrefetchArgs,
+    callback: LoreEventCallback,
+) -> futures::future::Either<impl Future<Output = i32>, impl Future<Output = i32>> {
+    if args.repository_url.is_empty() {
+        futures::future::Either::Left(repository_call_read(
+            globals,
+            callback,
+            args,
+            prefetch,
+            |repository, args| async move {
+                let options = prefetch_options(&args)?;
+                repository::prefetch::command::prefetch_in_instance(repository, options).await
+            },
+        ))
+    } else {
+        futures::future::Either::Right(no_repository_call(
+            globals,
+            callback,
+            args,
+            prefetch,
+            |args| async move {
+                let options = prefetch_options(&args)?;
+                let shared_store_path: Option<&str> = (&args.shared_store_path).into();
+                repository::prefetch::command::prefetch_by_url(
+                    args.repository_url.as_str(),
+                    execution_context().globals().identity().unwrap_or_default(),
+                    shared_store_path.map(str::to_string),
+                    options,
+                )
+                .await
+            },
+        ))
+    }
+}
+
+/// What `args` asks a prefetch to fetch, with its prefetch file's path made absolute.
+fn prefetch_options(args: &LoreRepositoryPrefetchArgs) -> Result<PrefetchOptions, PrefetchError> {
+    let recording = if args.prefetch.is_empty() {
+        None
+    } else {
+        Some(
+            util::path::make_absolute(args.prefetch.as_str())
+                .forward_any_with::<PrefetchError, _>(|| {
+                    format!("Invalid path: {}", args.prefetch)
+                })?
+                .display()
+                .to_string(),
+        )
+    };
+    let revision: Option<&str> = (&args.revision).into();
+    Ok(PrefetchOptions {
+        revision: revision.map(str::to_string),
+        recording,
+        all: args.all != 0,
     })
 }
 
@@ -904,20 +1065,26 @@ pub fn flush(
     dispatch_call(globals, args, callback, flush_local)
 }
 
-async fn flush_local(
+fn flush_local(
     globals: LoreGlobalArgs,
     args: LoreRepositoryFlushArgs,
     callback: LoreEventCallback,
-) -> i32 {
+) -> impl Future<Output = i32> {
     // For now we just ensure there are no outstanding tasks globally
-    no_repository_call(globals, callback, args, flush, move |_args| {
-        // TODO(mjansson): Make this more granular and only flush tasks for given repository
-        async move {
-            runtime_flush_guarded().await;
-            Ok::<(), RepositoryError>(())
-        }
-    })
-    .await
+    armed(no_repository_call(
+        globals,
+        callback,
+        args,
+        flush,
+        move |_args| {
+            // TODO(mjansson): Make this more granular and only flush tasks for given repository
+            async move {
+                runtime_flush_guarded_unless_cancelled()
+                    .await
+                    .map_err(RepositoryError::from)
+            }
+        },
+    ))
 }
 
 /// Arguments for running garbage collection on the local repository store.
@@ -952,22 +1119,21 @@ pub fn gc(
 /// Runs a single full GC pass. `repository gc` always runs a full pass, so it
 /// forces `globals.no_gc = 1` to suppress the automatic incremental tasks (which
 /// would otherwise race the full pass), then runs the pass explicitly.
-async fn gc_local(
+fn gc_local(
     globals: LoreGlobalArgs,
     args: LoreRepositoryGcArgs,
     callback: LoreEventCallback,
-) -> i32 {
+) -> impl Future<Output = i32> {
     let mut globals = globals;
     globals.no_gc = 1;
 
-    repository_call_write(
+    armed(repository_call_write(
         globals,
         callback,
         args,
         gc,
         move |repository, _token, _args| lore_revision::repository::gc(repository),
-    )
-    .await
+    ))
 }
 
 /// Arguments for listing all repositories available at a remote URL.
@@ -1132,7 +1298,7 @@ async fn status_local(
         // Scan and check_dirty persist refreshed dirty flags in the staged
         // state and reset drops the staged anchor; all require write capability
         // (same pattern as verify_state + heal).
-        repository_call_write(
+        armed_on_ordinary_instance(repository_call_write(
             globals,
             callback,
             args,
@@ -1149,7 +1315,7 @@ async fn status_local(
                 };
                 status_impl(repository, args.paths, options)
             },
-        )
+        ))
         .await
     } else {
         repository_call_read(globals, callback, args, status, move |repository, args| {
@@ -1620,13 +1786,13 @@ fn instance_prune_local(
     args: LoreRepositoryInstancePruneArgs,
     callback: LoreEventCallback,
 ) -> impl Future<Output = i32> {
-    repository_call_write(
+    armed_on_ordinary_instance(repository_call_write(
         globals,
         callback,
         args,
         instance_prune,
         move |repository, _token, _args| lore_revision::instance::instance_prune(repository),
-    )
+    ))
 }
 
 /// Arguments for updating the recorded path of the current repository instance.
@@ -1650,13 +1816,13 @@ fn update_path_local(
     args: LoreRepositoryUpdatePathArgs,
     callback: LoreEventCallback,
 ) -> impl Future<Output = i32> {
-    repository_call_write(
+    armed_on_ordinary_instance(repository_call_write(
         globals,
         callback,
         args,
         repository_update_path,
         move |repository, _token, _args| lore_revision::instance::update_path(repository),
-    )
+    ))
 }
 
 /// Arguments for deleting the current repository instance.
@@ -1680,13 +1846,13 @@ async fn instance_delete_local(
     args: LoreRepositoryInstanceDeleteArgs,
     callback: LoreEventCallback,
 ) -> i32 {
-    repository_call_no_store(
+    armed_on_ordinary_instance(repository_call_no_store(
         globals,
         callback,
         args,
         instance_delete,
         move |repository, _args| lore_revision::instance::instance_delete(repository),
-    )
+    ))
     .await
 }
 
@@ -1722,7 +1888,7 @@ async fn instance_move_local(
     ) {
         args.target_path = target.display().to_string().into();
     }
-    repository_call_no_store(
+    armed_on_ordinary_instance(repository_call_no_store(
         globals,
         callback,
         args,
@@ -1731,7 +1897,7 @@ async fn instance_move_local(
             let target = args.target_path.as_str().to_string();
             async move { lore_revision::instance::instance_move(repository, &target).await }
         },
-    )
+    ))
     .await
 }
 
@@ -1767,7 +1933,7 @@ async fn instance_clone_local(
 ) -> i32 {
     // Cloned holding the source's repository lock alone, so no Lore command that takes the
     // instance's lock changes it while it is copied.
-    repository_call_exclusive_planned(
+    armed_on_ordinary_instance(repository_call_exclusive_planned(
         globals,
         callback,
         args,
@@ -1787,7 +1953,7 @@ async fn instance_clone_local(
             lore_revision::instance::instance_clone(repository, plan).await
         },
         lore_revision::instance::instance_clone_finish,
-    )
+    ))
     .await
 }
 

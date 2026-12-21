@@ -489,7 +489,7 @@ pub async fn add(
     })
     .send();
 
-    let mount_states = layer_repository.filter.mount_states(&mount_path);
+    let mount_states = layer_repository.filter.exclusion_states(&mount_path);
     // The mount directory and the files cloned under it are in the same filesystem, so one
     // operation covers both, and the layer is saved before it finalizes: an SWFS instance serves
     // layers from the configuration it finds then (ADR-00042).
@@ -1117,20 +1117,28 @@ pub(crate) async fn sync_in_operation(
                 &crate::fs::realize::EmptiedDirectories::Unplaced
             },
             &stats,
+            &crate::runtime::CancellationCheck::current(),
         )
-        .await;
+        .await?;
     }
 
     Ok(())
 }
 
+/// The latest revision of the layer branch `branch`: of its local and remote latest revisions,
+/// the one that is not zero, or where both are known, the one with the higher revision number.
+/// Fails where both are zero. A local latest that cannot be read counts as zero, except where the
+/// read is cancelled, which fails with `Cancelled`.
 pub async fn latest_revision(
     repository: Arc<RepositoryContext>,
     branch: BranchId,
 ) -> Result<Hash, LayerError> {
-    let local_latest = branch::load_latest(repository.clone(), branch)
-        .await
-        .unwrap_or_default();
+    let local_latest = absent_unless::<_, _, LayerError>(
+        branch::load_latest(repository.clone(), branch).await,
+        branch::BranchError::is_cancelled,
+        "reading the local latest revision",
+    )?
+    .unwrap_or_default();
 
     let remote_latest = if let Some(remote) = absent_unless_refused::<_, _, LayerError>(
         repository.remote().await,

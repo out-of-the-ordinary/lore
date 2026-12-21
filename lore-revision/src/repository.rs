@@ -45,7 +45,6 @@ use lore_transport::RepositoryData;
 use lore_transport::SessionPool;
 use serde::Deserialize;
 use serde::Serialize;
-use tokio_stream::wrappers::UnboundedReceiverStream;
 use zerocopy::IntoBytes;
 
 use crate::branch;
@@ -55,8 +54,9 @@ use crate::event;
 use crate::filter;
 use crate::filter::Filter;
 use crate::find;
+use crate::find::FindError;
 use crate::fs::filesystem_provider::FilesystemProvider;
-use crate::fs::filesystem_provider::with_operation;
+use crate::fs::filesystem_provider::with_read_operation;
 use crate::fs::mount_manager::MountRecord;
 use crate::fs::mount_manager_state::MountManagerState;
 use crate::fs::os::OsFilesystem;
@@ -83,6 +83,9 @@ use crate::protocol::RemoteFuture;
 use crate::revision;
 use crate::revision::sync;
 use crate::revision::sync::SyncOptions;
+use crate::runtime::check_cancelled;
+use crate::runtime::no_cancel;
+use crate::runtime::unless_cancelled;
 use crate::shared_store::get_shared_store_for_repo;
 use crate::shared_store::get_shared_store_path_for_repo;
 use crate::state;
@@ -912,6 +915,13 @@ pub struct RepositoryContextCreationArgs {
     pub filesystem_provider: Option<Arc<dyn FilesystemProvider>>,
 }
 
+/// Stops the flush [`RepositoryContext::try_spawn_post_command_flush`] spawns, once armed, before
+/// it flushes anything, whichever task or thread spawned it. Process-wide, so a test that arms it
+/// runs in a process of its own.
+#[cfg(feature = "test-util")]
+pub static POST_COMMAND_FLUSH: std::sync::LazyLock<crate::test_util::ArmedPause> =
+    std::sync::LazyLock::new(crate::test_util::ArmedPause::default);
+
 impl RepositoryContext {
     pub fn new(create_args: RepositoryContextCreationArgs) -> Self {
         Self::new_with_state(
@@ -1247,7 +1257,10 @@ impl RepositoryContext {
     ) -> Arc<Self> {
         let parent = self.remote.clone();
         let connect = protocol::lazy_shared_connect(async move {
-            resolve_remote(&parent).await?.connect_module(id).await
+            resolve_remote(&parent, to_its_end)
+                .await?
+                .connect_module(id)
+                .await
         });
         Arc::new(self.mounted(id, mount, RemoteState::Pending(connect)))
     }
@@ -1410,6 +1423,8 @@ impl RepositoryContext {
                 as Arc<dyn std::any::Any + Send + Sync>,
             || {
                 lore_spawn_guarded!(async move {
+                    #[cfg(feature = "test-util")]
+                    POST_COMMAND_FLUSH.pass().await;
                     let durable = options.sync_data;
                     // A flag, so that the flush's result is not held across the write-back.
                     let flushed = lore_storage::flush_stores(
@@ -1701,6 +1716,11 @@ impl RepositoryContext {
         }
     }
 
+    /// This context with no view filter, so tree operations reach every node.
+    pub(crate) fn to_full_tree_context(&self) -> Arc<Self> {
+        Arc::new(self.to_filter_context(Arc::new(Filter::default())))
+    }
+
     pub fn disable_cache(&self) -> bool {
         self.settings.disable_cache.load(Ordering::Relaxed)
     }
@@ -1807,7 +1827,16 @@ impl RepositoryContext {
     /// `Shared` future. After resolution, the state is promoted so subsequent calls
     /// hit the read-lock fast path.
     pub fn remote(&self) -> impl Future<Output = Result<Arc<Connection>, ProtocolError>> + '_ {
-        resolve_remote(&self.remote)
+        resolve_remote(&self.remote, to_its_end)
+    }
+
+    /// [`Self::remote`], giving up the wait for the pending connect at a cancel of the current
+    /// call, with `Cancelled`. The connect runs on as the library's work, and the context stays
+    /// pending on it, so the next caller takes its outcome.
+    pub fn remote_unless_cancelled(
+        &self,
+    ) -> impl Future<Output = Result<Arc<Connection>, ProtocolError>> + '_ {
+        resolve_remote(&self.remote, |connect| unless_cancelled(connect))
     }
 
     /// The storage session pool for this repository under `correlation_id`, resolved once and
@@ -2753,7 +2782,9 @@ fn records_location(config: &RepositoryConfig, in_memory: bool) -> RecordsLocati
 /// they wait for it instead. An exclusive caller waits for the holders alive when it comes; while
 /// it waits, a shared holder admits no more commands, which queue behind it at the gate.
 /// Concurrent first-time initializers are serialized per directory so only one thread calls into
-/// the OS flock for a given path at a time; others wait, then observe the cached entry.
+/// the OS flock for a given path at a time; others wait, then observe the cached entry. A caller
+/// stops with `Cancelled` where the call it serves is cancelled while it waits for another
+/// initializer or for the flock, and a shared caller also while it waits at the gate.
 ///
 /// A holder this call creates keeps the instance's modified-time records in the dot directory
 /// where `instance_records` is set. A cached holder keeps the choice it was created with.
@@ -2803,7 +2834,7 @@ pub(crate) async fn get_or_create_repository_lock(
         LockSharing::Shared => {
             let _waiting = Waiting::new(&gate.shared_waiting);
             LockAdmission::Shared {
-                _guard: gate.admission.clone().read_owned().await,
+                _guard: unless_cancelled(gate.admission.clone().read_owned()).await?,
                 exclusive_waiting: Arc::clone(&gate.exclusive_waiting),
             }
         }
@@ -2816,7 +2847,7 @@ pub(crate) async fn get_or_create_repository_lock(
     };
 
     // Serialize init attempts per directory so only one of them calls into the OS flock.
-    let _guard = gate.init.lock().await;
+    let _guard = unless_cancelled(gate.init.lock()).await?;
 
     // Re-check the cache: another task may have finished initializing while this caller waited at
     // the gate. A shared caller admitted at the gate joins any holder alive, whether or not a
@@ -2833,8 +2864,8 @@ pub(crate) async fn get_or_create_repository_lock(
 
     // The OS flock is taken with non-blocking attempts and async retries,
     // so a contended lock never stalls a runtime thread.
-    let lock = Box::pin(FSLock::acquire_directory_lock(dot_path.clone()))
-        .await
+    let lock = unless_cancelled(Box::pin(FSLock::acquire_directory_lock(dot_path.clone())))
+        .await?
         .internal("Failed to get exclusive access to repository")?;
 
     let records = if instance_records {
@@ -3229,7 +3260,9 @@ pub async fn try_hold_immutable_store(directory: &Path) -> ImmutableStoreHold {
 ///
 /// A caller keeps that claim until its own claim on the store has joined it, so the store is
 /// current at that claim rather than reloading what its opening read: see
-/// [`lore_storage::local::immutable_store::LocalImmutableStore::new_claimed`].
+/// [`lore_storage::local::immutable_store::LocalImmutableStore::new_claimed`]. A cancel of the call
+/// the current task serves stops an open that waits for another open of the store or for its
+/// claim.
 pub async fn create_immutable_store_at_path(
     path: PathBuf,
     create_options: ImmutableStoreCreateOptions,
@@ -3265,7 +3298,7 @@ pub async fn create_immutable_store_at_path(
         }
     };
 
-    let _guard = init_mutex.lock().await;
+    let _guard = unless_cancelled(init_mutex.lock()).await?;
 
     // Re-check the cache — another task may have finished while we waited.
     if let Some(store) = get_cached_immutable_store(&key) {
@@ -3378,7 +3411,7 @@ pub async fn create_mutable_store_at_path(
         }
     };
 
-    let _guard = init_mutex.lock().await;
+    let _guard = unless_cancelled(init_mutex.lock()).await?;
 
     // Re-check the cache — another task may have finished while we waited.
     if let Some(store) = get_cached_mutable_store(&key) {
@@ -3459,9 +3492,23 @@ fn connect_remote(
     remote_connect(repository, correlation_id, config, identity).map(protocol::shared_connect)
 }
 
-/// The connection `remote` holds, as [`RepositoryContext::remote`] answers it. Only the connect
-/// awaited is promoted, not one armed in its place since.
-async fn resolve_remote(remote: &SharedRemote) -> Result<Arc<Connection>, ProtocolError> {
+/// The wait of [`RepositoryContext::remote`] for a pending connect, which runs to the connect's end.
+fn to_its_end(
+    connect: RemoteFuture,
+) -> impl Future<Output = Result<Result<Arc<Connection>, ProtocolError>, Cancelled>> {
+    futures::FutureExt::map(connect, Ok)
+}
+
+/// The connection `remote` holds, as [`RepositoryContext::remote`] answers it, waiting for a
+/// pending connect through `wait`, which gives up with `Cancelled` where it gives up. Only the
+/// connect awaited is promoted, not one armed in its place since.
+async fn resolve_remote<Wait>(
+    remote: &SharedRemote,
+    wait: impl FnOnce(RemoteFuture) -> Wait,
+) -> Result<Arc<Connection>, ProtocolError>
+where
+    Wait: Future<Output = Result<Result<Arc<Connection>, ProtocolError>, Cancelled>>,
+{
     // Fast path: resolved states take only the read lock and return immediately.
     let fut = match &*remote.read().await {
         RemoteState::Offline => return Err(ProtocolError::from(NoRemote)),
@@ -3472,7 +3519,7 @@ async fn resolve_remote(remote: &SharedRemote) -> Result<Arc<Connection>, Protoc
 
     // Slow path: await the shared future. All concurrent callers awaken together
     // when it resolves.
-    let result = fut.clone().await;
+    let result = wait(fut.clone()).await?;
 
     // Opportunistically promote to the terminal state so future calls skip the
     // shared future entirely. Racing writers are harmless — the guard makes the
@@ -3577,11 +3624,13 @@ pub fn load_and_connect_with_token(
 /// Opens the instance at `path` for writing where its Lore directory holds no instance file, which
 /// recovers its instance ID from the store, or gives it a new one, as a write command's open does,
 /// so that it can then be opened without its stores. Does nothing where the file is there, and in a
-/// dry run, which writes no file.
+/// dry run, which writes no file. The wait for another call of the process that writes to the
+/// instance ends at a cancel of the call; the open and its flush run as a write command's do.
 ///
 /// # Errors
 ///
-/// [`RepositoryError`] where the instance cannot be opened.
+/// [`RepositoryError`] where the instance cannot be opened, and `Cancelled` where the call is
+/// cancelled while it waits for another call of the process that writes to the instance.
 pub async fn recover_missing_instance_file(path: &Path) -> Result<(), RepositoryError> {
     let instance_file = get_dot_lore_path(path)
         .forward::<RepositoryError>("finding the Lore directory")?
@@ -3597,7 +3646,7 @@ pub async fn recover_missing_instance_file(path: &Path) -> Result<(), Repository
         // Any other failure is the plan's own open to report.
         _ => return Ok(()),
     }
-    let token = RepositoryWriteToken::acquire(path).await;
+    let token = unless_cancelled(RepositoryWriteToken::acquire(path)).await?;
     let repository = Box::pin(load_and_connect_with_token(
         path,
         RepositoryAccess::ReadWrite,
@@ -3781,13 +3830,19 @@ async fn prepare_open_holding(
         // than reconnecting. Skipped when --offline: the connection would
         // fail and picking blindly from the cache risks the wrong
         // identity.
-        if let Ok(conn) = protocol::connect(remote_url, "", repository).await {
-            let resolved = conn.identity();
-            if !resolved.is_empty() {
-                lore_debug!("Using cached auth identity: {resolved}");
-                identity = Some(resolved.to_string());
-                identity_resolved_from_auth = true;
+        match protocol::connect_unless_cancelled(remote_url, "", repository).await {
+            Ok(conn) => {
+                let resolved = conn.identity();
+                if !resolved.is_empty() {
+                    lore_debug!("Using cached auth identity: {resolved}");
+                    identity = Some(resolved.to_string());
+                    identity_resolved_from_auth = true;
+                }
             }
+            Err(err) if err.is_cancelled() => {
+                return Err(err).forward::<RepositoryError>("connecting to resolve the identity");
+            }
+            Err(_) => {}
         }
     }
 
@@ -3810,6 +3865,8 @@ async fn prepare_open_holding(
     }
 
     let remote = connect(repository, global, &config, identity);
+    #[cfg(feature = "test-util")]
+    crate::test_util::opening_connected(&remote).await;
 
     // Setup data store with loaded configuration
     let config_store = config.store.as_ref();
@@ -3848,6 +3905,88 @@ async fn prepare_open_holding(
         verify_write,
         stores_to_open,
     })
+}
+
+/// Upgrades the mutable store of the instance in `dot_path`, opened as `mutable_store` beside
+/// `immutable_store`, to the current version, and opens it again to read back what the upgrade
+/// wrote. Answers the store read back and what `remote` resolved to, which the upgrade reads from.
+///
+/// Takes no cancel: the wait for the remote, the claims and the re-creates of the store run under
+/// a [`no_cancel`] guard, so the upgrade, once started, runs to its end. Boxed by its caller, as
+/// only a mutable store of an earlier version is upgraded.
+///
+/// **Claimed to write across the whole migration, before the live store is dropped.** The
+/// migration rewrites every bucket of every group through a store built by `for_migration`, which
+/// has no lock, so on its own it takes no claim and advances no epoch: another process holding
+/// state for this directory would read the same epoch before and after, and serve the buckets
+/// from before the migration, flushing them back over the migrated files if any were dirty. The
+/// claim is a write claim, so the epoch advances up front: a process that dies during the
+/// migration has already told every other that its state is stale. It marks nothing dirty, as the
+/// rewrite goes straight to disk. The flock belongs to the directory, not to a store object, so
+/// the claim outlives the drop of the live store, which gives the upgrade the data on disk to
+/// itself, and the store re-created afterwards joins it. It is released only once that store
+/// exists, so the directory is never unclaimed between the rewrite and the store that reads it
+/// back.
+///
+/// The store the upgrade runs on is built under that claim, so whether it still needs the upgrade
+/// is decided there: another process may have migrated it while this one waited for its claims.
+async fn upgrade_mutable_store(
+    config: &RepositoryConfig,
+    dot_path: &Path,
+    immutable_store: &Arc<dyn ImmutableStore>,
+    mutable_store: Arc<dyn MutableStore>,
+    remote: &Result<RemoteFuture, ProtocolError>,
+    repository: RepositoryId,
+) -> Result<
+    (
+        Arc<dyn MutableStore>,
+        Result<Arc<Connection>, ProtocolError>,
+    ),
+    RepositoryError,
+> {
+    let _no_cancel = no_cancel();
+    let resolved = match remote {
+        Ok(shared) => shared.clone().await,
+        Err(err) => Err(err.clone()),
+    };
+
+    lore_debug!("Upgrading local mutable store");
+
+    let migrating = {
+        let (store, _opening) =
+            create_client_mutable_store(config, dot_path, immutable_store.clone()).await?;
+        store
+            .hold_to_rewrite()
+            .await
+            .forward_any::<RepositoryError>("claiming the mutable store for its migration")?
+    };
+
+    drop(mutable_store);
+
+    let (upgrade_store, upgrade_opening) =
+        create_client_mutable_store(config, dot_path, immutable_store.clone()).await?;
+    if upgrade_store.needs_upgrade() {
+        let remote_conn = resolved.as_ref().ok().ok_or_else(|| {
+            RepositoryError::internal(
+                "Unable to upgrade local store to current client, need a connection to server",
+            )
+        })?;
+        crate::store::mutable::upgrade(
+            &upgrade_store,
+            immutable_store.clone(),
+            Some(remote_conn),
+            repository,
+        )
+        .await
+        .forward::<RepositoryError>("Failed to create local store")?;
+    }
+    drop((upgrade_store, upgrade_opening));
+
+    let (mutable_store, reopening) =
+        create_client_mutable_store(config, dot_path, immutable_store.clone()).await?;
+    drop((migrating, reopening));
+    lore_debug!("Upgraded local mutable store");
+    Ok((mutable_store as Arc<dyn MutableStore>, resolved))
 }
 
 /// [`PreparedOpen::finish`].
@@ -3957,91 +4096,19 @@ fn finish_open(
 
         // Resolve the remote eagerly only when we need it for the mutable store upgrade.
         // Otherwise keep it pending so local-only commands never block on the connect.
-        let resolved_remote_for_upgrade = if needs_upgrade {
-            match &remote {
-                Ok(shared) => Some(shared.clone().await),
-                Err(err) => Some(Err(err.clone())),
-            }
+        let (mutable_store, resolved_remote_for_upgrade) = if needs_upgrade {
+            let (mutable_store, resolved) = Box::pin(upgrade_mutable_store(
+                &config,
+                &dot_path,
+                &immutable_store,
+                mutable_store,
+                &remote,
+                repository,
+            ))
+            .await?;
+            (mutable_store, Some(resolved))
         } else {
-            None
-        };
-
-        // Deferred mutable store upgrade — requires remote connection.
-        // Drop all refs to the mutable store, run upgrade, then re-create to read back migrated data.
-        let mutable_store = if needs_upgrade {
-            lore_debug!("Upgrading local mutable store");
-
-            // **Claimed to write across the whole migration, before the live store is dropped.**
-            //
-            // The migration rewrites every bucket of every group through a store built by
-            // `for_migration`, whose `lock` is `None` — so on its own it takes no claim and
-            // advances no epoch. Any other process holding retained in-memory state for
-            // this directory would observe the same epoch before and after, read it as
-            // current, and serve pre-migration buckets — flushing them back over the
-            // migrated files if any were dirty.
-            //
-            // A write claim, so the epoch advances up front rather than at the end: a process
-            // that dies mid-migration has already told everyone its state is worthless. It
-            // marks nothing dirty, since the rewrite goes straight to disk and a command that
-            // only reads never flushes the mutable store to clear it. The claim outlives the
-            // `drop` below because the flock belongs to the directory rather than to a store
-            // object, so the store re-created afterwards joins the same one.
-            let migrating = {
-                let (store, _opening) = create_client_mutable_store(
-                    &config,
-                    dot_path.as_path(),
-                    immutable_store.clone(),
-                )
-                .await?;
-                store
-                    .hold_to_rewrite()
-                    .await
-                    .forward_any::<RepositoryError>(
-                        "claiming the mutable store for its migration",
-                    )?
-            };
-
-            // Drop existing mutable store so upgrade has sole ownership of on-disk data
-            drop(mutable_store);
-
-            // Create a temporary store just for the upgrade. Built under the claim above, so
-            // whether the store still needs it is decided again there: another process may have
-            // migrated it while this one waited for its claims, and then there is nothing to do
-            // and nothing to connect for.
-            let (upgrade_store, upgrade_opening) =
-                create_client_mutable_store(&config, dot_path.as_path(), immutable_store.clone())
-                    .await?;
-            if upgrade_store.needs_upgrade() {
-                let remote_conn = resolved_remote_for_upgrade
-                .as_ref()
-                .and_then(|r| r.as_ref().ok())
-                .ok_or_else(|| {
-                    RepositoryError::internal(
-                        "Unable to upgrade local store to current client, need a connection to server",
-                    )
-                })?;
-                crate::store::mutable::upgrade(
-                    &upgrade_store,
-                    immutable_store.clone(),
-                    Some(remote_conn),
-                    repository,
-                )
-                .await
-                .forward::<RepositoryError>("Failed to create local store")?;
-            }
-            drop((upgrade_store, upgrade_opening));
-
-            // Re-create to read back the migrated data
-            let (mutable_store, reopening) =
-                create_client_mutable_store(&config, dot_path.as_path(), immutable_store.clone())
-                    .await?;
-            // Released only once the re-created store exists, so the directory is never
-            // unclaimed between the rewrite and the store that reads it back.
-            drop((migrating, reopening));
-            lore_debug!("Upgraded local mutable store");
-            mutable_store as Arc<dyn MutableStore>
-        } else {
-            mutable_store
+            (mutable_store, None)
         };
 
         // If the mutable store upgrade already forced resolution, we can use the resolved
@@ -4204,8 +4271,8 @@ async fn register_instance_and_migrate_anchors(
     // Register instance if not already present in the mutable store.
     // This covers both newly generated IDs and pre-existing instances
     // upgrading from a version before instance registration was added.
-    // Registration also retires any registration another instance left
-    // at this path, so a re-created checkout is listed once.
+    // A registration another instance left at this path stays, stale, for a
+    // prune: its instance may be one this machine doesn't see.
     let (instance_key, instance_key_type) =
         crate::instance::instance_key(repository.salt(), instance_id);
     let needs_registration = repository
@@ -4771,6 +4838,10 @@ fn branch_switch_create_recurse(
     })
 }
 
+/// Creates `branch` locally at `latest`, as the remote's metadata `remote_metadata` describes it,
+/// its parent first where only the remote holds that too. A cancel stops it before the records of
+/// the branch, which run with no cancel ([`no_cancel`]) to their end, and after those of a parent
+/// it created.
 async fn branch_switch_create(
     repository: Arc<RepositoryContext>,
     token: &RepositoryWriteToken,
@@ -4809,6 +4880,8 @@ async fn branch_switch_create(
 
     let user_id = execution_context().user_id().await;
 
+    check_cancelled()?;
+    let _records = no_cancel();
     branch::create(
         repository.clone(),
         token,
@@ -4858,6 +4931,15 @@ pub struct BranchSwitchOptions {
     pub bare: bool,
 }
 
+/// Switches the instance to `branch`, carrying the working tree to the revision
+/// [`branch_switch_target`] chooses unless the switch is bare, and records the branch's latest, the
+/// anchor and the staged anchor, then switches each layer to the branch.
+///
+/// A cancel of the call stops it where the choice of the revision and the sync stop, before it
+/// creates locally a branch only the remote holds, and a bare switch at a check once it has chosen
+/// the revision. Past the sync's check after its realize, or the bare switch's check, the records
+/// run with no cancel ([`no_cancel`]) to their end, each layer's switch included. The records of a
+/// branch the switch creates locally run with no cancel as well.
 pub async fn branch_switch(
     repository: Arc<RepositoryContext>,
     token: &RepositoryWriteToken,
@@ -4937,7 +5019,10 @@ pub async fn branch_switch(
         sync::sync(repository.clone(), token, sync_options)
             .await
             .forward::<RepositoryError>("Failed to synchronize state during branch switch")?;
+    } else {
+        check_cancelled()?;
     }
+    let _records = no_cancel();
 
     if !global.dry_run() {
         // A switch republishes the branch's own local tip; the sync above may have
@@ -4974,17 +5059,20 @@ pub async fn branch_switch(
         if global.force() {
             let _ = crate::instance::delete_staged_anchor(&repository).await;
         } else if options.bare {
-            with_operation::<_, RepositoryError, _>(repository.file_system(), async |operation| {
-                state::rebase_staged_anchor(
-                    repository.clone(),
-                    &operation,
-                    branch_signature,
-                    false,
-                    false,
-                )
-                .await
-                .forward::<RepositoryError>("Failed to rebase staged anchor")
-            })
+            with_read_operation::<_, RepositoryError, _>(
+                repository.file_system(),
+                async |operation| {
+                    state::rebase_staged_anchor(
+                        repository.clone(),
+                        &operation,
+                        branch_signature,
+                        false,
+                        false,
+                    )
+                    .await
+                    .forward::<RepositoryError>("Failed to rebase staged anchor")
+                },
+            )
             .await?;
         }
 
@@ -5027,6 +5115,10 @@ pub async fn branch_switch(
 ///
 /// A function of its own because its locals live across several awaits: kept in
 /// [`branch_switch`] they would take space in its future while the layers switch as well.
+///
+/// A read of the remote, or a walk of the history between the two latests, that ends `Cancelled`
+/// fails it with `Cancelled`, as does a cancel before it creates the local branch.
+#[lore_macro::test_pub]
 async fn branch_switch_target(
     repository: &Arc<RepositoryContext>,
     token: &RepositoryWriteToken,
@@ -5068,9 +5160,11 @@ async fn branch_switch_target(
         signature
     );
 
-    let local_head = branch::load_latest(repository.clone(), branch_id)
-        .await
-        .ok();
+    let local_head = absent_unless::<_, _, RepositoryError>(
+        branch::load_latest(repository.clone(), branch_id).await,
+        branch::BranchError::is_cancelled,
+        "reading the local latest revision",
+    )?;
 
     let remote_branch = if options.local {
         lore_debug!("Using local latest revision");
@@ -5082,17 +5176,16 @@ async fn branch_switch_target(
                 match branch::load_remote(remote, repository.id, branch_id).await {
                     Ok(remote_head) => Some(remote_head),
                     Err(err) if err.is_branch_not_found() => None,
+                    Err(err) if local_head.is_some() && !err.is_cancelled() => {
+                        lore_debug!(
+                            "Failed to load remote branch latest revision, falling back to local: {err}"
+                        );
+                        None
+                    }
                     Err(err) => {
-                        if local_head.is_some() {
-                            lore_debug!(
-                                "Failed to load remote branch latest revision, falling back to local: {err}"
-                            );
-                            None
-                        } else {
-                            return Err(err).forward::<RepositoryError>(
-                                "Failed to load remote branch latest revision",
-                            );
-                        }
+                        return Err(err).forward::<RepositoryError>(
+                            "Failed to load remote branch latest revision",
+                        );
                     }
                 }
             }
@@ -5130,7 +5223,6 @@ async fn branch_switch_target(
             } else {
                 signature
             };
-            // Check if remote is ahead of local and local is not diverged
             lore_debug!(
                 "Check if remote revision {remote_head} is ahead of local revision {local_head}"
             );
@@ -5141,34 +5233,23 @@ async fn branch_switch_target(
                     state::State::deserialize(repository.clone(), local_head).await
                 {
                     if remote_state.revision_number() > local_state.revision_number() {
-                        // Check for divergence
                         lore_debug!(
                             "Remote revision {} is ahead of local revision {}, check for divergence",
                             remote_state.revision_number(),
                             local_state.revision_number()
                         );
-                        if find::find_revision(
-                            repository.clone(),
-                            branch_id,
-                            remote_head,
-                            false,
-                            None,
-                            |state, _metadata| {
-                                if state.revision() == local_head
-                                    || state.parent_other() == local_head
-                                {
-                                    find::FindMatchResult::Match
-                                } else if state.revision_number() < local_state.revision_number() {
-                                    // Divergence, the remote branch history passed the point
-                                    // where local revision should have been found
-                                    find::FindMatchResult::Abort
-                                } else {
-                                    find::FindMatchResult::Continue
-                                }
-                            },
-                        )
-                        .await
-                        .is_ok()
+                        if absent_unless::<_, _, RepositoryError>(
+                            find::try_is_on_history(
+                                repository.clone(),
+                                remote_head,
+                                local_head,
+                                local_state.revision_number(),
+                                None,
+                            )
+                            .await,
+                            FindError::is_cancelled,
+                            "walking the history from the remote latest to the local one",
+                        )? == Some(true)
                         {
                             lore_debug!("Branch is coherent, sync to remote LATEST");
                             (
@@ -5580,9 +5661,11 @@ fn mutable_name_key(salt: &[u8], function: &str, name: &str) -> (Hash, KeyType) 
     (key, key_type)
 }
 
+/// The ids of the repositories the mutable store of `repository` holds, each as `Ok`, then, where
+/// the listing gave up part way, its error as the last item.
 pub async fn list_local(
     repository: Arc<RepositoryContext>,
-) -> Result<impl tokio_stream::Stream<Item = Context>, RepositoryError> {
+) -> Result<impl tokio_stream::Stream<Item = Result<Context, RepositoryError>>, RepositoryError> {
     let stream = repository
         .read_mutable_store()
         .list(
@@ -5591,11 +5674,19 @@ pub async fn list_local(
             ReadConsistency::Strong,
         )
         .await
-        .forward::<RepositoryError>("Failed to store repository metadata")?;
+        .forward::<RepositoryError>("Failed to list repositories")?;
 
-    Ok(UnboundedReceiverStream::new(stream.channel()).map(|(_, id)| id.to_context()))
+    Ok(stream.map(|listed| {
+        listed
+            .map(|(_, id)| id.to_context())
+            .forward::<RepositoryError>("Failed to list repositories")
+    }))
 }
 
+/// The hash of the repository's metadata in the local store, or where the local store holds none
+/// it can read, the hash the remote answers, cached in the local store. The local read's failure
+/// where the remote can't answer, and `Cancelled` where the call is cancelled while it waits for
+/// the connect or while the remote's query waits.
 pub async fn metadata_hash(repository: Arc<RepositoryContext>) -> Result<Hash, RepositoryError> {
     let (key, key_type) = mutable_key(repository.salt(), METADATA, repository.id);
     let result = repository
@@ -5607,9 +5698,16 @@ pub async fn metadata_hash(repository: Arc<RepositoryContext>) -> Result<Hash, R
         return result;
     }
 
-    if let Ok(remote) = repository.remote().await
-        && let Ok(repository_service) = remote.repository().await
-        && let Ok(response) = repository_service.query(Some(repository.id), None).await
+    if let Some(remote) = absent_unless::<_, _, RepositoryError>(
+        repository.remote_unless_cancelled().await,
+        ProtocolError::is_cancelled,
+        "connecting to the remote",
+    )? && let Ok(repository_service) = remote.repository().await
+        && let Some(response) = absent_unless::<_, _, RepositoryError>(
+            repository_service.query(Some(repository.id), None).await,
+            ProtocolError::is_cancelled,
+            "querying the remote repository",
+        )?
     {
         let _ = metadata_store_hash(repository.clone(), response.metadata).await;
         return Ok(response.metadata);
@@ -5620,17 +5718,20 @@ pub async fn metadata_hash(repository: Arc<RepositoryContext>) -> Result<Hash, R
 
 /// The default branch of `repository`, read from the local store or the remote.
 ///
-/// A refusal of the caller's credentials fails as that refusal: [`metadata_hash`] reports any
-/// failure of its remote query as the local miss.
+/// A refusal of the caller's credentials fails as that refusal, and a cancel while it waits for the
+/// connect or for the remote's query as `Cancelled`: [`metadata_hash`] reports any other failure
+/// of its remote query as the local miss.
+#[lore_macro::test_pub]
 pub(crate) async fn default_branch(
     repository: &Arc<RepositoryContext>,
 ) -> Result<BranchId, RepositoryError> {
     let hash = match metadata_hash(repository.clone()).await {
         Ok(hash) => hash,
+        Err(err) if err.is_cancelled() => return Err(err),
         Err(err) => {
             let answer = async {
                 repository
-                    .remote()
+                    .remote_unless_cancelled()
                     .await?
                     .repository()
                     .await?
@@ -5639,8 +5740,8 @@ pub(crate) async fn default_branch(
             }
             .await;
             return match answer {
-                Err(refusal) if is_refusal(&refusal) => {
-                    Err(refusal).forward::<RepositoryError>("querying repository metadata")
+                Err(failed) if refused_or_cancelled(&failed) => {
+                    Err(failed).forward::<RepositoryError>("querying repository metadata")
                 }
                 _ => Err(err),
             };
@@ -5953,7 +6054,8 @@ pub fn repository_remote(repository_path: impl AsRef<str>) -> Result<String, Rep
 }
 
 /// Run a full eviction and compaction pass over the repository's store with the caps it
-/// collects to, with the whole index loaded for eviction.
+/// collects to, with the whole index loaded for eviction. Fails with `Cancelled` where the cancel
+/// of the call stopped the pass before its end.
 pub async fn gc(repository: Arc<RepositoryContext>) -> Result<(), RepositoryError> {
     let dot_path = repository.dot_dir_path()?;
     let config_path = dot_path.join(CONFIG);
@@ -5980,25 +6082,28 @@ pub async fn gc(repository: Arc<RepositoryContext>) -> Result<(), RepositoryErro
     {
         lore_warn!("Garbage collection could not load the whole store index: {err}");
     }
-    crate::store::gc(
+    crate::store::gc_waiting_for_store(
         repository.immutable_store(),
         max_size,
         max_capacity,
         sync_data,
         gc_event_sink(),
     )
-    .await;
-
-    Ok(())
+    .await
+    .forward_any::<RepositoryError>("collecting garbage in the repository's store")
 }
 
+/// The repository named `name`, or whose id `name` is, on the remote at `remote_url`, as
+/// `identity`. The waits for the connect and for the remote's repository service give way to a
+/// cancel of the call, with `Cancelled`; the connect runs on as the library's work, and a later call
+/// takes the connection it establishes.
 // TODO(vri): Upgrade and return connection
 pub async fn resolve_by_name(
     remote_url: &str,
     name: &str,
     identity: &str,
 ) -> Result<RepositoryData, RepositoryError> {
-    let connection = protocol::connect(
+    let connection = protocol::connect_unless_cancelled(
         remote_url,
         identity,
         RepositoryId::default(), /* No repository */
@@ -6008,9 +6113,8 @@ pub async fn resolve_by_name(
         format!("Failed to connect to remote repository {remote_url}")
     })?;
 
-    let repository_service = connection
-        .repository()
-        .await
+    let repository_service = unless_cancelled(connection.repository())
+        .await?
         .forward_with::<RepositoryError, _>(|| {
             format!("Failed to connect to remote repository {remote_url}")
         })?;

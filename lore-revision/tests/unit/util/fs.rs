@@ -351,7 +351,7 @@ async fn resolved_prefixes_answer_for_the_paths_under_them() {
 
     // Shallowest first, as the caller has them.
     let shared = depth_paths(&["assets", "assets/meshes"]);
-    let prefixes = resolve_prefixes(&operation, dir.path(), &shared).await;
+    let prefixes = resolve_prefixes(operation.read_operation(), dir.path(), &shared).await;
 
     assert_eq!(prefixes.len(), 2);
     assert_eq!(prefixes.longest_prefix_of("assets"), Some((1, "Assets")));
@@ -393,7 +393,7 @@ async fn resolved_prefixes_leave_out_what_they_cannot_settle() {
     std::fs::create_dir(dir.path().join("Assets")).expect("create dir");
 
     let shared = depth_paths(&["absent", "absent/deeper"]);
-    let prefixes = resolve_prefixes(&operation, dir.path(), &shared).await;
+    let prefixes = resolve_prefixes(operation.read_operation(), dir.path(), &shared).await;
     assert!(prefixes.is_empty(), "nothing there resolves");
 
     // The path still resolves through the walk, which reports it as missing
@@ -411,7 +411,7 @@ async fn resolved_prefixes_leave_out_what_they_cannot_settle() {
     std::fs::create_dir(dir.path().join("assets")).expect("create second variation");
     let shared = depth_paths(&["ASSETS"]);
     assert!(
-        resolve_prefixes(&operation, dir.path(), &shared)
+        resolve_prefixes(operation.read_operation(), dir.path(), &shared)
             .await
             .is_empty(),
         "two case variations answer for it, so the caller has to fork and decide"
@@ -430,7 +430,12 @@ async fn a_resolved_prefix_does_not_survive_the_directory_being_renamed() {
     std::fs::create_dir(dir.path().join("Assets")).expect("create dir");
     std::fs::write(dir.path().join("Assets").join("rock.mesh"), b"").expect("write file");
 
-    let prefixes = resolve_prefixes(&operation, dir.path(), &depth_paths(&["Assets"])).await;
+    let prefixes = resolve_prefixes(
+        operation.read_operation(),
+        dir.path(),
+        &depth_paths(&["Assets"]),
+    )
+    .await;
     assert_eq!(prefixes.longest_prefix_of("Assets"), Some((1, "Assets")));
 
     std::fs::rename(dir.path().join("Assets"), dir.path().join("ASSETS")).expect("rename");
@@ -474,7 +479,7 @@ async fn a_resolved_prefix_answers_exactly_as_the_walk_would() {
         "assets/meshes",
         "absent",
     ]);
-    let prefixes = resolve_prefixes(&operation, dir.path(), &shared).await;
+    let prefixes = resolve_prefixes(operation.read_operation(), dir.path(), &shared).await;
 
     for asked in [
         // Given exactly as the filesystem holds it.
@@ -499,6 +504,127 @@ async fn a_resolved_prefix_answers_exactly_as_the_walk_would() {
             "{asked} must resolve the same with the map as without it"
         );
     }
+}
+
+/// A record whose root holds `Dir_Net` and `Dir_net` as the stage listed it, and the fold the
+/// two share.
+fn record_of_two_spellings() -> (ResolvedPrefixes, u64) {
+    let fold = lore_storage::hash::hash_string("Dir_Net");
+    let record = ResolvedPrefixes::default();
+    record.record_listing(
+        "",
+        vec![(fold, "Dir_Net".to_owned()), (fold, "Dir_net".to_owned())],
+    );
+    (record, fold)
+}
+
+/// A walk that reads the listing a settling left, one spelling, and finds the directory held
+/// under the tree's spelling alone, takes the settling rather than recording over it: the
+/// settling merged the other spelling in, which a walk taking the tree's spelling as held would
+/// miss.
+#[test]
+fn a_directory_read_after_its_settling_keeps_the_settling() {
+    let (record, fold) = record_of_two_spellings();
+    let expected_root = DirectorySpelling::Settled("Dir_Net".to_owned());
+    assert_eq!(
+        record.record_settled_directory("Dir_Net", "Dir_Net"),
+        expected_root
+    );
+    assert_eq!(
+        record.listed_spellings("", fold),
+        Some(vec!["Dir_Net".to_owned()])
+    );
+    assert_eq!(
+        record.record_directory_spelling("Dir_Net", DirectorySpelling::Tree),
+        expected_root
+    );
+    assert_eq!(record.directory_spelling("Dir_Net"), Some(expected_root));
+}
+
+/// A nested directory whose settled disk path differs from the tree's spelling trims its
+/// parent's listing and keeps the settling against a later `Missing` read.
+#[test]
+fn a_nested_directory_read_after_its_settling_keeps_the_settling() {
+    let fold = lore_storage::hash::hash_string("Dir_Net");
+    let record = ResolvedPrefixes::default();
+    record.record_listing(
+        "sub",
+        vec![(fold, "Dir_Net".to_owned()), (fold, "Dir_net".to_owned())],
+    );
+    let expected_nested = DirectorySpelling::Settled("sub/Dir_net".to_owned());
+    assert_eq!(
+        record.record_settled_directory("Sub/Dir_Net", "sub/Dir_net"),
+        expected_nested
+    );
+    assert_eq!(
+        record.listed_spellings("sub", fold),
+        Some(vec!["Dir_net".to_owned()])
+    );
+    assert_eq!(
+        record.record_directory_spelling("Sub/Dir_Net", DirectorySpelling::Missing),
+        expected_nested
+    );
+    assert_eq!(
+        record.directory_spelling("Sub/Dir_Net"),
+        Some(expected_nested)
+    );
+}
+
+/// The settling of a directory is recorded with the listing it leaves at once: a walk reading
+/// on another thread while it is recorded finds the listing it leaves, one spelling, only
+/// where it finds the settling too.
+#[test]
+fn a_settled_directory_is_recorded_with_the_listing_it_leaves() {
+    let (work_tx, work_rx) = std::sync::mpsc::sync_channel::<Arc<ResolvedPrefixes>>(0);
+    let (done_tx, done_rx) = std::sync::mpsc::sync_channel::<()>(1);
+
+    std::thread::scope(|scope| {
+        scope.spawn(move || {
+            while let Ok(record) = work_rx.recv() {
+                record.record_settled_directory("Dir_Net", "Dir_Net");
+                if done_tx.send(()).is_err() {
+                    break;
+                }
+            }
+        });
+
+        for _ in 0..20_000 {
+            let (record, fold) = record_of_two_spellings();
+            let record = Arc::new(record);
+            work_tx.send(record.clone()).expect("the settling thread");
+            let mut finished = false;
+            loop {
+                let one_spelling = record
+                    .listed_spellings("", fold)
+                    .is_some_and(|listed| listed.len() == 1);
+                let spelling = record.directory_spelling("Dir_Net");
+                assert!(
+                    !one_spelling || spelling.is_some(),
+                    "the listing a settling leaves is read without the settling"
+                );
+                if spelling.is_some() {
+                    break;
+                }
+                if !finished {
+                    match done_rx.try_recv() {
+                        Ok(()) => finished = true,
+                        Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                        Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                            panic!("the settling thread stopped without recording the settling");
+                        }
+                    }
+                }
+                assert!(
+                    !finished || record.directory_spelling("Dir_Net").is_some(),
+                    "the settling thread ended without recording the settling"
+                );
+            }
+            if !finished {
+                done_rx.recv().expect("the settling thread");
+            }
+        }
+        drop(work_tx);
+    });
 }
 
 const EXEC: u16 = NodeFileMode::Executable.bits();

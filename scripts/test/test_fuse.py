@@ -21,7 +21,10 @@ from time import monotonic, sleep
 
 import pytest
 from error_types import MountsBusyError, RepositoryAlreadyExistsError, RevisionNotFound
-from lore_parsers import assert_instance_listed, parse_status_json
+from lore_parsers import (
+    assert_instance_listed,
+    parse_status_json,
+)
 from service_util import (
     LORE_NO_SERVICE_MESSAGE,
     LORE_SERVICE_CLAIM_REFUSED_MESSAGE,
@@ -30,6 +33,7 @@ from service_util import (
     SERVICE_UNAVAILABLE,
 )
 from test_utils import (
+    assert_shared_store_list_reports_a_mounted_instance,
     commit_and_push_files,
     shared_stores_listed_outside_the_service,
     store_listing,
@@ -39,13 +43,39 @@ from test_utils import (
 
 from lore import Lore, external_root
 
+
+def fuse_device_usable() -> bool:
+    """Whether /dev/fuse can actually be opened for a mount, not merely read by
+    permission bits: a device node whose kernel module is not loaded answers
+    ENXIO on open, and fusermount3 then fails the mount. This is the same probe
+    the Rust tests make in lore_fuse::test_support::fuse_availability."""
+    try:
+        fd = os.open("/dev/fuse", os.O_RDWR)
+    except OSError as error:
+        # Only the answers that mean "no usable FUSE device here" skip the
+        # tests: ENOENT (no node), EACCES/EPERM (not permitted), ENXIO/ENODEV
+        # (node present, kernel module not loaded). Anything else is
+        # unexpected, and fails fast instead of reading as "no FUSE".
+        if error.errno not in (
+            errno.ENOENT,
+            errno.EACCES,
+            errno.EPERM,
+            errno.ENXIO,
+            errno.ENODEV,
+        ):
+            raise
+        return False
+    os.close(fd)
+    return True
+
+
 # A marker rather than a skip at import: a module skipped while it is collected
 # is reported as skipped even in a run whose marker expression selects none of
 # its tests.
 pytestmark = [
     pytest.mark.skipif(
         platform.system() != "Linux"
-        or not os.access("/dev/fuse", os.R_OK | os.W_OK)
+        or not fuse_device_usable()
         or shutil.which("fusermount3") is None,
         reason="FUSE needs Linux with /dev/fuse and fusermount3",
     ),
@@ -233,6 +263,23 @@ def test_shared_store_list_outside_the_service_lists_a_mounted_clone(
     stores, output = shared_stores_listed_outside_the_service(repo)
 
     assert store_listing(stores, fuse) is not None, output
+
+
+@pytest.mark.smoke
+def test_shared_store_list_reports_a_fuse_instance_beside_an_ordinary_one(
+    new_lore_repo, fuse_mounts
+):
+    """A listing of the shared stores with their instances lists a FUSE instance
+    as mounted while a service runs, and the line of an ordinary instance over the
+    same store ends at its path. Once the service has stopped, the listing still
+    lists the FUSE instance with its VFS, and with an unknown mount state: only a
+    service holds the mounts. The stopped service has detached the mount."""
+    repo: Lore = new_lore_repo(environment_vars=LORE_SERVICE_ENVIRONMENT.copy())
+    repo.write_commit_push("initial", {"readme.txt": b"hello\n"})
+    fuse = fuse_clone(repo, fuse_mounts)
+
+    assert_shared_store_list_reports_a_mounted_instance(repo, fuse, "fuse")
+    assert not is_mounted(fuse.path), "the stopped service detaches the mount"
 
 
 @pytest.mark.smoke
@@ -1520,6 +1567,33 @@ def test_a_directory_a_fuse_instance_leaves_out_of_its_listing_is_still_found(
     assert "d" in os.listdir(a)
 
 
+@pytest.mark.smoke
+def test_a_build_writes_below_a_directory_the_view_excludes_as_on_an_ordinary_instance(
+    new_lore_repo, fuse_mounts, scratch_dir
+):
+    """Under a view excluding `/Binaries/`, which the revision holds, `mkdir -p` and a write
+    below it work on a FUSE instance as on an ordinary one, and both then hold the same tree:
+    the directories made and the file written, and nothing else the view excludes. Status
+    reports neither, as the view excludes the path."""
+    repo: Lore = new_lore_repo(environment_vars=LORE_SERVICE_ENVIRONMENT.copy())
+    commit_and_push_files(repo, ["Binaries/Linux/game.so", "Binaries/notes.txt", "top.txt"])
+    view = view_file(scratch_dir, "binaries", ["/Binaries/"])
+    plain: Lore = repo.clone(view=view)
+    fuse = repo.clone(view=view, vfs="fuse", use_shared_store=True)
+    fuse_mounts.append(fuse.path)
+
+    for instance in (plain, fuse):
+        assert not os.path.exists(os.path.join(instance.path, "Binaries"))
+        os.makedirs(os.path.join(instance.path, "Binaries", "Linux"))
+        Path(instance.path, "Binaries", "Linux", "game.so").write_bytes(b"built")
+
+    held = working_tree_files(plain, directories=True)
+    assert "Binaries/notes.txt" not in held
+    assert working_tree_files(fuse, directories=True) == held
+    assert cat(os.path.join(fuse.path, "Binaries", "Linux", "game.so")) == b"built"
+    assert status_of(plain) == status_of(fuse) == {}
+
+
 def status_of(instance: Lore) -> dict[str, bool]:
     """The paths `lore status` reports of `instance`, each with whether it is staged."""
     return {
@@ -1633,10 +1707,11 @@ def test_link_update_and_remove_on_a_fuse_instance_commit_and_push(
     linked.write_commit_push("Linked two", {"two.txt": "two\n"})
 
     def remount() -> None:
-        killed = lore_service_runner.service_processes[None]
-        killed.kill()
-        killed.wait()
-        fuse.status()
+        """Stops the service, waits for it to exit so pending store flushes finish after
+        `lore service stop` returns, and starts a tracked replacement."""
+        parent.service_stop()
+        lore_service_runner.terminate()
+        lore_service_runner.start()
 
     fuse.link_update("vendor/lib")
     moved = {**LINKED, "two.txt": "two\n"}

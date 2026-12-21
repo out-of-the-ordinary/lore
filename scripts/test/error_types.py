@@ -22,9 +22,6 @@ class UnknownLoreError(LoreException): ...
 class CommitFailed(LoreException): ...
 
 
-class MergeRequired(LoreException): ...
-
-
 class RepositoryAlreadyExistsError(LoreException): ...
 
 
@@ -70,11 +67,17 @@ class LocalModificationsError(LocalChanges):
 #: The exit status of a command refused by local modifications.
 LOCAL_MODIFICATIONS = 44
 
+#: The exit status of a command refused because a branch's latest revision has moved on.
+BRANCH_ADVANCED = 41
+
 #: The exit status of a command refused by a divergent history.
 DIVERGENT = 42
 
 #: The exit status of a command refused for its arguments.
 INVALID_ARGUMENTS = 3
+
+#: The exit status of a command naming a path that holds nothing it can use.
+INVALID_PATH = 4
 
 #: The exit status of a command line the argument parser rejects.
 USAGE_ERROR = 2
@@ -88,11 +91,17 @@ NO_REMOTE = 111
 #: The exit status of a command run with `--no-block` that found the instance in use.
 WOULD_BLOCK = 55
 
+#: The exit status of a command refused because a branch already exists.
+BRANCH_ALREADY_EXISTS = 57
+
 #: The exit status of a command refused because the target name or resource already exists.
 ALREADY_EXISTS = 59
 
 #: The exit status of a command that names a resource the remote doesn't hold.
 NOT_FOUND = 79
+
+#: The exit status of a command that names a revision the repository doesn't hold.
+REVISION_NOT_FOUND = 88
 
 #: The exit status of a command that names a repository the remote doesn't hold.
 REPOSITORY_NOT_FOUND = 89
@@ -100,8 +109,14 @@ REPOSITORY_NOT_FOUND = 89
 #: The exit status of an operation the remote or the environment doesn't support.
 NOT_SUPPORTED = 9
 
+#: The exit status of a command the remote refuses for the caller's identity.
+NOT_AUTHENTICATED = 16
+
 #: The exit status of a command the remote refuses for the caller's permissions.
 NOT_AUTHORIZED = 17
+
+#: The exit status of a command refused for a size over its limit.
+OVERSIZED = 118
 
 #: The exit status of an internal error, `Internal`: -1 as a `u8`.
 INTERNAL = 255
@@ -263,10 +278,6 @@ ERROR_MAP: list[tuple[str | re.Pattern, type[LoreException]]] = [
     ("partial revision hash signature", NotSupportedError),
     ("is still in conflict", UnresolvedConflictError),
     ("Unable to commit", CommitFailed),
-    (
-        "Target branch to merge into has a newer revision, merge target branch first",
-        MergeRequired,
-    ),
     ("Failed to connect to repo", ServerConnectionError),
     ("Repository already exist", RepositoryAlreadyExistsError),
     (re.compile(r"error: the argument.*cannot be used with"), ImproperArgumentsError),
@@ -301,7 +312,6 @@ ERROR_MAP: list[tuple[str | re.Pattern, type[LoreException]]] = [
     ("Unable to delete a protected branch", DeleteProtectedError),
     ("Not authorized to access repository", ProtectedError),
     ("Branch has diverged", BranchDivergedError),
-    ("already exists, use switch instead", BranchAlreadyExistsError),
     ("Failed to find path between", BisectDivergentRevisions),
     ("No merge is in progress", NotInProgress),
     ("Failed to send command to Lore service because", ServiceCallError),
@@ -349,6 +359,8 @@ ERROR_MAP: list[tuple[str | re.Pattern, type[LoreException]]] = [
 
 
 def get_error_type(e: CalledProcessError) -> type[LoreException]:
+    if e.returncode == BRANCH_ALREADY_EXISTS:
+        return BranchAlreadyExistsError
     output = (e.stdout or "") + (e.stderr or "")
     for pattern, error_class in ERROR_MAP:
         if isinstance(pattern, re.Pattern):

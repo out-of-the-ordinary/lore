@@ -186,7 +186,7 @@ pub(crate) mod net_common {
                 )
                 .with_immutable_store(backend_immutable.clone(), backend_immutable, None)
                 .with_mutable_store(backend_mutable)
-                .with_lock_store(None)
+                .with_lock_stores(lore_server::lock::LockStores::default())
                 .with_notification(notification_sender, Some(notification_service))
                 .with_hook_dispatcher(hook_dispatcher)
                 .with_tls_config(None, None, None)
@@ -731,6 +731,7 @@ pub(crate) mod aws_common {
     use lore_aws::aws::s3::S3Protocol;
     use lore_aws::clients::AwsClientBuilder;
     use lore_aws::clients::HttpClientSettings;
+    use lore_aws::clients::TimeoutConfig;
     use lore_aws::dynamodb::DynamoDb;
     use lore_aws::s3::S3;
     use lore_aws::store::immutable_store::FRAGMENTS_DYNAMO_PARTITION_KEY_ATTRIBUTE;
@@ -752,6 +753,7 @@ pub(crate) mod aws_common {
     pub const FRAGMENTS_TABLE_NAME: &str = "lore-fragments-local";
     pub const FRAGMENT_STATE_TABLE_NAME: &str = "lore-fragment-state-local";
     pub const FRAGMENT_METADATA_TABLE_NAME: &str = "lore-fragment-metadata-local";
+    pub const CAUSAL_LOCKS_TABLE_NAME: &str = "lore-causal-locks-local";
 
     pub(crate) const S3_ENDPOINT: &str = "http://127.0.0.1:9000";
     pub(crate) const DYNAMODB_ENDPOINT: &str = "http://127.0.0.1:9090";
@@ -1012,6 +1014,53 @@ pub(crate) mod aws_common {
         .await
     }
 
+    /// The causal lock table `name`, with its two sparse `KEYS_ONLY` indexes, as
+    /// `contrib/aws/storage.tf` defines it.
+    ///
+    /// On demand rather than provisioned: `DynamoDB` Local caps the provisioned throughput of all
+    /// tables together, and the suite creates tables of its own.
+    pub(crate) async fn create_causal_locks_table(
+        core: &ClientCore,
+        name: &str,
+    ) -> Result<(), Box<dyn Error>> {
+        use lore_aws::store::causal_lock_store::HELD_INDEX;
+        use lore_aws::store::causal_lock_store::HELD_PK;
+        use lore_aws::store::causal_lock_store::HELD_SK;
+        use lore_aws::store::causal_lock_store::KEY;
+        use lore_aws::store::causal_lock_store::SCOPE_INDEX;
+        use lore_aws::store::causal_lock_store::SCOPE_PK;
+        use lore_aws::store::causal_lock_store::SCOPE_SK;
+
+        let index = |name: &str, partition: &str, sort: &str| {
+            json!({
+                "IndexName": name,
+                "KeySchema": [key(partition, "HASH"), key(sort, "RANGE")],
+                "Projection": { "ProjectionType": "KEYS_ONLY" },
+            })
+        };
+
+        create_table(
+            core,
+            json!({
+                "TableName": name,
+                "BillingMode": "PAY_PER_REQUEST",
+                "AttributeDefinitions": [
+                    attribute(KEY, "B"),
+                    attribute(HELD_PK, "B"),
+                    attribute(HELD_SK, "B"),
+                    attribute(SCOPE_PK, "B"),
+                    attribute(SCOPE_SK, "B"),
+                ],
+                "KeySchema": [key(KEY, "HASH")],
+                "GlobalSecondaryIndexes": [
+                    index(HELD_INDEX, HELD_PK, HELD_SK),
+                    index(SCOPE_INDEX, SCOPE_PK, SCOPE_SK),
+                ],
+            }),
+        )
+        .await
+    }
+
     async fn create_store_table(core: &ClientCore) -> Result<(), Box<dyn Error>> {
         create_table(
             core,
@@ -1071,21 +1120,26 @@ pub(crate) mod aws_common {
         endpoint_url: String,
         tables: Vec<&str>,
     ) -> Result<DynamoDb, Box<dyn Error + 'static>> {
-        dynamodb_client_with_unprocessed_keys_retry(endpoint_url, tables, None).await
+        dynamodb_client_with_unprocessed_keys_retry(endpoint_url, tables, None, None).await
     }
 
     /// Connects to `DynamoDB` at `endpoint_url`, creating any of `tables` that is missing. The
-    /// client resends unprocessed `BatchGetItem` keys with `unprocessed_keys_retry`, or with the
-    /// client default when it is `None`.
+    /// client resends unprocessed `BatchGetItem` keys with `unprocessed_keys_retry`, and gives each
+    /// operation `operation_timeout`, each the client default when it is `None`.
     pub(crate) async fn dynamodb_client_with_unprocessed_keys_retry(
         endpoint_url: String,
         tables: Vec<&str>,
         unprocessed_keys_retry: Option<RetryPolicy>,
+        operation_timeout: Option<Duration>,
     ) -> Result<DynamoDb, Box<dyn Error + 'static>> {
         let http_settings = HttpClientSettings::default();
+        let timeout = operation_timeout.map_or_else(TimeoutConfig::default, |timeout| {
+            TimeoutConfig::builder().operation_timeout(timeout).build()
+        });
 
         let client = AwsClientBuilder::builder()
             .with_http_settings(&http_settings)
+            .with_timeout_config(timeout)
             .with_static_credentials(credentials())
             .region(REGION)
             .endpoint(endpoint_url.clone())
@@ -1111,6 +1165,9 @@ pub(crate) mod aws_common {
                                     .await?;
                             }
                             LOCKS_TABLE_NAME => create_locks_table(&core).await?,
+                            CAUSAL_LOCKS_TABLE_NAME => {
+                                create_causal_locks_table(&core, CAUSAL_LOCKS_TABLE_NAME).await?;
+                            }
                             _ => {
                                 return Err(
                                     anyhow::anyhow!("Invalid table name: {table_name}").into()

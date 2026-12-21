@@ -20,21 +20,18 @@ use lore_proto::lore::storage::v1::storage_service_server as storage_service_v1_
 use lore_proto::lore::thin_client::v1::thin_client_service_server as thin_client_v1_server;
 use lore_revision::branch::DEFAULT_HISTORY_STEP_SIZE;
 use lore_revision::environment::EnvironmentConfig;
-use lore_revision::lock::LockStore;
 use lore_revision::notification::NotificationSender;
 use lore_storage::ImmutableStore;
 use lore_storage::MutableStore;
 use lore_telemetry::grpc_tower_layer::GrpcMetricsLayer;
 use lore_telemetry::user_agent_filter::UserAgentFilter;
-
-use crate::grpc::tower::client_policy::ClientPolicy;
-use crate::grpc::tower::client_policy::ClientPolicyLayer;
 use serde::Deserialize;
 use tonic::service::Routes;
 use tonic::transport::Certificate;
 use tonic::transport::Identity;
 use tonic::transport::ServerTlsConfig;
 use tonic::transport::server::Server;
+use tonic::transport::server::TcpIncoming;
 use tower::Layer;
 use tower::ServiceBuilder;
 use tower::layer::util::Stack;
@@ -68,6 +65,8 @@ use crate::grpc::revision::v1::branch_list::BranchListReads;
 use crate::grpc::revision_service::LoreRevisionService;
 use crate::grpc::storage_service::LoreStorageService;
 use crate::grpc::thinclient::LoreThinClientV1Service;
+use crate::grpc::tower::client_policy::ClientPolicy;
+use crate::grpc::tower::client_policy::ClientPolicyLayer;
 use crate::grpc::tower::grpc_response_trace::GrpcResponseTraceLayer;
 use crate::grpc::tower::malformed_request::MalformedRequestLayer;
 use crate::grpc::tower::partition_access::PartitionAccessLayer;
@@ -78,6 +77,7 @@ use crate::legacy::rpc::environment_service_server::EnvironmentServiceServer;
 use crate::legacy::rpc::repository_service_server::RepositoryServiceServer;
 use crate::legacy::rpc::revision_service_server::RevisionServiceServer;
 use crate::legacy::rpc::storage_service_server::StorageServiceServer;
+use crate::lock::LockStores;
 use crate::util::core_hop::CoreHopLayer;
 
 // Why Tower, why?
@@ -424,10 +424,7 @@ pub struct MaybeLockStore {
 }
 
 impl GrpcServerBuilder<MaybeLockStore> {
-    pub fn with_lock_store(
-        self,
-        lock_store: Option<Arc<dyn LockStore>>,
-    ) -> GrpcServerBuilder<WantsNotification> {
+    pub fn with_lock_stores(self, lock_stores: LockStores) -> GrpcServerBuilder<WantsNotification> {
         GrpcServerBuilder(WantsNotification {
             environment: self.0.environment,
             feature: self.0.feature,
@@ -436,7 +433,7 @@ impl GrpcServerBuilder<MaybeLockStore> {
             local_store: self.0.local_store,
             local_tier: self.0.local_tier,
             mutable_store: self.0.mutable_store,
-            lock_store,
+            lock_stores,
         })
     }
 }
@@ -449,7 +446,7 @@ pub struct WantsNotification {
     local_store: Arc<dyn ImmutableStore>,
     local_tier: Option<Arc<dyn ImmutableStore>>,
     mutable_store: Arc<dyn MutableStore>,
-    lock_store: Option<Arc<dyn LockStore>>,
+    lock_stores: LockStores,
 }
 
 impl GrpcServerBuilder<WantsNotification> {
@@ -466,7 +463,7 @@ impl GrpcServerBuilder<WantsNotification> {
             local_store: self.0.local_store,
             local_tier: self.0.local_tier,
             mutable_store: self.0.mutable_store,
-            lock_store: self.0.lock_store,
+            lock_stores: self.0.lock_stores,
             notification_sender: sender,
             notification_service: service,
         })
@@ -481,7 +478,7 @@ pub struct MaybeHookDispatcher {
     local_store: Arc<dyn ImmutableStore>,
     local_tier: Option<Arc<dyn ImmutableStore>>,
     mutable_store: Arc<dyn MutableStore>,
-    lock_store: Option<Arc<dyn LockStore>>,
+    lock_stores: LockStores,
     notification_sender: Arc<dyn NotificationSender>,
     notification_service: Option<NotificationService>,
 }
@@ -499,7 +496,7 @@ impl GrpcServerBuilder<MaybeHookDispatcher> {
             local_store: self.0.local_store,
             local_tier: self.0.local_tier,
             mutable_store: self.0.mutable_store,
-            lock_store: self.0.lock_store,
+            lock_stores: self.0.lock_stores,
             notification_sender: self.0.notification_sender,
             notification_service: self.0.notification_service,
             hook_dispatcher,
@@ -515,7 +512,7 @@ pub struct WantsTlsConfig {
     local_store: Arc<dyn ImmutableStore>,
     local_tier: Option<Arc<dyn ImmutableStore>>,
     mutable_store: Arc<dyn MutableStore>,
-    lock_store: Option<Arc<dyn LockStore>>,
+    lock_stores: LockStores,
     notification_sender: Arc<dyn NotificationSender>,
     notification_service: Option<NotificationService>,
     hook_dispatcher: Arc<HookDispatcher>,
@@ -550,7 +547,7 @@ impl GrpcServerBuilder<WantsTlsConfig> {
             local_store: self.0.local_store,
             local_tier: self.0.local_tier,
             mutable_store: self.0.mutable_store,
-            lock_store: self.0.lock_store,
+            lock_stores: self.0.lock_stores,
             hook_dispatcher: self.0.hook_dispatcher,
             notification_sender: self.0.notification_sender,
             notification_service: self.0.notification_service,
@@ -567,7 +564,7 @@ pub struct WantsAdminEndpoints {
     local_store: Arc<dyn ImmutableStore>,
     local_tier: Option<Arc<dyn ImmutableStore>>,
     mutable_store: Arc<dyn MutableStore>,
-    lock_store: Option<Arc<dyn LockStore>>,
+    lock_stores: LockStores,
     hook_dispatcher: Arc<HookDispatcher>,
     notification_sender: Arc<dyn NotificationSender>,
     notification_service: Option<NotificationService>,
@@ -596,7 +593,7 @@ impl GrpcServerBuilder<WantsAdminEndpoints> {
             local_store: self.0.local_store,
             local_tier: self.0.local_tier,
             mutable_store: self.0.mutable_store,
-            lock_store: self.0.lock_store,
+            lock_stores: self.0.lock_stores,
             notification_sender: self.0.notification_sender,
             notification_service: self.0.notification_service,
             hook_dispatcher: self.0.hook_dispatcher,
@@ -614,7 +611,7 @@ pub struct WantsHttp2Config {
     local_store: Arc<dyn ImmutableStore>,
     local_tier: Option<Arc<dyn ImmutableStore>>,
     mutable_store: Arc<dyn MutableStore>,
-    lock_store: Option<Arc<dyn LockStore>>,
+    lock_stores: LockStores,
     notification_sender: Arc<dyn NotificationSender>,
     notification_service: Option<NotificationService>,
     hook_dispatcher: Arc<HookDispatcher>,
@@ -656,7 +653,7 @@ impl GrpcServerBuilder<WantsHttp2Config> {
             local_store: self.0.local_store,
             local_tier: self.0.local_tier,
             mutable_store: self.0.mutable_store,
-            lock_store: self.0.lock_store,
+            lock_stores: self.0.lock_stores,
             notification_sender: self.0.notification_sender,
             notification_service: self.0.notification_service,
             hook_dispatcher: self.0.hook_dispatcher,
@@ -682,7 +679,7 @@ pub struct MaybeJwtVerifier {
     local_store: Arc<dyn ImmutableStore>,
     local_tier: Option<Arc<dyn ImmutableStore>>,
     mutable_store: Arc<dyn MutableStore>,
-    lock_store: Option<Arc<dyn LockStore>>,
+    lock_stores: LockStores,
     notification_sender: Arc<dyn NotificationSender>,
     notification_service: Option<NotificationService>,
     hook_dispatcher: Arc<HookDispatcher>,
@@ -836,7 +833,8 @@ impl GrpcServerBuilder<MaybeJwtVerifier> {
             self.0.local_store.clone(),
             self.0.mutable_store.clone(),
             repository_authorizer.clone(),
-        );
+        )
+        .with_hook_dispatcher(self.0.hook_dispatcher.clone());
         let revision_svc = ServiceBuilder::new().service(LoreRevisionService::new(
             self.0.immutable_store.clone(),
             self.0.local_tier.clone(),
@@ -883,11 +881,12 @@ impl GrpcServerBuilder<MaybeJwtVerifier> {
             self.0.hook_dispatcher.clone(),
             self.0.forwarded_requests.clone(),
             rpc_timeout,
+            self.0.lock_stores.causal,
         );
 
         let environment_svc = LoreEnvironmentService::new(self.0.environment.clone());
         let environment_v1_svc = LoreEnvironmentV1Service::new(self.0.environment);
-        let lock_svc = self.0.lock_store.map(|lock_store| {
+        let lock_svc = self.0.lock_stores.legacy.map(|lock_store| {
             LoreLockService::new(
                 lock_store,
                 self.0.notification_sender.clone(),
@@ -895,6 +894,7 @@ impl GrpcServerBuilder<MaybeJwtVerifier> {
                 self.0.forwarded_requests.clone(),
                 rpc_timeout,
             )
+            .with_hook_dispatcher(self.0.hook_dispatcher.clone())
         });
 
         let notification_service = self.0.notification_service;
@@ -1028,27 +1028,34 @@ impl GrpcServerBuilder<WantsAddress> {
     ///
     /// The socket arrives as [`std::net::TcpListener`] rather than tokio's, because a tokio
     /// listener belongs to the runtime that created it and this serves on the net runtime; the
-    /// conversion happens there.
+    /// conversion happens there. Each connection it accepts has `TCP_NODELAY` set, as on the
+    /// address [`Self::serve`] binds.
     pub async fn serve_with_listener(
         self,
         listener: std::net::TcpListener,
         signal: impl Future<Output = ()> + Send + 'static,
     ) -> Result<()> {
         lore_spawn_net!(async move {
-            listener.set_nonblocking(true)?;
-            let listener = tokio::net::TcpListener::from_std(listener)?;
             self.0
                 .router
-                .serve_with_incoming_shutdown(
-                    tokio_stream::wrappers::TcpListenerStream::new(listener),
-                    signal,
-                )
+                .serve_with_incoming_shutdown(accepted_connections(listener)?, signal)
                 .await
                 .map_err(anyhow::Error::from)
         })
         .await??;
         Ok(())
     }
+}
+
+/// The connections `listener` accepts, each with `TCP_NODELAY` set, as on the address
+/// [`GrpcServerBuilder::serve`] binds: without it, a small write the server makes while an earlier
+/// segment is unacknowledged waits for the peer's delayed acknowledgement. Call it on the runtime
+/// that serves the connections: the listener registers with the runtime it is converted on.
+pub(super) fn accepted_connections(
+    listener: std::net::TcpListener,
+) -> std::io::Result<TcpIncoming> {
+    listener.set_nonblocking(true)?;
+    Ok(TcpIncoming::from(tokio::net::TcpListener::from_std(listener)?).with_nodelay(Some(true)))
 }
 
 /// Serves a minimal gRPC server with only the environment endpoint in maintenance mode.

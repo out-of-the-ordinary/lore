@@ -1304,7 +1304,6 @@ impl CompositeStore {
                     });
                     continue;
                 }
-
             };
             match query_result {
                 Ok(result) => {
@@ -2119,6 +2118,31 @@ impl ImmutableStore for CompositeStore {
             .await
     }
 
+    async fn evict_waiting_for_store(
+        self: Arc<Self>,
+        max_capacity: usize,
+        sync_data: bool,
+        sink: Option<lore_storage::gc_event::GcEventSinkRef>,
+    ) -> Result<usize, StoreError> {
+        self.local
+            .store()
+            .evict_waiting_for_store(max_capacity, sync_data, sink)
+            .await
+    }
+
+    async fn compact_waiting_for_store(
+        self: Arc<Self>,
+        max_size: usize,
+        at: Option<usize>,
+        sync_data: bool,
+        sink: Option<lore_storage::gc_event::GcEventSinkRef>,
+    ) -> Result<Option<usize>, StoreError> {
+        self.local
+            .store()
+            .compact_waiting_for_store(max_size, at, sync_data, sink)
+            .await
+    }
+
     async fn compact_resume_at(self: Arc<Self>) -> Option<usize> {
         self.local.store().compact_resume_at().await
     }
@@ -2222,6 +2246,7 @@ fn result_outcome<T>(result: &Result<T, StoreError>) -> &'static str {
         Ok(_) => "ok",
         Err(StoreError::AddressNotFound(_)) => "address_not_found",
         Err(StoreError::PayloadNotFound(_)) => "payload_not_found",
+        Err(StoreError::Cancelled(_)) => "cancelled",
         Err(StoreError::SlowDown(_)) => "slow_down",
         Err(StoreError::Oversized(_)) => "oversized",
         Err(StoreError::NotFound(_)) => "not_found",

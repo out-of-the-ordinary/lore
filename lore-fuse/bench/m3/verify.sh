@@ -26,14 +26,11 @@ crates=(-p lore-revision -p lore-fuse -p lore-io -p lore-integration-tests)
 # the workspace outside milestone 3 code.
 step clippy cargo clippy "${crates[@]}" --all-targets -- -D warnings
 step fmt cargo fmt "${crates[@]}" --check
-step suites cargo test -p lore-revision --test fuse_allocations --test fuse_lookup_latency --test fuse_mount \
-    --test state --test node_modify
-step unit cargo test -p lore-revision --test unit
-step commands cargo test -p lore-revision --test stage --test stage_intent --test unstage --test commit \
-    --test dirty --test diff_views --test filesystem_diff_stream --test diff3_streaming --test realize_views \
-    --test helper --test reset --test nested_repository --test merge_metadata_inherit \
-    --test sync --test path_allocations --test parallel_reads --test sync_layer_views --test view_change_exactness
-step protocol cargo test -p lore-fuse --test protocol_bench --test mount_read_write
+step suites cargo test -p lore-revision --test standalone -- fuse_allocations:: fuse_lookup_latency:: \
+    fuse_mount:: state::
+step unit cargo test -p lore-revision --no-fail-fast --test 'unit*'
+step commands cargo test -p lore-revision --test standalone -- path_allocations::
+step protocol cargo test -p lore-fuse --test standalone
 step fuselib cargo test -p lore-fuse --test unit
 step io cargo test -p lore-io
 step remote cargo test -p lore-integration-tests --features integration_tests --test integration fuse_remote

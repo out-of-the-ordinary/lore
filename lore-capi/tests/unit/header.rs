@@ -275,6 +275,14 @@ const EVENT_TAGS: &[(&str, i64)] = &[
     ("LORE_EVENT_BRANCH_SCOPE", 260),
     ("LORE_EVENT_NOTIFICATION_REPOSITORY_RENAMED", 261),
     ("LORE_EVENT_FILE_UNMERGEABLE", 262),
+    ("LORE_EVENT_SCOPE_PURGE", 263),
+    ("LORE_EVENT_SCOPE_LIVE_LATEST", 264),
+    ("LORE_EVENT_REPOSITORY_PREFETCH_BEGIN", 265),
+    ("LORE_EVENT_REPOSITORY_PREFETCH_PROGRESS", 266),
+    ("LORE_EVENT_REPOSITORY_PREFETCH_ITEM_FAILED", 267),
+    ("LORE_EVENT_REPOSITORY_PREFETCH_END", 268),
+    ("LORE_EVENT_REPOSITORY_PREFETCH_MANY_FAILED", 269),
+    ("LORE_EVENT_REVISION_TREE_LINK", 270),
 ];
 
 /// The text of a file of the workspace, at `path` from the workspace root.
@@ -380,7 +388,8 @@ fn error_codes_name_every_registry_code() {
     assert_eq!(declared, expected);
 }
 
-/// Every function that takes a callback says in its reference whether it takes a cancel.
+/// Every function that takes a callback says in its reference whether it takes a cancel: that it
+/// does not, or where a cancel stops it.
 #[test]
 fn every_call_says_whether_it_takes_a_cancel() {
     let header = workspace_file("lore-capi/lore.h");
@@ -413,7 +422,7 @@ fn every_call_says_whether_it_takes_a_cancel() {
             .collect();
         if !reference
             .iter()
-            .any(|line| line.contains("does not take a cancel"))
+            .any(|line| line.contains("does not take a cancel") || line.contains("A cancel stops"))
         {
             silent.push(name.to_string());
         }

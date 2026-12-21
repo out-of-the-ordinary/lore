@@ -29,23 +29,37 @@ from mock_oidc_provider import (
 )
 from oidc_exchange import (
     GRANTED,
+    assert_names_none_of,
+    client_with_own_token_store,
+    clone_with_own_token_store,
     commit_a_file,
     created_repository,
     exchange_server,
+    exchanges,
+    exchanges_naming,
     repository_maker,
     seed_commit_and_push,
 )
-from test_utils import link_entries, view_file
+from test_utils import link_entries, pins_by_link_path, view_file
 
 from lore import Lore
 
-pytestmark = pytest.mark.xdist_group("auth_oidc_exchange")
 
-
-@pytest.fixture(scope="module", params=["resource", "scope"])
+@pytest.fixture(
+    scope="module",
+    params=[
+        pytest.param(
+            carrier, marks=pytest.mark.xdist_group(f"auth_oidc_exchange_{carrier}")
+        )
+        for carrier in ("resource", "scope")
+    ],
+)
 def exchange_env(request, tmp_path_factory, lore_server_executable_path):
     """A Tier 2 server advertising the stub, naming partitions with the
-    carrier the parameter names."""
+    carrier the parameter names.
+
+    Each carrier's tests are an xdist group of their own: the two groups share
+    nothing, so they can run side by side."""
     with exchange_server(
         request, tmp_path_factory, lore_server_executable_path, request.param
     ) as env:
@@ -62,21 +76,6 @@ def make_repo(exchange_env, new_lore_repo, scratch_dir):
     """A repository against the Tier 2 server, sharing one token store per
     test, so a login reaches every repository the test makes."""
     return repository_maker(exchange_env, new_lore_repo, scratch_dir)
-
-
-def client_with_own_token_store(
-    exchange_env, new_lore_repo, scratch_dir, store: str, repo_id: str | None = None
-) -> Lore:
-    """A client logged in from a token store of its own, which holds no
-    partition token another client's calls fetched."""
-    client = new_lore_repo(
-        remote_url=exchange_env.remote_url,
-        repo_id=repo_id,
-        create_repo=False,
-        environment_vars={"LORE_AUTH_PATH": str(scratch_dir(store, create=True))},
-    )
-    client.run(urc_args=["auth", "login", exchange_env.remote_url, "--no-browser"])
-    return client
 
 
 PIN_FORMS = [
@@ -99,14 +98,6 @@ def pin_in_form(repo: Lore, form: str) -> str:
         "name": f"{branch.name}@{revision}",
         "id": f"{branch.id}@{revision}",
     }[prefix]
-
-
-def exchanges(provider: MockOidcProvider):
-    return [
-        r
-        for r in provider.requests_to("/token")
-        if r.form.get("grant_type") == TOKEN_EXCHANGE_GRANT
-    ]
 
 
 def decoded_claims(token: str) -> dict:
@@ -389,11 +380,9 @@ def denied_clone_of_a_link(
         prepare(linked, parent)
     del provider.grants[linked_id]
 
-    denied = client_with_own_token_store(
-        exchange_env, new_lore_repo, scratch_dir, "denied-auth-store"
+    denied = clone_with_own_token_store(
+        exchange_env, new_lore_repo, scratch_dir, "denied-auth-store", parent
     )
-    Path(denied.path).mkdir()
-    denied.run(["repository", "clone", parent.remote_path, denied.path])
     return denied, linked_id, linked, parent
 
 
@@ -431,11 +420,7 @@ def parent_linking_parts_of_a_revoked_repository(
 def asked_for(exchange_env, repo_id: str) -> int:
     """The exchanges the stub received for `repo_id` since it last forgot its requests, which it
     then forgets."""
-    named = exchange_env.template.replace("{id}", repo_id)
-    asked = sum(
-        request.form[exchange_env.carrier] == named
-        for request in exchanges(exchange_env.provider)
-    )
+    asked = exchanges_naming(exchange_env, repo_id)
     exchange_env.provider.reset_requests()
     return asked
 
@@ -767,11 +752,9 @@ def test_a_sync_removing_a_link_around_one_the_clone_cannot_read_keeps_what_its_
     parent.commit("link lib")
     parent.push()
     del provider.grants[inner_id]
-    denied = client_with_own_token_store(
-        exchange_env, new_lore_repo, scratch_dir, "denied-auth-store"
+    denied = clone_with_own_token_store(
+        exchange_env, new_lore_repo, scratch_dir, "denied-auth-store", parent
     )
-    Path(denied.path).mkdir()
-    denied.run(["repository", "clone", parent.remote_path, denied.path])
     Path(denied.path, "lib", "inner").mkdir(exist_ok=True)
     with denied.open_file("lib/inner/x.txt", "w+") as f:
         f.write("x\n")
@@ -797,7 +780,7 @@ def test_a_reset_in_a_clone_that_lost_access_skips_a_link_staged_at_a_pin_it_can
 ):
     """A reset in a clone that held a link's pin before losing access to the
     linked repository, with a merge staging a pin it never read, leaves the
-    link's mount alone. Status lists the link once, in conflict."""
+    link's mount alone. Status lists the link once, staged."""
     provider = exchange_env.provider
     linked, linked_id = created_repository(exchange_env, make_repo)
     seed_commit_and_push(linked)
@@ -812,11 +795,9 @@ def test_a_reset_in_a_clone_that_lost_access_skips_a_link_staged_at_a_pin_it_can
     parent.branch_switch("main")
     commit_a_file(parent, "m.txt", "m\n")
     parent.push()
-    clone = client_with_own_token_store(
-        exchange_env, new_lore_repo, scratch_dir, "granted-auth-store"
+    clone = clone_with_own_token_store(
+        exchange_env, new_lore_repo, scratch_dir, "granted-auth-store", parent
     )
-    Path(clone.path).mkdir()
-    clone.run(["repository", "clone", parent.remote_path, clone.path])
     assert clone.read_files()["lib/seed.txt"] == "seed\n"
     del provider.grants[linked_id]
     clone.environment_vars["LORE_AUTH_PATH"] = str(
@@ -829,7 +810,7 @@ def test_a_reset_in_a_clone_that_lost_access_skips_a_link_staged_at_a_pin_it_can
         for entry in parse_status_json(clone.status(json=True))
         if entry["path"] == "lib"
     ]
-    assert [entry["flagConflictUnresolved"] for entry in listed] == [True], listed
+    assert [entry["flagStaged"] for entry in listed] == [True], listed
 
     clone.reset(".")
 
@@ -837,16 +818,87 @@ def test_a_reset_in_a_clone_that_lost_access_skips_a_link_staged_at_a_pin_it_can
 
 
 @pytest.mark.smoke
-@pytest.mark.parametrize("merged_branch", ["main", "feature"])
-def test_a_merge_of_a_folder_changed_where_a_link_the_clone_cannot_read_replaced_it_conflicts_at_the_mount(
-    exchange_env, make_repo, new_lore_repo, scratch_dir, merged_branch
+@pytest.mark.runs_in_process(REMEMBERS_REFUSALS)
+@pytest.mark.parametrize(
+    ("command", "path"),
+    [
+        ("reset", "."),
+        ("reset-dry-run", "."),
+        ("unstage", "."),
+        ("reset", "lib"),
+        ("reset", "lib/x.txt"),
+    ],
+)
+def test_a_reset_or_unstage_without_access_takes_back_a_carried_pin_naming_nothing_of_the_link(
+    exchange_env, make_repo, new_lore_repo, scratch_dir, command, path
 ):
-    """A merge in a clone without access to a linked repository, of a folder
-    changed on one branch that a link to it replaced on the other, carries
-    nothing into the link it cannot read: into the branch holding the link it
-    conflicts at the mount, which aborting undoes, and into the branch holding
-    the folder it is refused, as bringing in a link it cannot read is, leaving
-    the branch as it was."""
+    """A reset or an unstage of the root or of the mount, in an instance that never had access to a
+    linked repository, of the pin a merge carried into its link puts the committed pin back,
+    asking for the repository at most once, and names neither the repository nor what the mount
+    holds, nor counts the link; a dry run, and a reset of a file inside the mount, which it keeps,
+    keep the carried pin."""
+    pins = {}
+
+    def repin_on_feature(linked: Lore, parent: Lore) -> None:
+        parent.branch_create("feature")
+        parent.push()
+        repin(linked, parent, "first")
+        pins["carried"] = pins_by_link_path(parent)["lib"]
+        parent.branch_switch("main")
+        pins["committed"] = pins_by_link_path(parent)["lib"]
+
+    denied, linked_id, _, _ = denied_clone_of_a_link(
+        exchange_env, make_repo, new_lore_repo, scratch_dir, repin_on_feature
+    )
+    denied.branch_merge_start("feature", no_commit=True)
+    files = denied.read_files()
+    inside = path.startswith("lib/")
+    if inside:
+        Path(denied.path, "lib").mkdir(exist_ok=True)
+        denied.write_files({path: "x\n"})
+        files = {**files, path: "x\n"}
+    exchange_env.provider.reset_requests()
+
+    if command == "unstage":
+        output = denied.unstage(path, json=True, level="trace")
+    else:
+        output = denied.reset(
+            path, dry_run=command == "reset-dry-run", json=True, level="trace"
+        )
+
+    assert asked_for(exchange_env, linked_id) <= 1
+    hidden = (linked_id, "lib/seed.txt", "lib/first.txt")
+    assert_names_none_of(output, hidden + (("lib",) if path == "." else ()))
+    if command != "unstage":
+        [end] = parse_jsonl(output, "fileResetEnd")
+        assert sum(end["count"].values()) == 0, end
+    assert denied.read_files() == files
+    staged = [entry["path"] for entry in parse_status_json(denied.status(json=True))]
+    exchange_env.provider.grants[linked_id] = GRANTED
+    if command == "reset-dry-run" or inside:
+        assert staged == ["lib"]
+        assert pins_by_link_path(denied)["lib"] == pins["carried"]
+    else:
+        assert staged == []
+        assert pins_by_link_path(denied)["lib"] == pins["committed"]
+
+
+@pytest.mark.smoke
+@pytest.mark.parametrize("merged_branch", ["main", "feature"])
+@pytest.mark.parametrize("disable_branching", [False, True])
+def test_a_merge_of_a_folder_changed_where_a_link_the_clone_cannot_read_replaced_it_is_refused(
+    exchange_env,
+    make_repo,
+    new_lore_repo,
+    scratch_dir,
+    merged_branch,
+    disable_branching,
+):
+    """A merge in an instance without access to a linked repository, of a folder
+    changed on one branch that a link to it replaced on the other, into either
+    branch, is refused, as carrying the folder's changes into the link reads
+    the repository, leaving the branch as it was. So is one where the link
+    doesn't follow its parent's branches."""
     provider = exchange_env.provider
     linked, linked_id = created_repository(exchange_env, make_repo)
     folder = {"a.txt": "a\n", "b.txt": "b\n"}
@@ -858,31 +910,126 @@ def test_a_merge_of_a_folder_changed_where_a_link_the_clone_cannot_read_replaced
     parent.branch_create("feature")
     parent.rmtree("shared")
     parent.stage("shared", scan=True)
-    parent.link_add("shared", linked_id, "/")
+    parent.link_add("shared", linked_id, "/", disable_branching=disable_branching)
     parent.commit("Link shared/")
     parent.push()
     parent.branch_switch("main")
     parent.write_commit_push("Change shared/", {"shared/a.txt": "a changed\n"})
     del provider.grants[linked_id]
-    denied = client_with_own_token_store(
-        exchange_env, new_lore_repo, scratch_dir, "denied-auth-store"
+    denied = clone_with_own_token_store(
+        exchange_env, new_lore_repo, scratch_dir, "denied-auth-store", parent
     )
-    Path(denied.path).mkdir()
-    denied.run(["repository", "clone", parent.remote_path, denied.path])
     if merged_branch == "main":
         denied.branch_switch("feature")
     head = denied.branch_info().local_latest
 
-    if merged_branch == "main":
-        denied.branch_merge_start(merged_branch, message="Merge", check=False)
-        assert denied.unresolved_paths() == {"shared"}
-        denied.branch_merge_abort()
-    else:
-        with pytest.raises(LoreException) as refused:
-            denied.branch_merge_start(merged_branch, message="Merge")
-        assert refused.value.returncode in (16, 17), str(refused.value)
+    with pytest.raises(LoreException) as refused:
+        denied.branch_merge_start(merged_branch, message="Merge")
 
+    output = str(refused.value).partition("\n")[2]
+    assert refused.value.returncode == 17, output
     assert denied.branch_info().local_latest == head
+
+
+@pytest.mark.smoke
+def test_a_merge_of_a_folder_changed_inside_a_linked_repository_where_a_link_the_instance_cannot_read_replaced_it_is_refused(
+    exchange_env, make_repo, new_lore_repo, scratch_dir
+):
+    """A merge in an instance without access to a linked repository, of a folder of
+    another linked repository that one branch changed and the other replaced with
+    a link to it, is refused as the same merge of the main repository's folder is,
+    leaving the branch as it was."""
+    provider = exchange_env.provider
+    linked, linked_id = created_repository(exchange_env, make_repo)
+    folder = {"a.txt": "a\n", "b.txt": "b\n"}
+    linked.write_commit_push("seed", folder)
+    outer, outer_id = created_repository(exchange_env, make_repo)
+    outer.write_commit_push(
+        "seed", {f"shared/{name}": text for name, text in folder.items()}
+    )
+    parent, _ = created_repository(exchange_env, make_repo)
+    parent.write_commit_push("seed", {"root.txt": "root\n"})
+    parent.link_add("outer", outer_id, "/")
+    parent.commit("Link outer/")
+    parent.push()
+    parent.branch_create("feature")
+    parent.rmtree("outer/shared")
+    parent.stage("outer/shared", scan=True)
+    parent.link_add("outer/shared", linked_id, "/")
+    parent.commit("Link outer/shared/")
+    parent.push()
+    parent.branch_switch("main")
+    parent.write_commit_push(
+        "Change outer/shared/", {"outer/shared/a.txt": "a changed\n"}
+    )
+    del provider.grants[linked_id]
+    denied = clone_with_own_token_store(
+        exchange_env, new_lore_repo, scratch_dir, "denied-auth-store", parent
+    )
+    head = denied.branch_info().local_latest
+
+    with pytest.raises(LoreException) as refused:
+        denied.branch_merge_start("feature", message="Merge")
+
+    output = str(refused.value).partition("\n")[2]
+    assert refused.value.returncode == 17, output
+    assert denied.branch_info().local_latest == head
+
+
+@pytest.mark.smoke
+def test_a_merge_of_folders_changed_where_links_to_a_repository_the_instance_cannot_read_replaced_them_is_refused(
+    exchange_env, make_repo, new_lore_repo, scratch_dir
+):
+    """A merge in an instance without access to a repository two links replaced
+    folders with, beside a folder a link to a readable repository replaced, is
+    refused as a whole, asking the refusing repository once. It leaves the
+    branch as it was, with nothing pending and nothing written below the
+    links."""
+    provider = exchange_env.provider
+    hidden, hidden_id = created_repository(exchange_env, make_repo)
+    hidden.write_commit_push("seed", {"a/a.txt": "a\n", "b/b.txt": "b\n"})
+    readable, readable_id = created_repository(exchange_env, make_repo)
+    readable.write_commit_push("seed", {"c.txt": "c\n"})
+    parent, _ = created_repository(exchange_env, make_repo)
+    folders = {"shared/a.txt": "a\n", "other/b.txt": "b\n", "open/c.txt": "c\n"}
+    parent.write_commit_push("seed", folders)
+    parent.branch_create("feature")
+    for folder, linked, source_path in (
+        ("shared", hidden_id, "/a"),
+        ("other", hidden_id, "/b"),
+        ("open", readable_id, "/"),
+    ):
+        parent.rmtree(folder)
+        parent.stage(folder, scan=True)
+        parent.link_add(folder, linked, source_path)
+    parent.commit("Link the folders")
+    parent.push()
+    parent.branch_switch("main")
+    parent.write_commit_push(
+        "Change the folders",
+        {path: f"{text[0]} changed\n" for path, text in folders.items()},
+    )
+    del provider.grants[hidden_id]
+    denied = clone_with_own_token_store(
+        exchange_env, new_lore_repo, scratch_dir, "denied-auth-store", parent
+    )
+    denied.branch_switch("feature")
+    head = denied.branch_info().local_latest
+
+    def asked() -> int:
+        return len([r for r in exchanges(provider) if hidden_id in str(r.form)])
+
+    before = asked()
+
+    with pytest.raises(LoreException) as refused:
+        denied.branch_merge_start("main", message="Merge")
+
+    output = str(refused.value).partition("\n")[2]
+    assert refused.value.returncode == 17, output
+    assert asked() - before == 1, "the merge must ask the refusing repository once"
+    assert denied.unresolved_paths() == set()
+    assert denied.branch_info().local_latest == head
+    assert denied.read_files() == {"open/c.txt": "c\n"}
 
 
 @pytest.mark.smoke
@@ -905,11 +1052,9 @@ def test_a_switch_in_a_clone_that_lost_access_leaves_a_folder_link_pinned_where_
     parent.push()
     repin(linked, parent, "other")
     parent.branch_switch("main")
-    clone = client_with_own_token_store(
-        exchange_env, new_lore_repo, scratch_dir, "granted-auth-store"
+    clone = clone_with_own_token_store(
+        exchange_env, new_lore_repo, scratch_dir, "granted-auth-store", parent
     )
-    Path(clone.path).mkdir()
-    clone.run(["repository", "clone", parent.remote_path, clone.path])
     clone.branch_switch("other")
     clone.branch_switch("main")
     del provider.grants[linked_id]
@@ -950,11 +1095,9 @@ def test_a_sync_replacing_a_link_with_one_the_clone_cannot_read_removes_the_old_
     parent.link_add("lib", refusing_id, "/")
     parent.commit("relink lib")
     del provider.grants[refusing_id]
-    clone = client_with_own_token_store(
-        exchange_env, new_lore_repo, scratch_dir, "denied-auth-store"
+    clone = clone_with_own_token_store(
+        exchange_env, new_lore_repo, scratch_dir, "denied-auth-store", parent
     )
-    Path(clone.path).mkdir()
-    clone.run(["repository", "clone", parent.remote_path, clone.path])
     clone.branch_switch("readable")
     assert clone.read_files()["lib/seed.txt"] == "seed\n"
     parent.push()

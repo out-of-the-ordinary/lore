@@ -20,6 +20,7 @@ use std::pin::Pin;
 use std::str;
 use std::str::FromStr;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicUsize;
 
 use bytes::Bytes;
@@ -27,6 +28,7 @@ use dashmap::DashMap;
 use dashmap::Entry;
 use futures::FutureExt;
 use futures::StreamExt;
+use futures::TryFutureExt;
 use lore_base::lore_spawn;
 use lore_base::text::fold_eq;
 use lore_base::types::BranchMetadata;
@@ -43,8 +45,6 @@ use tokio::sync::RwLock;
 use tokio::sync::Semaphore;
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
-use tokio::try_join;
-use tokio_stream::wrappers::UnboundedReceiverStream;
 use zerocopy::Immutable;
 
 use crate::branch;
@@ -77,6 +77,7 @@ use crate::lore_trace;
 use crate::lore_warn;
 use crate::metadata;
 use crate::metadata::Metadata;
+use crate::metadata::MetadataEntries;
 use crate::metadata::MetadataError;
 use crate::metadata::MetadataType;
 use crate::node::NodeBlock;
@@ -92,6 +93,7 @@ use crate::revision::DiffItem;
 use crate::revision::DiffResult;
 use crate::runtime::CancellationCheck;
 use crate::runtime::check_cancelled;
+use crate::runtime::try_execution_context;
 use crate::scope;
 use crate::state;
 use crate::state::Mark;
@@ -100,6 +102,7 @@ use crate::state::StateData;
 use crate::state::StateError;
 use crate::store::KeyType;
 use crate::store::ReadConsistency;
+use crate::store::StoreError;
 use crate::util;
 use crate::util::path::RelativePath;
 use crate::util::serde::u8_as_bool;
@@ -335,7 +338,7 @@ pub struct LoreBranchUnprotectEventData {
     pub name: LoreString,
 }
 
-#[error_set]
+#[error_set(clone)]
 pub enum BranchError {
     Cancelled,
     LinkPinsDiverge,
@@ -672,7 +675,7 @@ pub(crate) async fn load_record_key<T, E: record::RecordError>(
     {
         Ok(value) if value.is_zero() => None,
         Ok(value) => {
-            lore_debug!("Load {function} of {id} repository {repository_id}: {value}");
+            lore_trace!("Load {function} of {id} repository {repository_id}: {value}");
             Some(value)
         }
         Err(err) if err.is_address_not_found() || err.is_payload_not_found() => None,
@@ -690,7 +693,7 @@ async fn mutable_store(
     value: Hash,
 ) -> Result<(), BranchError> {
     let (key, key_type) = mutable_key(repository.salt(), function, repository.id, branch);
-    lore_debug!(
+    lore_trace!(
         "Store {function} = {value} for branch {branch} repository {}",
         repository.id
     );
@@ -850,9 +853,9 @@ pub fn claim_name_unless_held(
 /// local store, then the remote's, then the id derived from `name` when the local store holds a
 /// latest revision for it and no metadata that says it is archived or names it otherwise. A failed
 /// read of the local mapping counts as none. A remote that refuses the caller fails the lookup, as
-/// does a failed read of the derived id's latest, metadata key or metadata blob, and a name found
-/// nowhere answers `BranchNotFound`. A mapping found at the remote, or a derived one, is cached as
-/// `load_name_to_id_unmapped` describes.
+/// do a cancel of the call and a failed read of the derived id's latest, metadata key or metadata
+/// blob, and a name found nowhere answers `BranchNotFound`. A mapping found at the remote, or a
+/// derived one, is cached as `load_name_to_id_unmapped` describes.
 ///
 /// Not an `async fn`, which would hold a second copy of its arguments.
 #[allow(clippy::manual_async_fn)]
@@ -892,8 +895,8 @@ fn load_name_to_id_located(
 /// The id `name` maps to where the local store holds no mapping for it: the remote's mapping, then
 /// the id derived from `name` when the local store holds a latest revision for it and no metadata
 /// that says it is archived or names it otherwise. A remote that refuses the caller fails the
-/// lookup, as does a failed read of the derived id's latest, metadata key or metadata blob, and a
-/// name found at neither answers `BranchNotFound`.
+/// lookup, as do a cancel of the call and a failed read of the derived id's latest, metadata key or
+/// metadata blob, and a name found at neither answers `BranchNotFound`.
 ///
 /// A mapping found at the remote, or a derived one, is cached in the local store with a claim from
 /// none, so a mapping another writer made after the caller's read stays. The remote's mapping is
@@ -911,10 +914,10 @@ fn load_name_to_id_unmapped(
 ) -> impl Future<Output = Result<(Context, bool), BranchError>> {
     async move {
         if let Some(remote) = absent_unless_refused::<_, _, BranchError>(
-            repository.remote().await,
+            repository.remote_unless_cancelled().await,
             "connecting to the remote",
         )? && let Some(revision_service) = absent_unless_refused::<_, _, BranchError>(
-            remote.revision(repository.id).await,
+            remote.revision_unless_cancelled(repository.id).await,
             "connecting to the remote revision service",
         )? && let Some((branch, metadata)) = absent_unless_refused::<_, _, BranchError>(
             revision_service
@@ -1123,13 +1126,54 @@ pub fn load_name_to_id_local(
     )
 }
 
+/// The remote's answers to branch queries, by repository and branch, kept for a call that arms
+/// them ([`crate::interface::ExecutionContext::keep_remote_branches`]).
+pub(crate) type RemoteBranches = parking_lot::Mutex<
+    HashMap<
+        (RepositoryId, BranchId),
+        Arc<tokio::sync::OnceCell<Result<BranchStatus, BranchError>>>,
+    >,
+>;
+
+/// `branch` of `repository` on the remote, answered once per call that keeps the remote's answers.
+/// A transient failure isn't kept, so the next asker asks again.
 pub async fn load_remote(
     remote: Arc<Connection>,
     repository: RepositoryId,
     branch: BranchId,
 ) -> Result<BranchStatus, BranchError> {
+    let Some(kept) = try_execution_context().and_then(|context| context.remote_branches()) else {
+        return query_remote(remote, repository, branch).await;
+    };
+    let key = (repository, branch);
+    let cell = kept.lock().entry(key).or_default().clone();
+    let answer = cell
+        .get_or_init(|| Box::pin(query_remote(remote, repository, branch)))
+        .await
+        .clone();
+    if answer
+        .as_ref()
+        .is_err_and(|err| !err.is_branch_not_found() && !is_refusal(err))
+    {
+        kept.lock().remove(&key);
+    }
+    answer
+}
+
+/// Drops the answer the call keeps for `branch` of `repository`, after the call changed it.
+pub(crate) fn forget_remote(repository: RepositoryId, branch: BranchId) {
+    if let Some(kept) = try_execution_context().and_then(|context| context.remote_branches()) {
+        kept.lock().remove(&(repository, branch));
+    }
+}
+
+async fn query_remote(
+    remote: Arc<Connection>,
+    repository: RepositoryId,
+    branch: BranchId,
+) -> Result<BranchStatus, BranchError> {
     let revision = remote
-        .revision(repository)
+        .revision_unless_cancelled(repository)
         .await
         .forward::<BranchError>("Failed to connect to remote revision service")?;
     let response = revision
@@ -1181,23 +1225,24 @@ pub(crate) struct RemoteLatest {
 }
 
 /// The remote's latest revision for a branch. A failure to reach the remote or to query it is
-/// reported in the result, never returned, so a remote that can't answer never fails a local
-/// read; transport connect timeouts bound the wait.
+/// reported in the returned [`RemoteLatest`], so a remote that can't answer never fails a local
+/// read; transport connect timeouts bound the wait. A branch query that ends `Cancelled` fails it
+/// with `Cancelled`.
 #[lore_macro::test_pub]
 pub(crate) async fn resolve_remote_latest(
     repository: &Arc<RepositoryContext>,
     branch: BranchId,
-) -> RemoteLatest {
+) -> Result<RemoteLatest, Traced<Cancelled>> {
     let remote = match repository.remote().await {
         Ok(remote) => remote,
-        Err(err) if err.is_no_remote() => return RemoteLatest::default(),
+        Err(err) if err.is_no_remote() => return Ok(RemoteLatest::default()),
         Err(err) => {
             lore_debug!("Remote connection failed: {err}");
-            return RemoteLatest {
+            return Ok(RemoteLatest {
                 configured: true,
                 unauthenticated: err.is_not_authenticated(),
                 ..RemoteLatest::default()
-            };
+            });
         }
     };
 
@@ -1205,20 +1250,25 @@ pub(crate) async fn resolve_remote_latest(
         match load_remote(remote, repository.id, branch).await {
             Ok(status) => (Some(status.latest), true, false),
             Err(err) if err.is_branch_not_found() => (None, true, false),
+            Err(err) if err.is_cancelled() => {
+                return Err(Cancelled.chain_err_from(err, "querying the remote branch"));
+            }
             Err(err) => {
                 lore_debug!("Remote branch query failed: {err}");
                 (None, false, err.is_not_authenticated())
             }
         };
-    RemoteLatest {
+    Ok(RemoteLatest {
         latest,
         configured: true,
         connected: true,
         authorized,
         unauthenticated,
-    }
+    })
 }
 
+/// The latest revision of `branch` in the local store, or zero where the branch has metadata but no
+/// latest. A refusal of the caller and a cancel of the call fail the read.
 pub async fn load_latest(
     repository: Arc<RepositoryContext>,
     branch: BranchId,
@@ -1232,7 +1282,7 @@ pub async fn load_latest(
             // In case no revision is yet pushed return a zero hash
             match metadata_hash(repository, branch).await {
                 Ok(_metadata) => Ok(Hash::default()),
-                Err(refused) if is_refusal(&refused) => Err(refused),
+                Err(failed) if refused_or_cancelled(&failed) => Err(failed),
                 Err(_) => Err(err),
             }
         }
@@ -1289,26 +1339,22 @@ pub async fn load_last_sync(
     }
 }
 
-/// The latest revision of `branch` on the remote. A failed branch query, other than a refusal, is
-/// reported as [`BranchNotFound`].
+/// The latest revision of `branch` on the remote. A failed branch query, other than a refusal or a
+/// cancel of the call, is reported as [`BranchNotFound`].
 pub async fn load_remote_latest(
     remote: Arc<Connection>,
     repository: RepositoryId,
     branch: BranchId,
 ) -> Result<Hash, BranchError> {
     remote
-        .revision(repository)
+        .revision_unless_cancelled(repository)
         .await
         .forward::<BranchError>("Failed to connect to remote revision service")?
         .branch_query(Some(branch), None)
         .await
         .map(|response| response.latest)
         .map_err(|err| {
-            forward_refusal_or(err, "querying the remote branch", |_err| {
-                BranchError::from(BranchNotFound {
-                    branch: branch.to_string(),
-                })
-            })
+            remote_lookup_failure(err, &branch.to_string(), "querying the remote branch")
         })
 }
 
@@ -1322,13 +1368,13 @@ pub async fn load_latest_preferring_remote(
     if let Some(remote) = absent_unless_refused::<_, _, BranchError>(
         repository.remote().await,
         "connecting to the remote",
-    )? && let Some(latest) = absent_unless_refused::<_, _, BranchError>(
-        load_remote_latest(remote, repository.id, branch).await,
+    )? && let Some(status) = absent_unless_refused::<_, _, BranchError>(
+        load_remote(remote, repository.id, branch).await,
         "loading the remote branch latest",
     )? {
-        return Ok(latest);
+        return Ok(status.latest);
     }
-    Ok(load_latest(repository.clone(), branch)
+    Ok(load_latest_local(repository.clone(), branch)
         .await
         .unwrap_or_default())
 }
@@ -1355,7 +1401,8 @@ pub enum BranchLatestStatus {
 /// On a client, the latest status is then stored: `latest` where `status` is
 /// divergent, and where it is convergent the status is cleared with a
 /// compare-and-swap from `previous`, so a status another writer stores for its
-/// own latest after the pointer write stays.
+/// own latest after the pointer write stays. The latest history is then stored;
+/// a failure to store it is logged as a warning and does not fail the call.
 pub async fn store_latest(
     repository: Arc<RepositoryContext>,
     branch: BranchId,
@@ -1384,7 +1431,13 @@ pub async fn store_latest(
             clear_divergent_status(repository.clone(), branch, previous).await
         }
     };
-    store_latest_history(repository, branch, latest).await
+    if let Err(err) = store_latest_history(repository.clone(), branch, latest).await {
+        lore_warn!(
+            "Failed to store the latest history of branch {branch} of repository {} at {latest}: {err}",
+            repository.id
+        );
+    }
+    Ok(())
 }
 
 pub async fn store_last_sync(repository: Arc<RepositoryContext>, branch: BranchId, revision: Hash) {
@@ -1431,21 +1484,41 @@ pub fn store_synced_latest(
 }
 
 /// Whether `latest` is `revision` or on its history, so `revision` holds every revision `latest`
-/// holds ([`find::try_is_on_recent_history`]). A walk that cannot decide answers `false`.
-pub async fn is_on_history_of(
+/// holds ([`find::try_is_on_recent_history`]). A walk that cannot decide answers `false`, a cancel
+/// of the call included.
+pub fn is_on_history_of(
     repository: &Arc<RepositoryContext>,
     latest: Hash,
     revision: Hash,
-) -> bool {
+) -> impl Future<Output = bool> + '_ {
+    futures::FutureExt::map(
+        is_on_history_unless_cancelled(repository, latest, revision),
+        |on_history| on_history.unwrap_or(false),
+    )
+}
+
+/// Whether `latest` is `revision` or on its history, so `revision` holds every revision `latest`
+/// holds ([`find::try_is_on_recent_history`]). A walk that cannot decide answers `false`. A cancel
+/// of the call that stops the walk fails it with `Cancelled`, so that the cancel is not read as an
+/// answer.
+pub(crate) async fn is_on_history_unless_cancelled(
+    repository: &Arc<RepositoryContext>,
+    latest: Hash,
+    revision: Hash,
+) -> Result<bool, BranchError> {
     if latest == revision {
-        return true;
+        return Ok(true);
     }
-    find::try_is_on_recent_history(repository, revision, latest)
-        .await
-        .unwrap_or_else(|err| {
+    match find::try_is_on_recent_history(repository, revision, latest).await {
+        Ok(on_history) => Ok(on_history),
+        Err(err) if err.is_cancelled() => {
+            Err(err).forward::<BranchError>("walking the history of a revision")
+        }
+        Err(err) => {
             lore_debug!("{latest} not found on the history of {revision}: {err}");
-            false
-        })
+            Ok(false)
+        }
+    }
 }
 
 /// Records `revision`, a revision the remote holds on `branch`, as the branch's local latest in
@@ -1610,8 +1683,8 @@ impl BranchValue {
 
 /// The `value` of `branch` in the local store and `true`, or where the local store holds none it
 /// can read, the non-zero value the remote's status of the branch holds and `false`. Only a
-/// refusal by the remote fails in place of the local read: no remote, one that can't be reached,
-/// and one without the value answer the local read's error.
+/// refusal by the remote and a cancel of the call fail in place of the local read: no remote, one
+/// that can't be reached, and one without the value answer the local read's error.
 async fn load_local_or_remote(
     repository: Arc<RepositoryContext>,
     value: BranchValue,
@@ -1623,7 +1696,7 @@ async fn load_local_or_remote(
     }
 
     if let Some(remote) = absent_unless_refused::<_, _, BranchError>(
-        repository.remote().await,
+        repository.remote_unless_cancelled().await,
         "connecting to the remote",
     )? && let Some(status) = absent_unless_refused::<_, _, BranchError>(
         load_remote(remote, repository.id, branch).await,
@@ -1751,12 +1824,11 @@ async fn resolve_remote(
     repository: Arc<RepositoryContext>,
     branch: &str,
 ) -> Result<BranchStatus, BranchError> {
-    let remote = repository
-        .remote()
-        .await
-        .map_err(|err| remote_lookup_failure(err, branch))?;
+    let remote = repository.remote_unless_cancelled().await.map_err(|err| {
+        remote_lookup_failure(err, branch, "connecting to remote for branch lookup")
+    })?;
     let service = remote
-        .revision(repository.id)
+        .revision_unless_cancelled(repository.id)
         .await
         .forward::<BranchError>("Failed to connect to remote revision service")?;
     let response = if let Ok(id) = Context::from_str(branch) {
@@ -1767,24 +1839,26 @@ async fn resolve_remote(
     queried_status(response, branch)
 }
 
-/// `err`, the failed connect of a lookup of `branch` on the remote, as the lookup's failure. A
-/// refusal of the credentials passes on; any other failure is `BranchNotFound`, as the branch is
-/// unknown without the remote.
-fn remote_lookup_failure(err: ProtocolError, branch: &str) -> BranchError {
-    if is_refusal(&err) {
-        return err.forward("connecting to remote for branch lookup");
+/// `err`, the failure of a lookup of `branch` on the remote, with `context` on its trace, as the
+/// lookup's failure. A refusal of the credentials and a cancel of the call pass on; any other
+/// failure is `BranchNotFound`, as the branch is unknown without an answer of the remote.
+#[lore_macro::test_pub]
+fn remote_lookup_failure(err: ProtocolError, branch: &str, context: &str) -> BranchError {
+    if refused_or_cancelled(&err) {
+        return err.forward(context);
     }
     BranchError::BranchNotFound(
         BranchNotFound {
             branch: branch.to_string(),
         }
-        .chain_err_from(err, "remote unavailable for branch lookup"),
+        .chain_err_from(err, context),
     )
 }
 
 /// The status of `branch` from the remote's `response` to a query for it. A branch the remote does
-/// not hold is `BranchNotFound`, a refusal of the credentials passes on, and any other failure is
-/// internal.
+/// not hold is `BranchNotFound`, a refusal of the credentials and a cancel of the call pass on, and
+/// any other failure is internal.
+#[lore_macro::test_pub]
 fn queried_status(
     response: Result<lore_transport::BranchQueryResponse, ProtocolError>,
     branch: &str,
@@ -1800,7 +1874,7 @@ fn queried_status(
         Err(ProtocolError::NotFound(_)) => Err(BranchError::from(BranchNotFound {
             branch: branch.to_string(),
         })),
-        Err(err) if is_refusal(&err) => Err(err.forward("querying branch on remote")),
+        Err(err) if refused_or_cancelled(&err) => Err(err.forward("querying branch on remote")),
         Err(err) => Err(BranchError::internal_with_context(
             err,
             "Failed to get information from remote",
@@ -1810,7 +1884,8 @@ fn queried_status(
 
 /// Default branch resolution: prefer local, fall back to remote. A name lookup that fails other
 /// than as not found fails the resolution, as a refusal or a failed read of the derived id's latest
-/// or metadata does ([`load_name_to_id`]).
+/// or metadata does ([`load_name_to_id`]). A cancel of the call fails it too, the read of a
+/// branch's latest included.
 ///
 /// `load_name_to_id` opportunistically writes the discovered name->id and
 /// metadata mappings to the local mutable store via `try_write_mutable_store`;
@@ -1831,12 +1906,11 @@ async fn resolve_default(
     )? {
         id
     } else {
-        let remote = repository
-            .remote()
-            .await
-            .map_err(|err| remote_lookup_failure(err, branch))?;
+        let remote = repository.remote_unless_cancelled().await.map_err(|err| {
+            remote_lookup_failure(err, branch, "connecting to remote for branch lookup")
+        })?;
         let response = remote
-            .revision(repository.id)
+            .revision_unless_cancelled(repository.id)
             .await
             .forward::<BranchError>("Failed to connect to remote revision service")?
             .branch_query(None, Some(branch))
@@ -1848,9 +1922,12 @@ async fn resolve_default(
         metadata_hash(repository.clone(), id).await,
         "loading the branch metadata hash",
     )? {
-        let latest = load_latest(repository.clone(), id)
-            .await
-            .unwrap_or_default();
+        let latest = absent_unless::<_, _, BranchError>(
+            load_latest(repository.clone(), id).await,
+            BranchError::is_cancelled,
+            "loading the branch latest",
+        )?
+        .unwrap_or_default();
         let deleted = check_local_deleted(repository.clone(), id, metadata, None).await;
         return Ok(BranchStatus {
             id,
@@ -1862,7 +1939,7 @@ async fn resolve_default(
     }
 
     if let Some(remote) = absent_unless_refused::<_, _, BranchError>(
-        repository.remote().await,
+        repository.remote_unless_cancelled().await,
         "connecting to the remote",
     )? && let Some(status) = absent_unless_refused::<_, _, BranchError>(
         load_remote(remote, repository.id, id).await,
@@ -1940,7 +2017,7 @@ pub fn local_metadata_blob(
 /// read. Keeping the remote's metadata hash locally is best effort, a compare-and-swap from the
 /// value the local read found, so a context that cannot write still reads the remote's metadata,
 /// and metadata another writer stored locally since that read stays. The remote's refusal of the
-/// caller is returned.
+/// caller, and a cancel of the call, are returned.
 pub async fn metadata(
     repository: Arc<RepositoryContext>,
     branch: BranchId,
@@ -1954,7 +2031,7 @@ pub async fn metadata(
             Err(err) => (Err(err), Hash::default()),
         };
     match local_metadata {
-        Err(err) if !is_refusal(&err) => {
+        Err(err) if !refused_or_cancelled(&err) => {
             Box::pin(remote_metadata(repository, branch, expected, err)).await
         }
         local_metadata => local_metadata,
@@ -1976,7 +2053,7 @@ async fn remote_metadata(
     local: BranchError,
 ) -> Result<Metadata, BranchError> {
     if let Some(remote) = absent_unless_refused::<_, _, BranchError>(
-        repository.remote().await,
+        repository.remote_unless_cancelled().await,
         "connecting to the remote",
     )? && let Some(status) = absent_unless_refused::<_, _, BranchError>(
         load_remote(remote, repository.id, branch).await,
@@ -2237,23 +2314,50 @@ fn scope_id(value: &[u8]) -> Option<scope::ScopeId> {
     Some(scope::ScopeId::from(value)).filter(|scope| !scope.is_zero())
 }
 
-/// The scope of `branch` in `repository`, as [`scope`] reads it from the branch's metadata, whose
-/// key is read from the mutable store of `repository`. `None` where the branch has no metadata.
-/// Every call reads the metadata.
+/// The scope of `branch` in `repository`, as [`scope_and_liveness_of`] reads it. `None` where the
+/// branch has no metadata. Every call reads the metadata.
 ///
 /// # Errors
 ///
 /// A failed or corrupt read, and a metadata blob the immutable store doesn't hold.
-pub async fn scope_of(
+pub fn scope_of(
     repository: Arc<RepositoryContext>,
     branch: BranchId,
-) -> Result<Option<scope::ScopeId>, BranchError> {
+) -> impl Future<Output = Result<Option<scope::ScopeId>, BranchError>> {
+    scope_and_liveness_of(repository, branch).map_ok(|probed| probed.map(|probed| probed.scope))
+}
+
+/// The scope of `branch` in `repository`, as [`scope`] reads it from the branch's metadata, whose
+/// key is read from the mutable store of `repository`, and whether the metadata says the branch is
+/// live ([`is_archived`]). `None` where the branch has no metadata. Every call reads the metadata.
+///
+/// # Errors
+///
+/// A failed or corrupt read, and a metadata blob the immutable store doesn't hold.
+async fn scope_and_liveness_of(
+    repository: Arc<RepositoryContext>,
+    branch: BranchId,
+) -> Result<Option<InheritedScope>, BranchError> {
     let repository_id = repository.id;
     let Some(hash) = mutable_value(repository.clone(), METADATA, branch).await? else {
         return Ok(None);
     };
     let metadata = load_metadata(repository, hash).await?;
-    scope(&metadata, repository_id).map(Some)
+    Ok(Some(InheritedScope {
+        scope: scope(&metadata, repository_id)?,
+        from_live_branch: !is_archived(&metadata),
+    }))
+}
+
+/// The scope a new branch inherits from its stack ([`inherited_scope`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InheritedScope {
+    /// The scope.
+    pub scope: scope::ScopeId,
+    /// Whether the branch of the stack the scope is taken from is live. A purge is refused while
+    /// a live branch is in the scope, apart from a create while the purge runs. For a stack
+    /// with no branch the server holds, the scope is the default scope, which no branch gives.
+    pub from_live_branch: bool,
 }
 
 /// The number of branches of a stack, parent first, that [`inherited_scope`] and
@@ -2261,11 +2365,11 @@ pub async fn scope_of(
 pub const INHERITED_SCOPE_PROBES: usize = 64;
 
 /// The scope a new branch of `repository` with `stack` inherits: that of the first branch of the
-/// stack, parent first, that has metadata, live or archived ([`scope_of`]), as
-/// [`first_scope_in_stack`] walks the stack. A stacked branch's stack is its parent's stack with
-/// the parent in front, so a branch that reaches the server before its parent takes the scope of
-/// its nearest ancestor the server holds. Each branch without metadata costs one read, so
-/// [`INHERITED_SCOPE_PROBES`] caps the reads a client's stack can make.
+/// stack, parent first, that has metadata, live or archived ([`scope_and_liveness_of`]), as
+/// [`first_scope_in_stack`] walks the stack, and whether that branch is live. A stacked branch's
+/// stack is its parent's stack with the parent in front, so a branch that reaches the server before
+/// its parent takes the scope of its nearest ancestor the server holds. Each branch without
+/// metadata costs one read, so [`INHERITED_SCOPE_PROBES`] caps the reads a client's stack can make.
 ///
 /// # Errors
 ///
@@ -2273,10 +2377,13 @@ pub const INHERITED_SCOPE_PROBES: usize = 64;
 pub fn inherited_scope(
     repository: Arc<RepositoryContext>,
     stack: &[BranchPoint],
-) -> impl Future<Output = Result<scope::ScopeId, BranchError>> + '_ {
-    let repository_id = repository.id;
-    first_scope_in_stack(repository_id, stack, move |branch| {
-        scope_of(repository.clone(), branch)
+) -> impl Future<Output = Result<InheritedScope, BranchError>> + '_ {
+    let default = InheritedScope {
+        scope: scope::default_scope_id(repository.id),
+        from_live_branch: false,
+    };
+    first_scope_in_stack(stack, default, move |branch| {
+        scope_and_liveness_of(repository.clone(), branch)
     })
 }
 
@@ -2296,8 +2403,8 @@ pub fn local_inherited_scope(
     repository: Arc<RepositoryContext>,
     stack: &[BranchPoint],
 ) -> impl Future<Output = Result<scope::ScopeId, BranchError>> + '_ {
-    let repository_id = repository.id;
-    first_scope_in_stack(repository_id, stack, move |branch| {
+    let default = scope::default_scope_id(repository.id);
+    first_scope_in_stack(stack, default, move |branch| {
         local_known_scope(repository.clone(), branch)
     })
 }
@@ -2320,27 +2427,26 @@ async fn local_known_scope(
 }
 
 /// The first scope `probe` answers for a branch of `stack`, parent first, among the first
-/// [`INHERITED_SCOPE_PROBES`], and the default scope of `repository` where it answers none of
-/// those.
+/// [`INHERITED_SCOPE_PROBES`], and `default` where it answers none of those.
 ///
 /// # Errors
 ///
 /// The first error `probe` answers.
-async fn first_scope_in_stack<Probe, Probed>(
-    repository: RepositoryId,
+async fn first_scope_in_stack<Scope, Probe, Probed>(
     stack: &[BranchPoint],
+    default: Scope,
     mut probe: Probe,
-) -> Result<scope::ScopeId, BranchError>
+) -> Result<Scope, BranchError>
 where
     Probe: FnMut(BranchId) -> Probed,
-    Probed: Future<Output = Result<Option<scope::ScopeId>, BranchError>>,
+    Probed: Future<Output = Result<Option<Scope>, BranchError>>,
 {
     for point in stack.iter().take(INHERITED_SCOPE_PROBES) {
         if let Some(scope) = probe(point.branch).await? {
             return Ok(scope);
         }
     }
-    Ok(scope::default_scope_id(repository))
+    Ok(default)
 }
 
 /// Records `scope` in `metadata` under [`SCOPE`], the default scope included, and removes the key
@@ -2463,7 +2569,7 @@ pub fn create(
             creator,
             created,
             stack,
-            CreateScope::Inherited(None),
+            CreateScope::Inherited,
             dry_run,
             create_linked,
         ),
@@ -2477,17 +2583,46 @@ pub fn create(
 pub enum CreateScope {
     /// A scope the create names, which a restore records as a new branch does.
     Named(Option<scope::ScopeId>),
-    /// The scope a new branch inherits. A restore keeps the scope the branch holds.
-    Inherited(Option<scope::ScopeId>),
+    /// The scope a new branch inherits, recorded as none. A restore keeps the scope the branch
+    /// holds.
+    Inherited,
+    /// The scope a new branch inherits on the server, which holds the scopes
+    /// ([`inherited_scope`]). A restore keeps the scope the branch holds. A create fails with
+    /// [`NotFound`] where the scope a restore keeps, or the scope a new branch inherits from an
+    /// archived branch, isn't known ([`scope::is_known`]), as a purge leaves it. A scope a purge
+    /// has marked and not yet removed is known, so it passes the check.
+    InheritedKnown(InheritedScope),
 }
 
 impl CreateScope {
-    /// The scope the record of a new branch holds.
-    fn recorded(self) -> Option<scope::ScopeId> {
+    /// The scope the record of a new branch of `repository` holds, `None` for the default scope.
+    fn recorded(self, repository: RepositoryId) -> Option<scope::ScopeId> {
         match self {
-            Self::Named(scope) | Self::Inherited(scope) => scope,
+            Self::Named(scope) => scope,
+            Self::Inherited => None,
+            Self::InheritedKnown(inherited) => {
+                (inherited.scope != scope::default_scope_id(repository)).then_some(inherited.scope)
+            }
         }
     }
+}
+
+/// Fails with [`NotFound`] naming scope `id` of `repository` where the scope isn't known
+/// ([`scope::is_known`]), as a purge leaves it. A scope a purge has marked and not yet removed is
+/// known, so it passes. The default scope answers with no read.
+async fn refuse_purged_scope(
+    repository: Arc<RepositoryContext>,
+    id: scope::ScopeId,
+) -> Result<(), BranchError> {
+    if scope::is_known(repository, id)
+        .await
+        .forward_any::<BranchError>("checking that the branch's scope isn't purged")?
+    {
+        return Ok(());
+    }
+    let mut err = BranchError::from(NotFound);
+    err.push_context(format!("scope {id}"));
+    Err(err)
 }
 
 /// A branch [`create_at`] made, and where it left the instance.
@@ -2515,7 +2650,10 @@ pub struct CreatedBranch {
 ///
 /// The record holds the scope `scope` gives the new branch, as `create_record` records it. A
 /// restore records a scope the create names ([`CreateScope::Named`]), and keeps the scope the
-/// branch holds otherwise.
+/// branch holds otherwise. With [`CreateScope::InheritedKnown`], a restore whose kept scope is
+/// purged, and a new branch that inherits a purged scope from an archived branch, fail with
+/// [`NotFound`] before anything is written ([`refuse_purged_scope`]); a scope a purge has marked
+/// and not yet removed passes.
 ///
 /// A name that isn't valid, or a zero `branch`, fails with [`InvalidArguments`] before anything is
 /// written. In step 3, a parent that is zero, the branch itself, or a personal branch, or a zero
@@ -2554,6 +2692,11 @@ pub async fn create_at(
             staged: None,
             restored: true,
         });
+    }
+    if let CreateScope::InheritedKnown(inherited) = scope
+        && !inherited.from_live_branch
+    {
+        refuse_purged_scope(repository.clone(), inherited.scope).await?;
     }
 
     let name_expected = name_claim_expected(repository.clone(), name, BranchId::default()).await?;
@@ -2706,7 +2849,7 @@ pub async fn create_at(
             creator,
             created,
             stack,
-            scope.recorded(),
+            scope.recorded(repository.id),
             head,
             BranchLatestStatus::Divergent,
             name_expected,
@@ -2864,7 +3007,10 @@ async fn has_value(
 /// landed, and is left for a later restore or archive to settle. A dry run makes the checks alone,
 /// and stores nothing.
 ///
-/// The first swap records a scope `scope` names ([`CreateScope::Named`]) as the branch's.
+/// The first swap records a scope `scope` names ([`CreateScope::Named`]) as the branch's. With
+/// [`CreateScope::InheritedKnown`], a restore whose kept scope is purged fails with [`NotFound`]
+/// before it writes anything ([`refuse_purged_scope`]); a scope a purge has marked and not yet
+/// removed passes.
 ///
 /// Not an `async fn`, which would hold a second copy of its arguments.
 #[allow(clippy::manual_async_fn, clippy::too_many_arguments)]
@@ -2895,6 +3041,13 @@ fn restore_existing_branch(
                 return Err(BranchError::from(BranchAlreadyExists {
                     branch: branch.to_string(),
                 }));
+            }
+            if matches!(scope, CreateScope::InheritedKnown(_)) {
+                refuse_purged_scope(
+                    repository.clone(),
+                    self::scope(&plan.metadata, repository.id)?,
+                )
+                .await?;
             }
             if dry_run {
                 return Ok(true);
@@ -3957,18 +4110,19 @@ async fn holds_remotely(
 
 /// The metadata of `branch` for a link `holder` holds that follows it: `holder`'s, or, where
 /// `holder` is a linked repository that can't give it, the instance root's. `None` where neither
-/// holds it.
+/// holds it. A cancel of the call while it reads `holder`'s fails it, rather than reading the
+/// root's in its place.
 async fn followed_metadata(
     holder: &Arc<RepositoryContext>,
     branch: BranchId,
 ) -> Result<Option<Metadata>, BranchError> {
     let read = metadata(holder.clone(), branch).await;
-    let read = match read {
-        Err(_) if holder.id != holder.root_id() => {
+    let read =
+        if holder.id != holder.root_id() && read.as_ref().is_err_and(|err| !err.is_cancelled()) {
             metadata(holder.to_link_context(holder.root_id()).await, branch).await
-        }
-        read => read,
-    };
+        } else {
+            read
+        };
     absent_unless_refused::<_, _, BranchError>(read, "loading the branch metadata")
 }
 
@@ -4485,9 +4639,7 @@ async fn store_repin_revision(
         Metadata::new(),
         cascade.branch,
         format!("Repin links onto branch {}", cascade.name),
-        None,
-        None,
-        None,
+        &MetadataEntries::default(),
     )
     .await
     .forward::<BranchError>("Failed setting revision metadata")?;
@@ -5043,10 +5195,12 @@ pub async fn delete_remote(
         .await
         .forward::<BranchError>("Failed to connect to remote revision service")?;
 
+    let deleted = remote.branch_delete(branch).await;
+    forget_remote(repository, branch);
     // The service answers NOT_FOUND here for one reason only, and callers
     // distinguish the missing-branch case to decide whether to skip. Left as the
     // transport's generic NotFound it is indistinguishable from a real failure.
-    match remote.branch_delete(branch).await {
+    match deleted {
         Err(err) if err.is_not_found() => Err(BranchError::BranchNotFound(
             BranchNotFound {
                 branch: branch.to_string(),
@@ -5178,58 +5332,70 @@ async fn set_protect(
     Ok(())
 }
 
+/// The ids of the live branches of `repository`, those a name maps to, each as `Ok`, then, where
+/// the listing gave up part way, its error as the last item.
 pub async fn list(
     repository: Arc<RepositoryContext>,
-) -> Result<impl tokio_stream::Stream<Item = Context>, BranchError> {
+) -> Result<impl tokio_stream::Stream<Item = Result<Context, BranchError>>, BranchError> {
     let stream = repository
         .read_mutable_store()
         .list(repository.id, KeyType::BranchId, ReadConsistency::Strong)
         .await
         .forward::<BranchError>("Failed to list branches from store")?;
 
-    Ok(UnboundedReceiverStream::new(stream.channel()).map(|(_, id)| id.to_context()))
+    Ok(stream.map(|listed| {
+        listed
+            .map(|(_, id)| id.to_context())
+            .forward::<BranchError>("Failed to list branches from store")
+    }))
 }
 
 /// Removes the branches the mappings of `repository` name, as the teardown of a repository does:
 /// swaps each mapping from the id it holds to zero, whatever name the branch's metadata holds, and
-/// removes the latest and metadata keys of that id. A mapping that changed since the listing is
-/// left as it is. A write that fails is logged and the rest go on; a listing that fails removes
-/// nothing.
+/// removes the latest and metadata keys of that id, each mapping as the listing reads it. A
+/// mapping that changed since the listing is left as it is. A write that fails is logged and the
+/// rest go on; a listing that fails part way is logged, and the mappings it didn't reach are left.
 pub async fn purge_mapped_branches(repository: Arc<RepositoryContext>) {
-    let listed = match repository
-        .read_mutable_store()
-        .list(repository.id, KeyType::BranchId, ReadConsistency::Strong)
-        .await
+    let purged: Result<(), StoreError> = async {
+        let mut mappings = repository
+            .read_mutable_store()
+            .list(repository.id, KeyType::BranchId, ReadConsistency::Strong)
+            .await?;
+        loop {
+            let Some(mapping) = mappings.next().await else {
+                return Ok(());
+            };
+            let (key, id) = mapping?;
+            purge_mapped_branch(&repository, key, id).await;
+        }
+    }
+    .await;
+    if let Err(err) = purged {
+        lore_debug!(
+            "Failed to list the branch names of {}: {err}",
+            repository.id
+        );
+    }
+}
+
+/// Swaps the mapping `key` from `id` to zero and removes the latest and metadata keys of `id`,
+/// logging each write that fails.
+async fn purge_mapped_branch(repository: &Arc<RepositoryContext>, key: Hash, id: Hash) {
+    let branch = id.to_context();
+    if let Err(err) = record::swap_key::<BranchError>(
+        repository.clone(),
+        key,
+        KeyType::BranchId,
+        id,
+        Hash::default(),
+    )
+    .await
     {
-        Ok(listed) => listed,
-        Err(err) => {
-            lore_debug!(
-                "Failed to list the branch names of {}: {err}",
-                repository.id
-            );
-            return;
-        }
-    };
-    let mappings: Vec<(Hash, Hash)> = UnboundedReceiverStream::new(listed.channel())
-        .collect()
-        .await;
-    for (key, id) in mappings {
-        let branch = id.to_context();
-        if let Err(err) = record::swap_key::<BranchError>(
-            repository.clone(),
-            key,
-            KeyType::BranchId,
-            id,
-            Hash::default(),
-        )
-        .await
-        {
-            lore_debug!("Failed to release a name of branch {branch}: {err}");
-        }
-        for function in [LATEST, METADATA] {
-            if let Err(err) = mutable_delete(repository.clone(), function, branch).await {
-                lore_debug!("Failed to remove the {function} key of branch {branch}: {err}");
-            }
+        lore_debug!("Failed to release a name of branch {branch}: {err}");
+    }
+    for function in [LATEST, METADATA] {
+        if let Err(err) = mutable_delete(repository.clone(), function, branch).await {
+            lore_debug!("Failed to remove the {function} key of branch {branch}: {err}");
         }
     }
 }
@@ -5295,7 +5461,12 @@ pub async fn list_output(
     const MAX_TASKS: usize = 100;
     let mut tasks = JoinSet::new();
     let mut metadata_stream = list(repository.clone()).await?;
-    while let Some(id) = metadata_stream.next().await {
+    let listed = loop {
+        let id = match metadata_stream.next().await {
+            None => break Ok(()),
+            Some(Ok(id)) => id,
+            Some(Err(err)) => break Err(err),
+        };
         let repository = repository.clone();
         let count = count.clone();
         let active_ids = active_ids.clone();
@@ -5344,9 +5515,10 @@ pub async fn list_output(
         });
 
         let _ = lore_limit_drain_tasks!(tasks, MAX_TASKS, BranchError::internal("Task failed"));
-    }
+    };
 
     let _ = lore_drain_tasks!(tasks, BranchError::internal("Task failed"));
+    listed?;
 
     event::LoreEvent::BranchListEnd(LoreBranchListEndEventData {
         location: LoreBranchLocation::Local,
@@ -5361,7 +5533,7 @@ pub async fn list_output(
         })
         .send();
 
-        let all_metadata_stream = repository
+        let mut all_metadata = repository
             .read_mutable_store()
             .list(
                 repository.id,
@@ -5373,8 +5545,15 @@ pub async fn list_output(
 
         let archived_count = Arc::new(AtomicUsize::new(0));
         let mut archived_tasks = JoinSet::new();
-        let mut all_metadata = UnboundedReceiverStream::new(all_metadata_stream.channel());
-        while let Some((_key, value)) = all_metadata.next().await {
+        let listed = loop {
+            let value = match all_metadata.next().await {
+                None => break Ok(()),
+                Some(Ok((_key, value))) => value,
+                Some(Err(err)) => {
+                    break Err(err)
+                        .forward::<BranchError>("Failed to list branch metadata from store");
+                }
+            };
             let repository = repository.clone();
             let archived_count = archived_count.clone();
             let active_ids = active_ids.clone();
@@ -5430,9 +5609,10 @@ pub async fn list_output(
                 MAX_TASKS,
                 BranchError::internal("Task failed")
             );
-        }
+        };
 
         let _ = lore_drain_tasks!(archived_tasks, BranchError::internal("Task failed"));
+        listed?;
 
         event::LoreEvent::BranchListEnd(LoreBranchListEndEventData {
             location: LoreBranchLocation::Local,
@@ -5972,6 +6152,26 @@ async fn try_auto_resolve_conflict(
     }))
 }
 
+/// Extends `stack` with the stack of the branch it ends on, until that branch names none: a branch
+/// made in a linked repository names its parent alone.
+#[lore_macro::test_pub]
+async fn complete_stack(
+    repository: &Arc<RepositoryContext>,
+    stack: &mut Vec<BranchPoint>,
+) -> Result<(), BranchError> {
+    while let Some(last) = stack.last().map(|point| point.branch) {
+        let further = diff3_stack(repository, last, "ancestor").await?;
+        let looped = further
+            .iter()
+            .any(|point| stack.iter().any(|seen| seen.branch == point.branch));
+        if further.is_empty() || looped {
+            return Ok(());
+        }
+        stack.extend(further);
+    }
+    Ok(())
+}
+
 /// The stack of `branch` from its metadata, read locally or on the remote, and empty when it can't
 /// be read. The remote's refusal of the caller is returned rather than read as no stack. `side`
 /// names the branch in the log.
@@ -6005,20 +6205,56 @@ async fn diff3_stack(
 /// Two branches resolve in two steps.
 /// `find_common_ancestor_from_branch_points` reads the stacks for the branch
 /// both sides descend from and the revision on it each side branched at, and
-/// answers from those. `search_common_ancestor_from_merges` then improves on that
-/// answer where a merge has already carried one branch into the other, which the
-/// branch points cannot show.
+/// answers a candidate from those. `search_common_ancestor_from_merges` then walks
+/// both histories down to the candidate, and answers the newest revision both
+/// walks reach:
 ///
-/// Exhausting the searches is not fatal. Both branch points sit on the branch the
-/// stacks share, so the older of the two is always available as an answer, and it
-/// is used - with a warning - rather than refusing a diff the caller has no way
-/// to repair. Stacks that share no branch at all are fatal, with
-/// `BranchError::InvalidArguments`: every branch descends from the default
-/// branch, so that is an invalid branch configuration rather than a history the
-/// search failed on.
+/// * the candidate, where both walks reach it;
+/// * a newer revision, where a merge has already carried one branch into the
+///   other, which the branch points cannot show;
+/// * a revision numbered at or below the candidate, where both walks stop on it.
 ///
-/// A branch resolved against itself has no branch points to fall back on, and
-/// fails with `BranchError::Divergent` when its two revisions share no history.
+/// With one exception, described below, the base is a revision both walks
+/// reached, so both histories hold it. A committed revision is numbered above
+/// each of its parents. So where the walks read both histories and reach no
+/// revision in common, at most one side's history holds the candidate. If one
+/// side's history holds it, that side made changes on its way to the
+/// candidate that the other side does not have. With the candidate as the base,
+/// the other side appears to have undone those changes, and a merge could revert
+/// them. The resolve therefore fails with `BranchError::Divergent`. The refused
+/// candidates include the older of two branch points, which
+/// `find_common_ancestor_from_branch_points` answers where it finds no revision
+/// the two share.
+///
+/// Stacks that share no branch are first extended by `complete_stack`. Stacks that
+/// still share none fail with `BranchError::InvalidArguments`. Every branch
+/// descends from the default branch, so such stacks are an invalid branch
+/// configuration, not a history the search failed on.
+///
+/// Two revisions of one branch take as their candidate the revision where their
+/// history lines meet, where `find_common_revision_in_history_lines` finds one.
+/// Otherwise the candidate is the branch's branch point. Where the branch has no
+/// branch point either, there is no candidate, and the walks search the whole of
+/// both histories.
+///
+/// The exception is a side whose revision is a state numbered 0 that has a
+/// parent. A walk stops on a state numbered 0 and does not read its parents, so
+/// the walk from such a side leaves that side's history unread.
+/// [`State::reparent_onto`] and a merge give a staged state the number 0, and a
+/// link's pin can be a staged state. Where the walks reach no revision in common,
+/// the resolve keeps the candidate as the base if each side either reached the
+/// candidate or its revision is such a state. It fails as above if neither holds
+/// for a side, or if there is no candidate.
+///
+/// A revision committed on a staged state has a state numbered 0 in its history.
+/// A link merge committed over a change staged inside the link leaves one. A walk
+/// from that revision stops on the state numbered 0, or, where the revision is
+/// numbered at or below the candidate, on the revision itself: a commit numbers a
+/// revision one above its highest-numbered parent, and a staged parent counts as
+/// 0. Either way the walk does not read the history below the state numbered 0,
+/// and does not excuse that side. Where the walks reach no revision in common and
+/// no other walk of that side reaches the candidate, the resolve fails, although
+/// that history can hold the candidate.
 ///
 /// Never returns the zero revision.
 pub fn resolve_diff3_base(
@@ -6042,7 +6278,12 @@ pub fn resolve_diff3_base(
 
 /// [`resolve_diff3_base`], also answering what the search for the base proved about merges
 /// between the two branches: [`revision::MergesAcross::NoneAboveBase`] where the branches differ
-/// and no merge in the repository joins them above the base.
+/// and no merge in the repository joins them above the base. Where either history holds a state
+/// numbered 0 that has a parent, `NoneAboveBase` can be answered without proof. Where one of the
+/// two revisions is such a state, that answer is on purpose: with it, a 3-way diff skips, for each
+/// conflict in the repository, the check of whether either side's change was already merged into
+/// the other. That check compares revision numbers, and would read a side's change last made in a
+/// state numbered 0 as merged wherever it finds a merge from that side.
 pub async fn resolve_diff3_base_and_merges(
     repository: Arc<RepositoryContext>,
     source_branch: BranchId,
@@ -6054,21 +6295,32 @@ pub async fn resolve_diff3_base_and_merges(
         "Resolve diff base between source branch {source_branch} revision {source_revision} and target branch {target_branch} revision {target_revision}"
     );
 
-    let common_ancestor = if source_branch != target_branch {
-        let source_stack = diff3_stack(&repository, source_branch, "source").await?;
-        let target_stack = diff3_stack(&repository, target_branch, "target").await?;
-
-        let Some(common_ancestor) = find_common_ancestor_from_branch_points(
-            repository.clone(),
-            source_branch,
-            source_revision,
-            &source_stack,
-            target_branch,
-            target_revision,
-            &target_stack,
-        )
-        .await?
-        else {
+    let candidate = if source_branch != target_branch {
+        let mut source_stack = diff3_stack(&repository, source_branch, "source").await?;
+        let mut target_stack = diff3_stack(&repository, target_branch, "target").await?;
+        let mut completed = false;
+        let candidate = loop {
+            let found = find_common_ancestor_from_branch_points(
+                repository.clone(),
+                source_branch,
+                source_revision,
+                &source_stack,
+                target_branch,
+                target_revision,
+                &target_stack,
+            )
+            .await?;
+            if found.is_some() || completed {
+                break found;
+            }
+            Box::pin(async {
+                complete_stack(&repository, &mut source_stack).await?;
+                complete_stack(&repository, &mut target_stack).await
+            })
+            .await?;
+            completed = true;
+        };
+        let Some(candidate) = candidate else {
             return Err(InvalidArguments {
                 reason: format!(
                     "source branch {source_branch} and target branch {target_branch} have no common branch in their branch stacks"
@@ -6077,15 +6329,15 @@ pub async fn resolve_diff3_base_and_merges(
             .into());
         };
 
-        lore_debug!("Branch points give common ancestor {common_ancestor}");
+        lore_debug!("Branch points give base candidate {candidate}");
 
-        common_ancestor
+        candidate
     } else {
         let branch_point = diff3_stack(&repository, source_branch, "source")
             .await?
             .first()
             .map(|parent| parent.revision);
-        let common_ancestor = Box::pin(find_common_revision_in_history_lines(
+        let candidate = Box::pin(find_common_revision_in_history_lines(
             repository.clone(),
             source_revision,
             target_revision,
@@ -6094,9 +6346,9 @@ pub async fn resolve_diff3_base_and_merges(
         .or(branch_point)
         .unwrap_or_default();
 
-        lore_debug!("History lines give common ancestor {common_ancestor}");
+        lore_debug!("History lines give base candidate {candidate}");
 
-        common_ancestor
+        candidate
     };
 
     // Boxed: a cold path, run once a diff, whose walks would otherwise make every caller's future
@@ -6107,10 +6359,25 @@ pub async fn resolve_diff3_base_and_merges(
         source_revision,
         target_branch,
         target_revision,
-        common_ancestor,
+        candidate,
     ))
     .await?;
-    let base_revision = search.found.unwrap_or(common_ancestor);
+    let base_revision = match search.found {
+        Some(found) => found,
+        None if search.floor_unrefuted && !candidate.is_zero() => candidate,
+        None => {
+            return Err(BranchError::from(Divergent)).forward_with::<BranchError, _>(|| {
+                let above_candidate = if candidate.is_zero() {
+                    String::new()
+                } else {
+                    format!(" at or above candidate {candidate}")
+                };
+                format!(
+                    "resolving the diff base of branch {source_branch} revision {source_revision} and branch {target_branch} revision {target_revision}, which share no revision{above_candidate}"
+                )
+            });
+        }
+    };
     // A branch's own history merges into itself, so the search proves nothing between a branch
     // and itself.
     let merges = if search.none_above_floor && source_branch != target_branch {
@@ -6122,13 +6389,6 @@ pub async fn resolve_diff3_base_and_merges(
     lore_debug!(
         "Resolved diff base {base_revision} for source branch {source_branch} revision {source_revision} and target branch {target_branch} revision {target_revision}"
     );
-
-    if base_revision.is_zero() {
-        lore_warn!(
-            "Found no common ancestor between branch {source_branch} revision {source_revision} and branch {target_branch} revision {target_revision}"
-        );
-        return Err(BranchError::from(Divergent));
-    }
 
     Ok((base_revision, merges))
 }
@@ -6248,8 +6508,7 @@ struct SharedBranchPoint {
     target_point: Hash,
 }
 
-/// Best common ancestor of two branches, for use as the base of a 3-way diff and
-/// as the floor of the search for a better one.
+/// Candidate for the common ancestor of two branches, from their branch points.
 ///
 /// The branch stacks name the branch both sides descend from and the revision on
 /// it each side branched at, matched on branch id alone. From those two points:
@@ -6261,10 +6520,11 @@ struct SharedBranchPoint {
 ///   only meet further down, so both lines are followed past the lower point;
 /// * failing that, within the search depth, the lower branch point is returned.
 ///
-/// The last case is a best guess rather than a proven ancestor, which is the
-/// right trade: the two points are tens of thousands of revisions apart on a busy
-/// default branch, and the branches were created from that point whatever a
-/// rewrite has since done to the line it sits on.
+/// The last case is a guess, not a proven ancestor. The two points can be further
+/// apart on one line than the search depth, which happens on a busy default
+/// branch. The lower point is then the ancestor. The line under one of the points
+/// can also have been rewritten. The lower point can then be in only one of the
+/// two histories.
 ///
 /// `None` only when the stacks name no branch in common. Every branch is created
 /// from another, so that is an invalid branch configuration rather than a history
@@ -6372,7 +6632,7 @@ async fn find_common_ancestor_from_branch_points(
     }
 
     lore_warn!(
-        "Found no revision shared by branch point {newer_point} -> {newer_number} and branch point {older_point} -> {older_number} on common branch {}, using {older_point} -> {older_number} as the common ancestor",
+        "Found no revision shared by branch point {newer_point} -> {newer_number} and branch point {older_point} -> {older_number} on common branch {}, using {older_point} -> {older_number} as the base candidate",
         shared.branch
     );
 
@@ -6538,7 +6798,9 @@ async fn find_revision_in_history_line(
 /// oldest revision has the higher number, or both at equal numbers. `Ok(None)`
 /// means a line ended, or reached the cap, before the lines met. A line whose
 /// revision numbers do not decrease fails the search, as does a batch that fails
-/// to load, as [`find::batch_load_history`] describes.
+/// to load, as [`find::batch_load_history`] describes. The two lines' loads run
+/// to their end before a failure of either is returned, as each can be writing
+/// the states it read to the local store.
 #[lore_macro::test_pub]
 async fn find_common_revision_in_history_lines(
     repository: Arc<RepositoryContext>,
@@ -6549,10 +6811,11 @@ async fn find_common_revision_in_history_lines(
 
     // Both lines are fetched at once. Each is a round trip when the history is not
     // cached, and neither depends on the other.
-    let (mut self_line, mut other_line) = try_join!(
+    let (self_line, other_line) = join!(
         load_history_line(repository.clone(), self_revision),
         load_history_line(repository.clone(), other_revision)
-    )?;
+    );
+    let (mut self_line, mut other_line) = (self_line?, other_line?);
 
     let mut self_ended = false;
     let mut other_ended = false;
@@ -6598,7 +6861,7 @@ async fn find_common_revision_in_history_lines(
         }
 
         // Two round trips that need not wait on each other, where both lines wait.
-        try_join!(
+        let (self_batch, other_batch) = join!(
             async {
                 if self_waits {
                     self_ended =
@@ -6613,7 +6876,9 @@ async fn find_common_revision_in_history_lines(
                 }
                 Ok::<_, BranchError>(())
             }
-        )?;
+        );
+        self_batch?;
+        other_batch?;
     }
 }
 
@@ -6708,8 +6973,8 @@ struct AncestorWalk {
     /// caller's floor, so a search that finds nothing stays distinguishable from
     /// one that finds the floor.
     common: RwLock<Option<(u64, Hash)>>,
-    /// Revision the walks stop at, from the caller's base revision. Zero
-    /// searches the whole history.
+    /// Revision the walks stop at, the caller's candidate. Zero searches the
+    /// whole history.
     floor_revision: Hash,
     /// Revision number of [`Self::floor_revision`], which the walks may not go
     /// below.
@@ -6717,19 +6982,33 @@ struct AncestorWalk {
     /// First read failure that cut a walk short, kept so the search can report
     /// an incomplete history rather than an absent common ancestor.
     failure: RwLock<Option<StateError>>,
+    /// The source's and the target's revisions, in that order: where the walk
+    /// [`search_common_ancestor_from_merges`] spawns for each side starts, as
+    /// opposed to the walks spawned for a merge's other parent.
+    starts: [Hash; 2],
+    /// One flag for each side, source first. A side's flag is set where its
+    /// revision in [`Self::starts`] is a state numbered 0 that has a parent and
+    /// the side's walk stops there, unless another walk reached that revision
+    /// first. The walks then met there, and the search does not read the flag.
+    /// The walk does not read that state's parents, so the history below the
+    /// state is unread. [`State::reparent_onto`] and a merge give a staged state
+    /// the number 0.
+    started_on_staged: [AtomicBool; 2],
     /// The permits of the walks' pagers to request pages ahead, as [`find::lines_ahead`] gives
     /// them.
     lines_ahead: Arc<Semaphore>,
 }
 
 impl AncestorWalk {
-    fn new(floor_revision: Hash, floor_revision_number: u64) -> Self {
+    fn new(floor_revision: Hash, floor_revision_number: u64, starts: [Hash; 2]) -> Self {
         Self {
             visited: DashMap::new(),
             common: RwLock::new(None),
             floor_revision,
             floor_revision_number,
             failure: RwLock::new(None),
+            starts,
+            started_on_staged: [AtomicBool::new(false), AtomicBool::new(false)],
             lines_ahead: find::lines_ahead(),
         }
     }
@@ -6748,6 +7027,21 @@ impl AncestorWalk {
                 std::cmp::max(found_revision_number, self.floor_revision_number)
             }
             None => self.floor_revision_number,
+        }
+    }
+
+    /// If `revision` is the side's revision in [`Self::starts`], and its `state` is numbered 0 and
+    /// has a parent, sets the side's flag in [`Self::started_on_staged`]: the target's when
+    /// `is_target` is true, and the source's otherwise. Called where a walk stops on `state`
+    /// without reading its parents. A state with no parent has no history below it to leave
+    /// unread.
+    fn record_start_on_staged(&self, revision: Hash, state: &State, is_target: bool) {
+        let side = usize::from(is_target);
+        if revision == self.starts[side]
+            && state.revision_number() == 0
+            && !(state.parent_self().is_zero() && state.parent_other().is_zero())
+        {
+            self.started_on_staged[side].store(true, std::sync::atomic::Ordering::Relaxed);
         }
     }
 
@@ -6777,7 +7071,8 @@ async fn find_ancestor_walker(
     let mut tasks = JoinSet::new();
 
     let mut revision = revision_start;
-    let mut pager = find::LinePager::new(repository.clone(), walk.lines_ahead.clone());
+    let mut pager: find::LinePager =
+        find::LinePager::new(repository.clone(), walk.lines_ahead.clone());
     let mut below = u64::MAX;
     let cancellation = CancellationCheck::current();
     while revision != Hash::default() {
@@ -6790,7 +7085,9 @@ async fn find_ancestor_walker(
         // leaves each state to be read on its own below.
         if pager.paging() {
             let floor = walk.prune_at_or_below().await;
-            pager.page_in(revision, below, floor).await;
+            if pager.page_in(revision, below, floor).await.is_err() {
+                break;
+            }
         }
         let state = match state::State::deserialize(repository.clone(), revision).await {
             Ok(state) => state,
@@ -6849,6 +7146,7 @@ async fn find_ancestor_walker(
         }
 
         if state_revision_number <= walk.prune_at_or_below().await {
+            walk.record_start_on_staged(revision, &state, is_target);
             break;
         }
 
@@ -6895,13 +7193,20 @@ fn find_ancestor_walker_recurse(
 struct MergeSearch {
     /// The newest revision both walks reached, where they reached one.
     found: Option<Hash>,
-    /// Whether the walks read both histories down to the floor, and found no revision both reach
-    /// numbered other than the floor is. A revision is numbered above each of its parents, so
-    /// each revision either side made since the floor is numbered above it, and a merge that took
-    /// one into the other would leave it on both histories. Neither side holds one, so no merge in
-    /// this repository joins them above the floor, which the base is then numbered as. It proves
-    /// nothing of the repositories links mount.
+    /// Whether no read failed, the floor's state was read, and the newest revision both walks
+    /// reached, if any, has the floor's number. A committed revision is numbered above each of its
+    /// parents, so each revision either side made since the floor is numbered above it, and a
+    /// merge that took one into the other would leave it on both histories. Neither side holds
+    /// one, so no merge in this repository joins them above the floor, whose number the base then
+    /// has. That proof does not hold where either history holds a state numbered 0 that has a
+    /// parent: a walk does not read below such a state, and a revision committed on one can be
+    /// numbered at or below the floor. It proves nothing of the repositories links mount.
     none_above_floor: bool,
+    /// Whether the walks found no revision in common, and each side either reached the floor or
+    /// started on a state numbered 0 that has a parent. A walk does not read the parents of
+    /// such a state, so the floor can be in the unread history below it. Where this is set,
+    /// `none_above_floor` is no proof that no merge joins the histories.
+    floor_unrefuted: bool,
 }
 
 /// Walk both branches' histories backwards for the newest revision reachable
@@ -6911,16 +7216,18 @@ struct MergeSearch {
 /// is what lets this improve on a branch point: a merge that already carried one
 /// branch into the other leaves a revision newer than where they parted.
 ///
-/// `base_revision` is a floor, not an answer: the walks stop there and prune any
-/// revision at or below its revision number. Pass `Hash::default()` to search
-/// with no floor.
+/// `floor_revision` is a floor, not an answer: the walks stop there and prune any
+/// revision at or below its revision number. A walk therefore stops on a state
+/// numbered 0 and does not read its parents. The answer's `floor_unrefuted` says
+/// whether, with no revision in common, each side either reached the floor or
+/// started on such a state. Pass `Hash::default()` to search with no floor.
 ///
-/// Answers the newest revision both walks reached, which is at or below the floor
-/// where they reach nothing newer, or none where they never met, so the caller keeps
-/// its own base, and whether they proved that no merge joins the two histories above
-/// the floor. Returns `Err` when a revision state could not be read and no common
-/// ancestor was found, so a transient read failure is never reported as an absent
-/// common ancestor.
+/// Answers the newest revision both walks reached. Where none is numbered above
+/// the floor, that revision is the floor or another revision numbered at or below
+/// it. Answers none where the walks never met. Also answers whether the walks
+/// proved that no merge joins the two histories above the floor. Returns `Err`
+/// when a revision state could not be read and no common ancestor was found, so a
+/// transient read failure is never reported as an absent common ancestor.
 #[lore_macro::test_pub]
 async fn search_common_ancestor_from_merges(
     repository: Arc<RepositoryContext>,
@@ -6928,17 +7235,17 @@ async fn search_common_ancestor_from_merges(
     source_revision: Hash,
     target_branch: BranchId,
     target_revision: Hash,
-    base_revision: Hash,
+    floor_revision: Hash,
 ) -> Result<MergeSearch, BranchError> {
     let mut tasks = JoinSet::new();
 
-    let floor = match State::deserialize(repository.clone(), base_revision).await {
+    let floor = match State::deserialize(repository.clone(), floor_revision).await {
         Ok(state) => Some(state.revision_number()),
         Err(err) => {
             // Leaves the search unbounded, which still answers correctly but walks
             // both histories to their root revisions.
             lore_warn!(
-                "Could not read base revision {base_revision} to bound the common ancestor search: {err}"
+                "Could not read floor revision {floor_revision} to bound the common ancestor search: {err}"
             );
             None
         }
@@ -6946,10 +7253,14 @@ async fn search_common_ancestor_from_merges(
     let floor_revision_number = floor.unwrap_or(0);
 
     lore_debug!(
-        "Find common ancestor from merges of source branch {source_branch} revision {source_revision} and target branch {target_branch} revision {target_revision}, above base revision {base_revision} -> {floor_revision_number}"
+        "Find common ancestor from merges of source branch {source_branch} revision {source_revision} and target branch {target_branch} revision {target_revision}, above floor revision {floor_revision} -> {floor_revision_number}"
     );
 
-    let walk = Arc::new(AncestorWalk::new(base_revision, floor_revision_number));
+    let walk = Arc::new(AncestorWalk::new(
+        floor_revision,
+        floor_revision_number,
+        [source_revision, target_revision],
+    ));
 
     lore_spawn!(tasks, {
         let repository = repository.clone();
@@ -6987,6 +7298,16 @@ async fn search_common_ancestor_from_merges(
     // anything.
     let none_above_floor = failure.is_none()
         && floor.is_some_and(|floor| found.is_none_or(|(number, _)| number == floor));
+    let floor_unrefuted = found.is_none() && {
+        let reached = walk
+            .visited
+            .get(&floor_revision)
+            .map_or([false; 2], |visit| [visit.source, visit.target]);
+        walk.started_on_staged
+            .iter()
+            .zip(reached)
+            .all(|(started, reached)| reached || started.load(std::sync::atomic::Ordering::Relaxed))
+    };
 
     let found = match (found, failure) {
         (Some((revision_number, revision)), failure) => {
@@ -7007,7 +7328,7 @@ async fn search_common_ancestor_from_merges(
         }
         (None, None) => {
             lore_debug!(
-                "Walk found no common ancestor newer than revision {base_revision} -> {floor_revision_number}, keeping it as base"
+                "Walks found no common ancestor down to revision {floor_revision} -> {floor_revision_number}"
             );
 
             None
@@ -7016,6 +7337,7 @@ async fn search_common_ancestor_from_merges(
     Ok(MergeSearch {
         found,
         none_above_floor,
+        floor_unrefuted,
     })
 }
 

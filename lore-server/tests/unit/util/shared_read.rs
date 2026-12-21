@@ -16,15 +16,11 @@ use lore_server::util::shared_read::Served;
 use lore_server::util::shared_read::SharedReadMetrics;
 use lore_server::util::shared_read::SharedReads;
 use lore_server::util::shared_read::WindowTooLong;
-use lore_telemetry::InstrumentProvider;
-use opentelemetry::metrics::Meter;
-use opentelemetry::metrics::MeterProvider;
-use opentelemetry_sdk::metrics::InMemoryMetricExporter;
-use opentelemetry_sdk::metrics::PeriodicReader;
-use opentelemetry_sdk::metrics::SdkMeterProvider;
-use opentelemetry_sdk::metrics::data::AggregatedMetrics;
-use opentelemetry_sdk::metrics::data::MetricData;
 use tokio::sync::watch;
+
+mod fixture;
+
+pub(crate) use fixture::*;
 
 const WINDOW: Duration = Duration::from_secs(1);
 
@@ -45,87 +41,6 @@ type Reads = SharedReads<u32, Arc<u32>, Failure>;
 
 /// The future of a test read.
 type ReadFuture = std::pin::Pin<Box<dyn Future<Output = Result<Arc<u32>, Failure>> + Send>>;
-
-/// An instrument provider whose instruments a test collects.
-struct Recorder {
-    provider: SdkMeterProvider,
-    exporter: InMemoryMetricExporter,
-}
-
-impl InstrumentProvider for Recorder {
-    fn namespace(&self) -> &'static str {
-        "test"
-    }
-
-    fn meter(&self) -> Meter {
-        self.provider.meter("shared_read_test")
-    }
-}
-
-impl Recorder {
-    fn new() -> Self {
-        let exporter = InMemoryMetricExporter::default();
-        let provider = SdkMeterProvider::builder()
-            .with_reader(PeriodicReader::builder(exporter.clone()).build())
-            .build();
-        Self { provider, exporter }
-    }
-
-    /// The value of each data point of the counter `name`, by its `served` label.
-    fn counter_by_served(&self, name: &str) -> Vec<(String, u64)> {
-        let mut points = self.collect(name, |data| match data {
-            AggregatedMetrics::U64(MetricData::Sum(sum)) => sum
-                .data_points()
-                .map(|point| {
-                    let served = point
-                        .attributes()
-                        .find(|attribute| attribute.key.as_str() == "served")
-                        .map_or_else(String::new, |attribute| attribute.value.to_string());
-                    (served, point.value())
-                })
-                .collect::<Vec<_>>(),
-            other => panic!("{name} is not a u64 sum: {other:?}"),
-        });
-        points.sort();
-        points
-    }
-
-    /// The value of the unlabelled counter `name`.
-    fn counter(&self, name: &str) -> u64 {
-        self.collect(name, |data| match data {
-            AggregatedMetrics::U64(MetricData::Sum(sum)) => {
-                sum.data_points().map(|point| point.value()).sum()
-            }
-            other => panic!("{name} is not a u64 sum: {other:?}"),
-        })
-    }
-
-    /// The number of values the f64 histogram `name` recorded.
-    fn histogram_count(&self, name: &str) -> u64 {
-        self.collect(name, |data| match data {
-            AggregatedMetrics::F64(MetricData::Histogram(histogram)) => {
-                histogram.data_points().map(|point| point.count()).sum()
-            }
-            other => panic!("{name} is not an f64 histogram: {other:?}"),
-        })
-    }
-
-    fn collect<T>(&self, name: &str, read: impl FnOnce(&AggregatedMetrics) -> T) -> T {
-        self.provider.force_flush().expect("flush metrics");
-        let snapshots = self
-            .exporter
-            .get_finished_metrics()
-            .expect("exported metrics");
-        let metric = snapshots
-            .last()
-            .expect("a metrics snapshot")
-            .scope_metrics()
-            .flat_map(|scope| scope.metrics())
-            .find(|metric| metric.name() == name)
-            .unwrap_or_else(|| panic!("no {name} metric was exported"));
-        read(metric.data())
-    }
-}
 
 /// Registries whose instruments go nowhere.
 fn reads(window: Duration) -> Arc<Reads> {
@@ -474,7 +389,7 @@ async fn the_metrics_count_reads_and_callers_by_how_they_were_served() {
 
     assert_eq!(recorder.counter("test.read.started"), 2);
     assert_eq!(
-        recorder.counter_by_served("test.read.callers"),
+        recorder.counter_by("test.read.callers", "served"),
         [
             ("joined_running".to_string(), 1),
             ("kept_error".to_string(), 2),

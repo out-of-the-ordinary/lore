@@ -7,32 +7,34 @@
 //! own records and to its State: an attach's node published by it, a held name answered with no
 //! publish and its holder live at some `seq` of its interval, a reattach's one move, a detach's
 //! unlink, a discard's frees as it counts them, a served mark's target admitting a served change at
-//! some `seq` of its interval, a done answer leaving on its target what its op noted, once its own
-//! last write there applied or, with none, at some `seq` of its interval, a move's or a rename's
-//! its one `Move` or `Rename` as called; a call left part way, dropped or failed, no more than its
-//! done answer makes, a move's or a rename's one `Move` or `Rename` as called, a detach's one
-//! unlink, of its target; each refusal's condition holding at some `seq` of its interval, whether a
-//! record or a read outside every section decided it, and a refusal its section's record alone
-//! decides, an in-place change declined or a delete's level refused, made with that record among
-//! the call's own; whatever it answered, each node it passed over as taken gone at some `seq` from
-//! where it found it, and each find it looked up held from where it began: a node found carrying
-//! the name at some `seq`, a miss where no one node carried it throughout, either node of a
-//! replacing reattach counting (C7); each walk of a directory's children it made held to the
-//! directory from its head read, C6 among its rules, no node yielded twice unless it said it may
-//! repeat; and each read by a listing's `ChainMark` held to the marked listing it names, from the
-//! listing's head read: a node a search found carrying the name, a miss over the nodes that joined
-//! since, and, under the gate, over a count moved past the mark's while its head stood, a stale
-//! search, a reattach and a change found by the count, a reattach not found and a chain found
-//! unchanged, under the gate, by it as the read began, a read by the mark of the call's own marked
-//! listing so within its own interval, by the prepends the call counted by then; each name read held to its one name record, a comparison
-//! by it, and a path read to its walk up its parents and the names it read; and each has-children
-//! read held to its directory from its listing's head read: a child found carrying the flags a
-//! node of the directory at some `seq` since, carrying them then or later, none found a violation
-//! where a child carried them there throughout, unless a move within the directory repositioned it
-//! since; and each dirty-paths collection held to what it named, one hop at a time from its root,
-//! each dirty link it named to the paths the revision of the pin it read holds below it, and to its
-//! root from its head read: no node left out that stood in place, named and dirty below dirty
-//! directories throughout, nor a path below such a dirty link.
+//! some `seq` of its interval, a served claim's answer by how its own level found its directory, of
+//! the claims of one directory with no clear between them one at most turning it, a done answer
+//! leaving on its target what its op noted, once its own last write there applied or, with none, at
+//! some `seq` of its interval, a move's or a rename's its one `Move` or `Rename` as called; a call
+//! left part way, dropped or failed, no more than its done answer makes, a move's or a rename's one
+//! `Move` or `Rename` as called, a detach's one unlink, of its target; each refusal's condition
+//! holding at some `seq` of its interval, whether a record or a read outside every section decided
+//! it, and a refusal its section's record alone decides, an in-place change declined or a delete's
+//! level refused, made with that record among the call's own; whatever it answered, each node it
+//! passed over as taken gone at some `seq` from where it found it, and each find it looked up held
+//! from where it began: a node found carrying the name at some `seq`, a miss where no one node
+//! carried it throughout, either node of a replacing reattach counting (the contract's Replacing);
+//! each walk of a directory's children it made held to the directory from its head read, the
+//! contract's Walks among its rules, no node yielded twice unless it said it may repeat; and each
+//! read by a listing's `ChainMark` held to the marked listing it names, from the listing's head
+//! read: a node a search found carrying the name, a miss over the nodes that joined since, and,
+//! under the gate, over a count moved past the mark's while its head stood, a stale search, a
+//! reattach and a change found by the count, a reattach not found and a chain found unchanged,
+//! under the gate, by it as the read began, a read by the mark of the call's own marked listing so
+//! within its own interval, by the prepends the call counted by then; each name read held to its
+//! one name record, a comparison by it, and a path read to its walk up its parents and the names it
+//! read; and each has-children read held to its directory from its listing's head read: a child
+//! found carrying the flags a node of the directory at some `seq` since, carrying them then or
+//! later, none found a violation where a child carried them there throughout, unless a move within
+//! the directory repositioned it since; and each dirty-paths collection held to what it named, one
+//! hop at a time from its root, each dirty link it named to the paths the revision of the pin it
+//! read holds below it, and to its root from its head read: no node left out that stood in place,
+//! named and dirty below dirty directories throughout, nor a path below such a dirty link.
 
 use std::collections::BTreeMap;
 
@@ -142,6 +144,26 @@ pub(super) struct Answered {
     /// directory on its State whose head read the replay had met as it began, its mark judging
     /// its claims ([`ByMark`]).
     pub(super) marked: bool,
+    /// For a served claim, how its own level found its directory, where the level wrote it.
+    level_found: Option<Found>,
+}
+
+/// How a served claim's level found its directory, by the model's words before the level's `Word`
+/// of it applied.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Found {
+    Clean,
+    /// Dirty with a clear pending.
+    Pending,
+    /// Dirty with no clear pending, which the level leaves as it is.
+    Dirty,
+}
+
+impl Found {
+    /// Whether a level finding the directory so may answer that it turned the directory dirty.
+    fn turns(self) -> bool {
+        self != Self::Dirty
+    }
 }
 
 /// A child a dirty-paths collection named: below its call's head read `head`, by its index, the
@@ -459,7 +481,7 @@ pub(super) enum Claim {
     Inside { node: NodeID, to: NodeID },
     /// No node carried the hash `name` in `dir` at every read so far: seen once the nodes that
     /// carried it at the first read, kept in the claim's reach, each stopped carrying it, the node
-    /// a replacing reattach put there carrying on for the one it replaced (C7).
+    /// a replacing reattach put there carrying on for the one it replaced.
     Missed { dir: NodeID, name: u64 },
     /// What the call's walk, by its index, claims by `check`.
     Walked { walk: usize, check: WalkCheck },
@@ -479,7 +501,7 @@ pub(super) enum Claim {
     /// where it is read from or at no read.
     Unmoved { dir: NodeID, base: u32 },
     /// The directory's count at `base`, its listing's mark's count with the prepends its holder
-    /// counted: no other change linked a child into the chain since the mark (C5). As a count only
+    /// counted: no other change linked a child into the chain since the mark. As a count only
     /// grows, read so where it is read from or at no read. No sweep runs beside a reads' call,
     /// sweeps running between bursts, so the mark's reclaim count stands throughout.
     Unchanged { dir: NodeID, base: u32 },
@@ -609,8 +631,9 @@ pub(super) enum WalkCheck {
     /// It yielded every node in the directory that its caller kept throughout that span, but one a
     /// `Move` within the directory repositioned after its head read, whose `seq` it carries, where
     /// the walk may have repeated. Where no counted change of the directory followed its head read,
-    /// no node joined, left or moved, so this is C6: every node of the chain then, not `Discarded`,
-    /// its caller kept throughout, unless a record since marked it `Discarded` in place.
+    /// no node joined, left or moved, so this is the contract's Walks: every node of the chain
+    /// then, not `Discarded`, its caller kept throughout, unless a record since marked it
+    /// `Discarded` in place.
     Throughout(u64),
     /// Over a link, it yielded the children, as a set, that a load of the revision a pin the link
     /// held at some `seq` of its call names holds below the node the pin exposes, kept by its
@@ -732,6 +755,8 @@ impl Claim {
             Outcome::Done(Answer::None) if std::ptr::eq(call.kind, &catalogue::SERVED_MARK) => {
                 target.map(Self::Admits)
             }
+            Outcome::Done(Answer::Claimed(true)) => target.map(Self::Admits),
+            Outcome::Done(Answer::Claimed(false)) => target.map(Self::Dirty),
             Outcome::Done(Answer::Held(holder)) => {
                 target.zip(call.name).map(|(parent, name)| Self::Holds {
                     holder,
@@ -1262,6 +1287,13 @@ impl Replay<'_> {
                 }
             }
             Effect::Arm(Arm::NeedLoad) => answered.need_load = true,
+            Effect::Word { node, .. }
+                if std::ptr::eq(call.kind, &catalogue::SERVED_CLAIM)
+                    && call.target == Some(*node)
+                    && self.record.section == Section::ServedMark =>
+            {
+                self.claim_level(call, *node, answered);
+            }
             Effect::Refused { reason, .. } => answered.refused.push(*reason),
             Effect::Hop { .. } if resolves(call) => {
                 answered.hopped += 1;
@@ -1347,6 +1379,47 @@ impl Replay<'_> {
                     }
                 }
             },
+            _ => {}
+        }
+    }
+
+    /// A served claim's level writing its directory `dir`, before its `Word` applies: how it found
+    /// the directory; and, where the claim answered that it turned the directory dirty, the
+    /// directory taken by it, which no other claim answering so took since a `Word` last left the
+    /// directory clean or its slot was freed (`StateModel::claimed`).
+    fn claim_level(&mut self, call: &Call, dir: NodeID, answered: &mut Answered) {
+        let found =
+            self.state
+                .slot(dir)
+                .map(|slot| match (slot.record.is_dirty(), slot.clear_pending) {
+                    (false, _) => Found::Clean,
+                    (true, true) => Found::Pending,
+                    (true, false) => Found::Dirty,
+                });
+        answered.level_found = found;
+        if call.outcome != Outcome::Done(Answer::Claimed(true)) {
+            return;
+        }
+        match self.state.claimed.insert(dir, call.id) {
+            Some(other) if other != call.id => self.fail(format!(
+                "a call of '{}' answered it turned {dir} dirty, which another call of it, {other}, \
+                 answered turning dirty with no clear between",
+                call.kind.name
+            )),
+            _ => {}
+        }
+    }
+
+    /// Ends the claim on a directory a `Word` leaves clean or a free gives back
+    /// ([`Self::claim_level`]).
+    pub(super) fn unclaimed(&mut self) {
+        match &self.record.effect {
+            Effect::Word { node, record, .. } if !record.0.is_dirty() => {
+                self.state.claimed.remove(node);
+            }
+            Effect::Free { node, .. } => {
+                self.state.claimed.remove(node);
+            }
             _ => {}
         }
     }
@@ -2108,7 +2181,7 @@ fn repeated(walk: &Walk) -> Option<NodeID> {
 /// Whether no node `counts` carried the hash `name` in `dir` at every read so far, `reach` keeping
 /// the nodes carrying it since the first read, an empty reach being the first read: seen once each
 /// stopped carrying it, the node a replacing reattach put there carrying on for the one it
-/// replaced (C7).
+/// replaced.
 fn missed(
     state: &StateModel,
     (dir, name): (NodeID, u64),
@@ -2643,6 +2716,18 @@ fn answer_judged(
             "a call of '{name}' answered detached, its target {:?} not among its {} unlinks",
             call.target, answered.unlinked
         )),
+        Outcome::Done(Answer::Claimed(true)) if !answered.level_found.is_some_and(Found::turns) => {
+            Some(format!(
+                "a call of '{name}' answered it turned {:?} dirty, its own level finding it {:?}",
+                call.target, answered.level_found
+            ))
+        }
+        Outcome::Done(Answer::Claimed(false)) if answered.level_found == Some(Found::Clean) => {
+            Some(format!(
+                "a call of '{name}' answered it found {:?} dirty, its own level finding it clean",
+                call.target
+            ))
+        }
         Outcome::Done(Answer::None)
             if std::ptr::eq(call.kind, &catalogue::SERVED_MARK) && answered.seen & 1 == 0 =>
         {

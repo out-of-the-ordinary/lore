@@ -1,5 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
+mod keys_tests;
+
 use lore_base::types::Address;
 use lore_base::types::Context;
 use lore_base::types::Fragment;
@@ -920,4 +922,368 @@ async fn first_missing_remote_without_a_remote_fails_no_remote() {
         first.as_ref().is_err_and(|err| err.is_no_remote()),
         "got {first:?}"
     );
+}
+
+/// Content of `size` bytes that the chunker splits into many fragments.
+fn varied_content(size: u32) -> Vec<u8> {
+    (0..size)
+        .map(|index| (index.wrapping_mul(2_654_435_761) >> 13) as u8)
+        .collect()
+}
+
+/// Uploads `metadata`, stored at `metadata_hash` in `repository`, to a remote, stores what the
+/// remote received in a second store, and checks with `check_held` that it holds `content` whole.
+async fn upload_and_check_held(
+    repository: &std::sync::Arc<lore_revision::repository::RepositoryContext>,
+    metadata: &Metadata,
+    metadata_hash: Hash,
+    content: Address,
+) -> Result<(), lore_storage::StorageError> {
+    let peer = MemoryPeer::new();
+    let server = context_with_state(RemoteState::Offline).await;
+    upload_metadata_fragments::<branch::BranchMetadataError>(
+        repository,
+        std::sync::Arc::new(peer.session(repository.id)),
+        None,
+        metadata,
+        metadata_hash,
+    )
+    .await
+    .expect("the metadata is uploaded");
+
+    assert!(peer.addresses().len() > 2, "the content is a fragment list");
+    for address in peer.addresses() {
+        let (fragment, payload) = peer.held(&address).expect("the peer holds the fragment");
+        server
+            .immutable_store()
+            .put(server.id, address, fragment, payload, false)
+            .await
+            .expect("the server store takes the fragment");
+    }
+    lore_storage::defragment::check_held(
+        server.immutable_store_ref(),
+        server.id,
+        content,
+        lore_revision::immutable::read_options_from_repository(&server),
+        &mut lore_storage::defragment::HeldCheck::default(),
+    )
+    .await
+}
+
+/// Every fragment of a binary value larger than one fragment is uploaded with the metadata naming
+/// it, so a store holding what the remote received holds the value whole, as the server checks it
+/// before it takes the metadata.
+#[tokio::test]
+async fn a_binary_value_larger_than_a_fragment_is_uploaded_whole() {
+    let repository = context_with_state(RemoteState::Offline).await;
+    under_globals(globals(), || async {
+        let value = lore_revision::immutable::write(
+            repository.clone(),
+            Context::default(),
+            bytes::Bytes::from(varied_content(4 << 20)),
+            lore_revision::immutable::write_options_from_repository(repository.clone()),
+        )
+        .await
+        .expect("the value is stored");
+        let mut metadata = Metadata::new();
+        metadata
+            .set_address("payload", value)
+            .expect("sets the value");
+        let metadata_hash = metadata
+            .serialize(repository.clone())
+            .await
+            .expect("the metadata is stored");
+
+        upload_and_check_held(&repository, &metadata, metadata_hash, value)
+            .await
+            .expect("the server holds the value whole");
+    })
+    .await;
+}
+
+/// Metadata serialized to more than one fragment is uploaded whole.
+#[tokio::test]
+async fn metadata_larger_than_a_fragment_is_uploaded_whole() {
+    let repository = context_with_state(RemoteState::Offline).await;
+    under_globals(globals(), || async {
+        let text: String = varied_content(512 << 10)
+            .into_iter()
+            .map(|byte| char::from(b'a' + byte % 26))
+            .collect();
+        let mut metadata = Metadata::new();
+        metadata.set_string("text", &text).expect("sets the value");
+        let metadata_hash = metadata
+            .serialize(repository.clone())
+            .await
+            .expect("the metadata is stored");
+
+        upload_and_check_held(
+            &repository,
+            &metadata,
+            metadata_hash,
+            Address::zero_context_hash(metadata_hash),
+        )
+        .await
+        .expect("the server holds the metadata whole");
+    })
+    .await;
+}
+
+/// Metadata entries of `keys` keys and `values` values, with `formats` as their formats.
+fn entries_of(
+    keys: usize,
+    values: usize,
+    formats: &[MetadataType],
+) -> Result<MetadataEntries, lore_base::error::InvalidArguments> {
+    let strings = |count| {
+        lore_revision::interface::LoreArray::from_vec(
+            (0..count)
+                .map(|index: usize| lore_revision::interface::LoreString::from(index.to_string()))
+                .collect(),
+        )
+    };
+    MetadataEntries::new(
+        strings(keys),
+        strings(values),
+        lore_revision::interface::LoreArray::from_vec(formats.to_vec()),
+    )
+}
+
+/// Entries whose keys, values and formats differ in number are refused, whichever array is short.
+#[test]
+fn metadata_entries_of_different_lengths_are_refused() {
+    let string = MetadataType::String;
+    for (keys, values, formats) in [
+        (2, 1, vec![string; 2]),
+        (1, 2, vec![string; 2]),
+        (2, 2, vec![string; 1]),
+        (0, 1, vec![]),
+    ] {
+        assert!(
+            entries_of(keys, values, &formats).is_err(),
+            "{keys} keys, {values} values and {} formats",
+            formats.len()
+        );
+    }
+    assert!(entries_of(0, 0, &[]).is_ok_and(|entries| entries.is_empty()));
+}
+
+/// A binary entry is refused: no commit or merge reads the file it names.
+#[test]
+fn a_binary_metadata_entry_is_refused() {
+    assert!(entries_of(2, 2, &[MetadataType::String, MetadataType::Binary]).is_err());
+}
+
+/// An entry for the key a revision records its branch under is refused as `InvalidArguments`, in
+/// any format, and an entry for another key is not.
+#[test]
+fn a_branch_metadata_entry_is_refused() {
+    let branch = Context::from([1; 16]).to_string();
+    for (key, value, format, refused) in [
+        (BRANCH, "main", MetadataType::String, true),
+        (BRANCH, branch.as_str(), MetadataType::Context, true),
+        ("change-request", "main", MetadataType::String, false),
+    ] {
+        assert_eq!(
+            entry(key, value, format).is_err(),
+            refused,
+            "{key} as {format:?}"
+        );
+    }
+}
+
+/// One entry under `key`, holding `value` as `format`.
+fn entry(
+    key: &str,
+    value: &str,
+    format: MetadataType,
+) -> Result<MetadataEntries, lore_base::error::InvalidArguments> {
+    MetadataEntries::new(
+        lore_revision::interface::LoreArray::from_vec(vec![key.into()]),
+        lore_revision::interface::LoreArray::from_vec(vec![value.into()]),
+        lore_revision::interface::LoreArray::from_vec(vec![format]),
+    )
+}
+
+/// An entry whose value does not parse as its format is refused before anything is written, and
+/// one that parses is written as its format.
+#[test]
+fn a_metadata_entry_that_does_not_parse_is_refused() {
+    for format in [
+        MetadataType::Numeric,
+        MetadataType::Boolean,
+        MetadataType::Address,
+        MetadataType::Context,
+        MetadataType::Hash,
+    ] {
+        let entries = entry("key", "not a value", format);
+        assert!(entries.is_err(), "{format:?}: {entries:?}");
+    }
+
+    let mut metadata = Metadata::new();
+    entry("key", "42", MetadataType::Numeric)
+        .expect("a numeric value parses")
+        .write(&mut metadata)
+        .expect("the entry is written");
+    assert_eq!(metadata.get_u64("key").ok(), Some(42));
+}
+
+/// A Boolean entry parses as `lore revision metadata set` parses it: it refuses what that refuses
+/// and writes the value that writes.
+#[test]
+fn a_boolean_metadata_entry_parses_as_metadata_set_parses_it() {
+    for (value, expected) in [
+        ("true", Some(true)),
+        ("1", Some(true)),
+        ("Yes", Some(true)),
+        ("ON", Some(true)),
+        ("false", Some(false)),
+        ("0", Some(false)),
+        ("no", Some(false)),
+        ("Off", Some(false)),
+        ("maybe", None),
+        ("2", None),
+        ("", None),
+    ] {
+        let decoded = Metadata::decode_to_value(value, &MetadataType::Boolean)
+            .ok()
+            .map(|bytes| Metadata::to_bool(&bytes).expect("a Boolean value is one byte"));
+        assert_eq!(decoded, expected, "decoding {value:?}");
+
+        let mut metadata = Metadata::new();
+        let written = entry("key", value, MetadataType::Boolean)
+            .ok()
+            .map(|entries| {
+                entries.write(&mut metadata).expect("the entry is written");
+                metadata.get_bool("key").expect("the entry holds a Boolean")
+            });
+        assert_eq!(written, expected, "writing {value:?}");
+    }
+}
+
+/// A value of each type, with its key, as a metadata buffer stores it.
+fn one_value_of_each_type() -> [(&'static str, Vec<u8>, MetadataType); 7] {
+    let address = Address {
+        hash: Hash::from([3; 32]),
+        context: Context::from([4; 16]),
+    };
+    [
+        (
+            "address",
+            zerocopy::IntoBytes::as_bytes(&address).to_vec(),
+            MetadataType::Address,
+        ),
+        ("flag", vec![1], MetadataType::Boolean),
+        ("context", vec![5; 16], MetadataType::Context),
+        ("hash", vec![6; 32], MetadataType::Hash),
+        ("count", 25u64.to_le_bytes().to_vec(), MetadataType::Numeric),
+        ("text", b"25".to_vec(), MetadataType::String),
+        ("blob", vec![0xde, 0xad], MetadataType::Binary),
+    ]
+}
+
+/// Metadata holding each of `values`.
+fn metadata_holding(values: &[(&str, Vec<u8>, MetadataType)]) -> Metadata {
+    let mut metadata = Metadata::new();
+    for (key, value, value_type) in values {
+        metadata.set_typed(key, value, *value_type).unwrap();
+    }
+    metadata
+}
+
+/// Metadata holds a key whatever the type of its value, a type this build doesn't know included,
+/// and no key it doesn't store.
+#[test]
+fn holds_key_answers_for_a_value_of_any_type() {
+    let values = one_value_of_each_type();
+    let metadata = metadata_holding(&values);
+
+    for (key, _, value_type) in &values {
+        assert!(
+            metadata.holds_key(key),
+            "{key} holds a {value_type:?} value"
+        );
+    }
+    assert!(!metadata.holds_key("absent"));
+    assert!(!Metadata::new().holds_key("text"));
+
+    let entries = [("first", "a"), ("key", "value")];
+    let mut unknown = metadata_of(&entries);
+    plant_unknown_tag(&mut unknown, &entries, 1);
+    assert!(unknown.holds_key("key"), "a type this build doesn't know");
+    assert!(unknown.holds_key("first"));
+    assert!(!unknown.holds_key("absent"));
+}
+
+/// Metadata holds a value where the stored type and bytes both equal the value's, for each type:
+/// text `25` is not the number 25, a value of another type with the same bytes is not the value,
+/// and neither is another value of the same type, or the value under another key.
+#[test]
+fn holds_value_matches_the_type_and_the_value() {
+    let values = one_value_of_each_type();
+    let metadata = metadata_holding(&values);
+
+    for (key, value, value_type) in &values {
+        assert!(
+            metadata.holds_value(key, value, *value_type),
+            "{key} holds its {value_type:?} value"
+        );
+        if *value_type != MetadataType::Boolean {
+            let mut other = value.clone();
+            other[0] ^= 0x80;
+            assert!(
+                !metadata.holds_value(key, &other, *value_type),
+                "{key} holds another {value_type:?} value"
+            );
+        }
+        if *value_type != MetadataType::Binary {
+            assert!(
+                !metadata.holds_value(key, value, MetadataType::Binary),
+                "{key} holds its bytes as a binary value"
+            );
+        }
+        assert!(!metadata.holds_value("absent", value, *value_type));
+    }
+    assert!(!metadata.holds_value("text", &25u64.to_le_bytes(), MetadataType::Numeric));
+    assert!(!metadata.holds_value("count", b"25", MetadataType::String));
+    assert!(!metadata.holds_value("count", &25u64.to_le_bytes(), MetadataType::Binary));
+}
+
+/// A Boolean value is true where its stored byte is not zero: any two true values are equal, and
+/// a false value equals only a false one.
+#[test]
+fn holds_value_reads_any_non_zero_boolean_byte_as_true() {
+    let metadata = metadata_holding(&[
+        ("two", vec![2], MetadataType::Boolean),
+        ("off", vec![0], MetadataType::Boolean),
+    ]);
+
+    for truth in [[1u8], [2], [0xff]] {
+        assert!(
+            metadata.holds_value("two", &truth, MetadataType::Boolean),
+            "{truth:?}"
+        );
+        assert!(
+            !metadata.holds_value("off", &truth, MetadataType::Boolean),
+            "{truth:?}"
+        );
+    }
+    assert!(metadata.holds_value("off", &[0], MetadataType::Boolean));
+    assert!(!metadata.holds_value("two", &[0], MetadataType::Boolean));
+    assert!(!metadata.holds_value("two", &[2], MetadataType::Numeric));
+}
+
+/// A key stored under a type this build doesn't know holds no value, whatever the value's bytes.
+#[test]
+fn holds_value_refuses_a_type_this_build_does_not_know() {
+    let entries = [("key", "value")];
+    let mut metadata = metadata_of(&entries);
+    plant_unknown_tag(&mut metadata, &entries, 0);
+
+    for value_type in [MetadataType::String, MetadataType::Binary] {
+        assert!(
+            !metadata.holds_value("key", b"value", value_type),
+            "{value_type:?}"
+        );
+    }
 }

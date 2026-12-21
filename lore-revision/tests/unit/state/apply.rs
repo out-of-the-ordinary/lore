@@ -15,13 +15,18 @@ use lore_revision::filter::FilterMode;
 use lore_revision::lore::RepositoryId;
 use lore_revision::node::*;
 use lore_revision::repository::RepositoryContext;
+use lore_revision::revision::DiffItem;
 use lore_revision::revision::DiffResult;
+use lore_revision::revision::LinkSettlement;
+use lore_revision::revision::MergesAcross;
 use lore_revision::revision::diff3_collect;
+use lore_revision::revision::diff3_with_source_cap;
 use lore_revision::state::LinkPin;
 use lore_revision::state::State;
 use lore_revision::state::apply_tree_changes;
 use lore_revision::state::diff_collect;
 use lore_revision::state::no_link_traversal;
+use lore_revision::util::collect_stream::collect_stream_with_summary;
 use lore_storage::hash::hash_string;
 
 use crate::case_folding::case_folding;
@@ -3156,6 +3161,112 @@ async fn the_same_case_only_rename_of_a_link_conflicts_where_the_pins_differ() {
     .await;
 }
 
+/// The same case-only rename of a link on both sides, each leaving it at one pin but mounting
+/// another node of it than the other, conflicts in a diff that is shown, whether or not the pin
+/// moved, and is left to the link merge in any other. Where only the source remounts, the shown
+/// diff reports its remount, and where only the target does, nothing.
+#[tokio::test]
+async fn the_same_rename_of_a_link_mounting_other_nodes_of_one_pin_conflicts_when_shown() {
+    run(|repository| async move {
+        let (id, linked) = linked_repository(&repository).await;
+        let base_pin = linked_revision(&linked, "base.txt").await;
+        let pin = linked_revision(&linked, "x.txt").await;
+        let state = State::new();
+        add(
+            &state,
+            repository.clone(),
+            ROOT_NODE,
+            link_to(id, base_pin),
+            "Mount",
+        )
+        .await;
+        let base = commit(&repository, &state, Hash::default(), branch_id()).await;
+        let mount = async |pin: Hash, name: Option<&str>| {
+            let child = match name {
+                Some(name) => node_at(&linked, &*revision_state(&linked, pin).await, name).await,
+                None => ROOT_NODE,
+            };
+            let address = Address {
+                hash: pin,
+                context: Context::from(id),
+            };
+            (LinkPin::Whole { address, child }, child)
+        };
+        let l_txt = mount(base_pin, Some("l.txt")).await;
+        let cases = [
+            (
+                "both re-pin",
+                [
+                    mount(pin, Some("l.txt")).await,
+                    mount(pin, Some("x.txt")).await,
+                ],
+                vec![("conflict", None)],
+            ),
+            (
+                "both keep the pin",
+                [l_txt, mount(base_pin, Some("base.txt")).await],
+                vec![("conflict", None)],
+            ),
+            (
+                "only the source remounts",
+                [l_txt, mount(base_pin, None).await],
+                vec![("change", Some(l_txt.1))],
+            ),
+            (
+                "only the target remounts",
+                [mount(base_pin, None).await, l_txt],
+                vec![],
+            ),
+        ];
+        for (case, sides_mounts, shown) in cases {
+            let mut sides = Vec::new();
+            for (pin, _) in sides_mounts {
+                let state = revision_state(&repository, base).await;
+                stage_renamed_and_pinned(&repository, &state, "mount", pin).await;
+                sides.push(commit(&repository, &state, base, branch_id()).await);
+            }
+            for (settlement, expected) in [
+                (LinkSettlement::Display, shown.clone()),
+                (LinkSettlement::Tree, vec![]),
+            ] {
+                let (_, items) = collect_stream_with_summary(|tx| {
+                    diff3_with_source_cap(
+                        repository.clone(),
+                        base,
+                        sides[0],
+                        sides[1],
+                        None,
+                        false,
+                        None,
+                        None,
+                        None,
+                        MergesAcross::Unknown,
+                        settlement,
+                        tx,
+                    )
+                })
+                .await
+                .expect("diffing the revisions");
+                let mut at_mount = Vec::new();
+                for item in &items {
+                    match item {
+                        DiffItem::Conflict(pair) if pair.0.path().as_str() == "mount" => {
+                            at_mount.push(("conflict", None));
+                        }
+                        DiffItem::Change(change) if change.path().as_str() == "mount" => {
+                            let node = change.to.get_node().await.expect("the link's node");
+                            at_mount.push(("change", node.mount_source()));
+                        }
+                        _ => {}
+                    }
+                }
+                assert_eq!(at_mount, expected, "{case}, {settlement:?}");
+            }
+        }
+    })
+    .await;
+}
+
 /// The walk of `repository` from `from` to `to`.
 async fn walk(
     repository: &Arc<RepositoryContext>,
@@ -4206,6 +4317,41 @@ async fn a_decision_merges_with_another_change_and_gives_way_to_a_delete() {
                 );
             }
         }
+    })
+    .await;
+}
+
+/// A change below the link at `Mount`, in the tree of the repository it links, fails the apply
+/// as an internal error.
+#[tokio::test]
+async fn a_change_below_a_link_fails_the_apply() {
+    run(|repository| async move {
+        let mut diff = diff(
+            &repository,
+            &[Edit::Write("Other.txt", 2)],
+            &[Edit::Write("File.txt", 3)],
+        )
+        .await;
+        let linked = repository
+            .to_link_context(RepositoryId::from(MOUNT_REPOSITORY))
+            .await;
+        let change = diff
+            .changes
+            .iter_mut()
+            .find(|change| change.path().as_str() == "Other.txt")
+            .expect("the change to Other.txt");
+        change.from.mapping.repository = linked.clone();
+        change.to.mapping.repository = linked;
+
+        let applied = apply_tree_changes(
+            repository.clone(),
+            revision_state(&repository, diff.target).await,
+            &revision_state(&repository, diff.source).await,
+            &mut diff.changes,
+        )
+        .await;
+
+        assert!(applied.is_err_and(|err| err.is_internal()));
     })
     .await;
 }

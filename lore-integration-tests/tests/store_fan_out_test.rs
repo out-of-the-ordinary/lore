@@ -201,11 +201,7 @@ mod tests {
         // All 100k addresses must be findable.
         for address in &addresses {
             let result = store
-                .find(
-                    partition,
-                    *address,
-                    lore_storage::local::immutable_store::Lookup::Read,
-                )
+                .find(partition, *address)
                 .await
                 .expect("find returned an error");
             assert_eq!(
@@ -413,11 +409,7 @@ mod tests {
         );
         for address in [written, untouched] {
             let result = store
-                .find(
-                    partition,
-                    address,
-                    lore_storage::local::immutable_store::Lookup::Read,
-                )
+                .find(partition, address)
                 .await
                 .expect("find returned an error");
             assert_eq!(
@@ -638,7 +630,7 @@ mod tests {
             .unwrap();
 
         // evict_oldest with generous capacity: no actual eviction, but the bucket-iteration path runs at every level.
-        let (_evicted, _) = store.evict_oldest(1_000_000_000, None).await;
+        let _eviction = store.evict_oldest(1_000_000_000, None).await;
 
         let mut at = None;
         for _ in 0..=lore_storage::local::immutable_store::GROUP_COUNT {
@@ -1137,14 +1129,7 @@ mod tests {
         assert_eq!(marker_level, 32, "Marker level mismatches in-memory level");
 
         for address in &addresses {
-            let result = store
-                .find(
-                    partition,
-                    *address,
-                    lore_storage::local::immutable_store::Lookup::Read,
-                )
-                .await
-                .unwrap();
+            let result = store.find(partition, *address).await.unwrap();
             assert_eq!(
                 result.matching,
                 lore_storage::StoreMatch::MatchFull,
@@ -2091,13 +2076,7 @@ mod tests {
         let reader = lore_base::lore_spawn!(async move {
             for _ in 0..40 {
                 for address in &reader_addresses {
-                    let _ = reader_store
-                        .find(
-                            partition,
-                            *address,
-                            lore_storage::local::immutable_store::Lookup::Read,
-                        )
-                        .await;
+                    let _ = reader_store.find(partition, *address).await;
                 }
             }
         });
@@ -2124,11 +2103,7 @@ mod tests {
         let mut missing = 0usize;
         for address in &addresses {
             let result = store
-                .find(
-                    partition,
-                    *address,
-                    lore_storage::local::immutable_store::Lookup::Read,
-                )
+                .find(partition, *address)
                 .await
                 .expect("find returned an error");
             if result.matching != lore_storage::StoreMatch::MatchFull {
@@ -2215,11 +2190,7 @@ mod tests {
         .await
         .expect("Failed to reopen immutable store");
         let result = store
-            .find(
-                partition,
-                address,
-                lore_storage::local::immutable_store::Lookup::Read,
-            )
+            .find(partition, address)
             .await
             .expect("find returned an error");
         assert_eq!(

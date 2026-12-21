@@ -39,6 +39,8 @@ use crate::quic::client_monitor::default_quic_client_monitor_interval_secs;
 use crate::quic::initial_cwnd::DEFAULT_PEER_INITIAL_CWND_BYTES;
 use crate::quic::initial_cwnd::InitialCwndBytes;
 use crate::quic::initial_cwnd::default_peer_initial_cwnd_bytes;
+use crate::quic::stream_handler::DEFAULT_AUTHORIZED_STREAM_HELD;
+use crate::quic::stream_handler::DEFAULT_UNAUTHORIZED_STREAM_HELD;
 use crate::store::replica_factory::ReplicaFactorySettings;
 use crate::tls::CertificateSettings;
 use crate::topology::TopologySettings;
@@ -190,6 +192,7 @@ impl Settings {
         let settings: Settings = settings.try_deserialize()?;
         validate_trace_config(&settings)?;
         validate_feature_config(&settings)?;
+        validate_server_config(&settings.server)?;
         validate_auth_config(&settings)?;
 
         // Logger isn't configured yet.
@@ -398,6 +401,17 @@ fn validate_trace_config(settings: &Settings) -> Result<(), config::ConfigError>
     Ok(())
 }
 
+/// Checks the bounds of the `[server]` settings that their types cannot express.
+#[lore_macro::test_pub]
+fn validate_server_config(server: &ServerSettings) -> Result<(), config::ConfigError> {
+    if server.storage_usage_report_interval_seconds == 0 {
+        return Err(config::ConfigError::Message(
+            "server.storage_usage_report_interval_seconds must be at least 1".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 /// Checks the bounds of the `[feature]` settings that their types cannot express.
 #[lore_macro::test_pub]
 fn validate_feature_config(settings: &Settings) -> Result<(), config::ConfigError> {
@@ -461,7 +475,7 @@ fn trace_config_error_to_config(err: TraceConfigError) -> config::ConfigError {
 #[derive(Clone, Debug, Deserialize)]
 //#[serde(deny_unknown_fields)]
 pub struct AuthSettings {
-    /// Optional JWK override. Verification is enabled by `[server.auth]`.
+    /// Optional JWK settings. Verification is enabled by `[server.auth]`.
     /// If this or its `endpoint` is absent, the JWKS endpoint is
     /// resolved through OIDC discovery against `jwt_issuer`.
     pub jwk: Option<JWKServiceSettings>,
@@ -745,6 +759,38 @@ pub struct QuicSettings {
     /// logs it as slow. Unset, no response is logged. The log is rate limited; the response metrics
     /// record every response either way.
     pub slow_send_threshold_ms: Option<u64>,
+    /// Bytes a stream may hold that are not yet framed into messages while its connection is not
+    /// authorized. The server closes the connection of a stream over it. At least one whole
+    /// message. Read for the public endpoint only.
+    #[serde(default = "default_unauthorized_stream_held_bytes_limit")]
+    pub unauthorized_stream_held_bytes_limit: u64,
+    /// As `unauthorized_stream_held_bytes_limit`, once the connection is authorized.
+    #[serde(default = "default_authorized_stream_held_bytes_limit")]
+    pub authorized_stream_held_bytes_limit: u64,
+    /// Chunks a stream may hold that are not yet framed into messages while its connection is not
+    /// authorized. The server closes the connection of a stream over it. At least one whole
+    /// message in chunks of 1024 bytes. Read for the public endpoint only.
+    #[serde(default = "default_unauthorized_stream_held_chunks_limit")]
+    pub unauthorized_stream_held_chunks_limit: u64,
+    /// As `unauthorized_stream_held_chunks_limit`, once the connection is authorized.
+    #[serde(default = "default_authorized_stream_held_chunks_limit")]
+    pub authorized_stream_held_chunks_limit: u64,
+}
+
+fn default_unauthorized_stream_held_bytes_limit() -> u64 {
+    DEFAULT_UNAUTHORIZED_STREAM_HELD.bytes
+}
+
+fn default_authorized_stream_held_bytes_limit() -> u64 {
+    DEFAULT_AUTHORIZED_STREAM_HELD.bytes
+}
+
+fn default_unauthorized_stream_held_chunks_limit() -> u64 {
+    DEFAULT_UNAUTHORIZED_STREAM_HELD.chunks
+}
+
+fn default_authorized_stream_held_chunks_limit() -> u64 {
+    DEFAULT_AUTHORIZED_STREAM_HELD.chunks
 }
 
 /// Only Lore servers connect to the internal endpoint, so its connections start with the window
@@ -817,6 +863,17 @@ pub struct ServerSettings {
     /// `user_url` name.
     #[serde(default)]
     pub auth_service_client: AuthServiceClientSettings,
+    /// Seconds between the reports an open usage window makes to the `StorageUsage` hooks. At
+    /// least 1: startup refuses 0.
+    #[serde(default = "default_storage_usage_report_interval_seconds")]
+    pub storage_usage_report_interval_seconds: u64,
+}
+
+impl ServerSettings {
+    /// How often an open usage window reports to the `StorageUsage` hooks.
+    pub fn storage_usage_report_interval(&self) -> Duration {
+        Duration::from_secs(self.storage_usage_report_interval_seconds)
+    }
 }
 
 /// The machine server's Unix sockets, one per container, each carrying the storage protocol and
@@ -1052,6 +1109,10 @@ pub struct UserAgentSettings {
     pub user_agent_patterns: Vec<String>,
     #[serde(default)]
     pub unknown_user_agent_sample_rate: f64,
+}
+
+fn default_storage_usage_report_interval_seconds() -> u64 {
+    crate::hooks::dispatch::DEFAULT_STORAGE_USAGE_REPORT_INTERVAL.as_secs()
 }
 
 fn default_connection_close_timeout() -> u16 {

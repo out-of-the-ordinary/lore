@@ -4,7 +4,7 @@
 //! mutable-store loads, on the thread answering, with listings already built and no swap-recorded
 //! times.
 //!
-//! `cargo test -p lore-revision --release --test unit -- --nocapture fs::fuse::counts::`
+//! `cargo test -p lore-revision --release --test unit_fuse -- --nocapture fs::fuse::counts::`
 
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
@@ -126,11 +126,11 @@ fn names(buf: &[u8]) -> (Vec<(Vec<u8>, u32)>, u64) {
 
 /// Allocations on this thread while `work` runs.
 async fn allocations<T>(work: impl std::future::Future<Output = T>) -> (T, u64) {
-    lore_base::allocator::set_allocation_counting(true);
+    let counting = lore_base::allocator::count_allocations();
     let before = lore_base::allocator::thread_allocation_count();
     let result = work.await;
     let after = lore_base::allocator::thread_allocation_count();
-    lore_base::allocator::set_allocation_counting(false);
+    drop(counting);
     (result, after - before)
 }
 

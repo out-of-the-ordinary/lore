@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
 use std::collections::HashSet;
+use std::pin::Pin;
+use std::pin::pin;
 use std::sync::Arc;
 use std::sync::OnceLock;
 use std::sync::atomic::AtomicU64;
@@ -10,6 +12,7 @@ use std::time::Instant;
 
 use crossbeam_queue::SegQueue;
 use futures::FutureExt;
+use lore_base::cancellation::no_cancel;
 use lore_base::lore_spawn;
 use lore_error_set::prelude::*;
 use serde::Serialize;
@@ -34,8 +37,9 @@ use crate::find;
 use crate::fs::filesystem_provider::FilesystemDiffIntent;
 use crate::fs::filesystem_provider::FilesystemDiffTree;
 use crate::fs::filesystem_provider::InstanceOperation;
-use crate::fs::filesystem_provider::InstanceOperationImpl;
-use crate::fs::filesystem_provider::with_operation_if;
+use crate::fs::filesystem_provider::InstanceReadOperation;
+use crate::fs::filesystem_provider::with_read_operation;
+use crate::immutable;
 use crate::interface::LoreFileAction;
 use crate::interface::LoreNodeType;
 use crate::interface::LoreString;
@@ -45,6 +49,7 @@ use crate::link::LinkedState;
 use crate::link::settle_linked_staged_state;
 use crate::link::shares_mounted_node;
 use crate::link::sharing_mounts;
+use crate::lore::Address;
 use crate::lore::BranchId;
 use crate::lore::Hash;
 use crate::lore::RepositoryId;
@@ -59,6 +64,8 @@ use crate::node::NodeID;
 use crate::node::NodeIDExt;
 use crate::node::ROOT_NODE;
 use crate::path::emit_path_ignore;
+use crate::runtime::CancellationCheck;
+use crate::runtime::check_cancelled;
 use crate::state;
 use crate::state::Clear;
 use crate::state::HeldNode;
@@ -497,7 +504,7 @@ async fn file_size_from_node_change_id(change: &NodeChange) -> Result<u64, Statu
 /// as absent — deleted, or vanished under a concurrent `branch switch` between the
 /// walk and here — is size 0, matching a delete.
 async fn file_size_from_node_change_path(
-    operation: &InstanceOperationImpl,
+    operation: &InstanceReadOperation,
     _repository: &Arc<RepositoryContext>,
     change: &NodeChange,
 ) -> Result<u64, StatusError> {
@@ -544,7 +551,7 @@ pub(crate) struct ScanReport {
 /// reserved beside the change while it is reported.
 #[lore_macro::test_pub]
 async fn report_scan_changes(
-    operation: &InstanceOperationImpl,
+    operation: &InstanceReadOperation,
     repository: &Arc<RepositoryContext>,
     report: &ScanReport,
     changes: &mut state::ChangeStream<state::FilesystemDiffStats>,
@@ -594,7 +601,7 @@ async fn report_scan_changes(
 /// the walk itself.
 #[lore_macro::test_pub]
 async fn report_scan_change(
-    operation: &InstanceOperationImpl,
+    operation: &InstanceReadOperation,
     repository: &Arc<RepositoryContext>,
     summary: &StatusSummaryStats,
     change: &NodeChange,
@@ -616,7 +623,7 @@ async fn report_scan_change(
 /// from the path `current` holds it at ([`directory_move`]), or as it is where `current` holds it
 /// nowhere else. Boxed by its caller, which takes it only for such a change.
 async fn report_scan_directory_move(
-    operation: &InstanceOperationImpl,
+    operation: &InstanceReadOperation,
     repository: &Arc<RepositoryContext>,
     summary: &StatusSummaryStats,
     current: &Arc<State>,
@@ -706,7 +713,7 @@ async fn directory_move(
 /// What the check settles is written, not only reported: a flag it finds stale is cleared on the
 /// node.
 async fn dirty_change_is_modified(
-    operation: &InstanceOperationImpl,
+    operation: &InstanceReadOperation,
     repository: &Arc<RepositoryContext>,
     change: &NodeChange,
     summary: &StatusSummaryStats,
@@ -823,7 +830,7 @@ fn reported_by_state_diff(change: &NodeChange, show_scan: bool) -> bool {
 struct StagedDiff {
     summary: Arc<StatusSummaryStats>,
     show_scan: bool,
-    check_dirty: Option<Arc<InstanceOperationImpl>>,
+    check_dirty: Option<Arc<InstanceReadOperation>>,
     cleared_links: Arc<parking_lot::Mutex<Vec<LinkedState>>>,
     /// As [`ScanReport::moves_from`].
     moves_from: Option<Arc<State>>,
@@ -1419,8 +1426,10 @@ async fn count_at_path_root(
 /// Count `work`'s direct children, honoring the repository's local view filter,
 /// adding files/directories to the shared totals and pushing each directory (or
 /// resolved link target) back onto the shared stack for later counting. A link
-/// node is counted as a directory and descended into.
+/// node is counted as a directory and descended into. Fails with `Cancelled`, before it reads the
+/// directory, once the call is cancelled.
 async fn count_node_children(work: &CountWork, shared: &CountShared) -> Result<(), StatusError> {
+    check_cancelled()?;
     let mut children = state::StateNodeChildrenWithNameIterator::new(
         work.state.clone(),
         work.repository.clone(),
@@ -1633,6 +1642,7 @@ async fn on_first_parent_history(
         repository.clone(),
         branch,
         latest_state.revision(),
+        revision_number,
         false,
         None,
         |state, _metadata| {
@@ -1663,8 +1673,8 @@ async fn on_first_parent_history(
 /// `paths` is an antichain in lexicographic order, as [`RelativePath::dedup_to_supersets`]
 /// leaves it, or the repository root alone. The paths are scanned in parallel, at most
 /// [`MAX_CONCURRENT_TREE_TASKS`] at once, once the directory nodes their scans would race to
-/// create exist. No scan starts after the first failure, which is the one returned once the
-/// scans in flight have finished.
+/// create exist. No scan starts after the first failure, or once the call is cancelled, and the
+/// failure, `Cancelled` for a cancel, is the one returned once the scans in flight have finished.
 ///
 /// What the scans find stale is discarded, and the unstaged dirty moves they find removed are
 /// returned, once all of them have drained, since a discard clears marks other scans may still be
@@ -1674,7 +1684,7 @@ async fn on_first_parent_history(
 /// cold path: most scans find nothing stale. Answers whether a scan held a node to discard or
 /// return.
 pub(crate) async fn scan_paths(
-    operation: Arc<InstanceOperationImpl>,
+    operation: Arc<InstanceReadOperation>,
     repository: &Arc<RepositoryContext>,
     paths: &[Option<RelativePath>],
     state_current: &Arc<state::State>,
@@ -1696,6 +1706,10 @@ pub(crate) async fn scan_paths(
     let mut tasks = JoinSet::new();
     let mut failure = None;
     for target in targets {
+        if let Err(cancelled) = check_cancelled() {
+            failure = Some(cancelled.into());
+            break;
+        }
         lore_spawn!(
             tasks,
             scan_path(
@@ -1750,7 +1764,7 @@ struct ScanTarget {
 ///
 /// A resolution reads the tree and the working tree alone and has no failure of its own.
 async fn resolve_scan_targets(
-    operation: &Arc<InstanceOperationImpl>,
+    operation: &Arc<InstanceReadOperation>,
     repository: &Arc<RepositoryContext>,
     state: &Arc<state::State>,
     paths: &[Option<RelativePath>],
@@ -1823,7 +1837,7 @@ async fn resolve_scan_targets(
 /// Not an `async fn`, which would hold a second copy of its arguments.
 #[allow(clippy::manual_async_fn)]
 fn resolve_scan_target(
-    operation: Arc<InstanceOperationImpl>,
+    operation: Arc<InstanceReadOperation>,
     repository: Arc<RepositoryContext>,
     state: Arc<state::State>,
     path: RelativePath,
@@ -1958,7 +1972,7 @@ async fn create_shared_untracked_ancestors(
 /// Not an `async fn`, which would hold a second copy of its arguments.
 #[allow(clippy::manual_async_fn, clippy::too_many_arguments)]
 fn scan_path(
-    operation: Arc<InstanceOperationImpl>,
+    operation: Arc<InstanceReadOperation>,
     repository: Arc<RepositoryContext>,
     state_current: Arc<state::State>,
     state_staged: Arc<state::State>,
@@ -2090,103 +2104,117 @@ async fn report_tree_diffs(
         .iter()
         .all(|path| path.as_ref().is_none_or(RelativePath::is_empty))
         .then(|| state_current.clone());
-    with_operation_if(
-        repository.file_system(),
-        plan.reads_working_tree(),
-        async |operation| {
-            let mut cleared_links = vec![];
-            if plan.compare_staged {
-                // The diff marks a link whose row is unresolved, so the rows are read first.
-                let levels = if state_staged.link_merge_hash().is_zero() {
-                    None
-                } else {
-                    Some(
-                        branch::merge::merged_link_levels(
-                            repository,
-                            state_staged.clone(),
-                            branch,
-                            paths,
-                        )
-                        .await
-                        .forward::<StatusError>("reading the merge's merged links")?,
-                    )
-                };
-                let merge = levels.as_ref().map(|levels| {
-                    Arc::new(MergeNotes {
-                        rows: levels
-                            .iter()
-                            .flat_map(|level| &level.unresolved)
-                            .map(|row| row.link_path.to_lowercase())
-                            .collect(),
-                        ..MergeNotes::default()
-                    })
-                });
-                let diff = StagedDiff {
-                    summary: summary.clone(),
-                    show_scan: plan.scan,
-                    check_dirty: operation.clone().filter(|_| plan.checks_dirty()),
-                    cleared_links: Arc::default(),
-                    moves_from: moves_from.clone(),
-                    merge,
-                };
-                let cleared = diff.cleared_links.clone();
-                report_staged_diffs(
-                    repository,
-                    paths,
-                    state_current,
-                    state_staged,
-                    layers,
-                    diff.clone(),
-                )
-                .await?;
-                // Boxed, as only a merge of links reaches it.
-                if let Some(levels) = levels {
-                    Box::pin(report_merged_link_conflicts(repository, levels, &diff)).await?;
-                }
-                cleared_links = std::mem::take(&mut *cleared.lock());
-            }
-
-            let Some(operation) = operation.filter(|_| plan.scan) else {
-                return Ok(cleared_links);
-            };
-            let outside_layers;
-            let paths = if operation.holds_state() && !layers.is_empty() {
-                outside_layers = paths_outside_layer_mounts(paths, layers);
-                outside_layers.as_slice()
+    let work = async |operation: Option<Arc<InstanceReadOperation>>| {
+        let mut cleared_links = vec![];
+        if plan.compare_staged {
+            // The diff marks a link whose row is unresolved, so the rows are read first.
+            let levels = if state_staged.link_merge_hash().is_zero() {
+                None
             } else {
-                paths
+                Some(
+                    branch::merge::merged_link_levels(
+                        repository,
+                        state_staged.clone(),
+                        branch,
+                        paths,
+                    )
+                    .await
+                    .forward::<StatusError>("reading the merge's merged links")?,
+                )
             };
-            lore_debug!(
-                "Calculating deltas against filesystem for {} paths",
-                paths.len()
-            );
-            let report = ScanReport {
+            let merge = levels.as_ref().map(|levels| {
+                Arc::new(MergeNotes {
+                    rows: levels
+                        .iter()
+                        .flat_map(|level| &level.unresolved)
+                        .map(|row| row.link_path.to_lowercase())
+                        .collect(),
+                    ..MergeNotes::default()
+                })
+            });
+            let diff = StagedDiff {
                 summary: summary.clone(),
-                whole_deleted_directories: !plan.scan_asked,
-                moves_from,
+                show_scan: plan.scan,
+                check_dirty: operation.clone().filter(|_| plan.checks_dirty()),
+                cleared_links: Arc::default(),
+                moves_from: moves_from.clone(),
+                merge,
             };
-            scan_paths(
-                operation,
+            let cleared = diff.cleared_links.clone();
+            report_staged_diffs(
                 repository,
                 paths,
                 state_current,
                 state_staged,
-                layer_mounts,
-                Some(&report),
+                layers,
+                diff.clone(),
             )
             .await?;
-            Ok(cleared_links)
-        },
-    )
+            // Boxed, as only a merge of links reaches it.
+            if let Some(levels) = levels {
+                Box::pin(report_merged_link_conflicts(repository, levels, &diff)).await?;
+            }
+            cleared_links = std::mem::take(&mut *cleared.lock());
+        }
+
+        let Some(operation) = operation.filter(|_| plan.scan) else {
+            return Ok(cleared_links);
+        };
+        let outside_layers;
+        let paths = if operation.holds_state() && !layers.is_empty() {
+            outside_layers = paths_outside_layer_mounts(paths, layers);
+            outside_layers.as_slice()
+        } else {
+            paths
+        };
+        lore_debug!(
+            "Calculating deltas against filesystem for {} paths",
+            paths.len()
+        );
+        let report = ScanReport {
+            summary: summary.clone(),
+            whole_deleted_directories: !plan.scan_asked,
+            moves_from,
+        };
+        scan_paths(
+            operation,
+            repository,
+            paths,
+            state_current,
+            state_staged,
+            layer_mounts,
+            Some(&report),
+        )
+        .await?;
+        Ok(cleared_links)
+    };
+    if !plan.reads_working_tree() {
+        return work(None).await;
+    }
+    with_read_operation(repository.file_system(), async |operation| {
+        work(Some(operation)).await
+    })
     .await
 }
 
+/// Reports the status of the instance, and with a scan, a check of dirty marks or a reset, stores
+/// the staged tree they leave.
+///
+/// Until it stores anything, a cancel stops it at a check: before a reset drops the staged anchor,
+/// and in the reads, the comparisons and the scans that follow. What it marks it holds in memory
+/// until then, so a stop stores none of it: the staged anchor, the layers' staged pins and the
+/// links' staged states stay as they were, but for a staged anchor a reset dropped, which leaves
+/// nothing staged or marked in the instance. The scans write true modified-time records as they
+/// find files holding the current revision's content. Once they end it takes no cancel: it settles
+/// the links whose marks a check cleared and stores the staged tree and each layer's, which bounds
+/// the stretch by the links settled, the blocks of the staged trees it changed and the layers.
 pub(crate) async fn status(
     repository: Arc<RepositoryContext>,
     paths: Option<Vec<RelativePath>>,
     options: StatusOptions,
 ) -> Result<(), StatusError> {
     if options.reset {
+        check_cancelled()?;
         crate::instance::delete_staged_anchor(&repository)
             .await
             .forward::<StatusError>("dropping staged anchor for status reset")?;
@@ -2256,7 +2284,13 @@ pub(crate) async fn status(
         authorized: remote_authorized,
         unauthenticated: remote_unauthenticated,
         ..
-    } = branch::resolve_remote_latest(&repository, branch.id).await;
+    } = if execution_context().globals().local() {
+        branch::RemoteLatest::default()
+    } else {
+        branch::resolve_remote_latest(&repository, branch.id)
+            .await
+            .map_err(StatusError::Cancelled)?
+    };
 
     let remote_state = if let Some(remote_latest) = remote_latest {
         state::State::deserialize(repository.clone(), remote_latest)
@@ -2272,69 +2306,13 @@ pub(crate) async fn status(
         .map_or_default(|parent| parent.revision);
 
     let revision_merged_parent_branch = if options.sync_point {
-        if branch_point.is_zero() {
-            Hash::default()
-        } else {
-            let mut search_point = state_current.revision();
-
-            // Repeatedly search for a revision that's the result of a merge and then
-            // check if the merged revision was coming from the parent branch.
-            loop {
-                let Ok(signature) = find::find_revision(
-                    repository.clone(),
-                    current_branch,
-                    search_point,
-                    false,
-                    None,
-                    |state, _metadata| {
-                        let is_branch_point = state.revision() == branch_point;
-                        let is_merge = !state.parent_other().is_zero();
-
-                        if is_merge || is_branch_point {
-                            find::FindMatchResult::Match
-                        } else {
-                            find::FindMatchResult::Continue
-                        }
-                    },
-                )
-                .await
-                else {
-                    break Hash::default();
-                };
-
-                if signature == branch_point {
-                    lore_debug!(
-                        "Found branch point {} as last merged in from parent branch",
-                        signature
-                    );
-                    break signature;
-                }
-
-                let branch_state = state::State::deserialize(repository.clone(), signature)
-                    .await
-                    .forward::<StatusError>("deserializing branch state")?;
-                let parent_state =
-                    state::State::deserialize(repository.clone(), branch_state.parent_other())
-                        .await
-                        .forward::<StatusError>("deserializing parent state")?;
-                let parent_state_metadata =
-                    Metadata::deserialize(repository.clone(), parent_state.metadata_hash())
-                        .await
-                        .forward::<StatusError>("deserializing parent metadata")?;
-                let parent_state_branch = parent_state_metadata
-                    .get_branch()
-                    .forward::<StatusError>("reading parent branch from metadata")?;
-                if parent_state_branch == branch_parent {
-                    lore_debug!(
-                        "Found revision {} as last merged in from parent branch",
-                        parent_state.revision()
-                    );
-                    break parent_state.revision();
-                }
-
-                search_point = branch_state.parent_self();
-            }
-        }
+        last_merged_from_parent(
+            &repository,
+            state_current.revision(),
+            branch_point,
+            branch_parent,
+        )
+        .await?
     } else {
         Hash::default()
     };
@@ -2478,6 +2456,7 @@ pub(crate) async fn status(
     }
 
     if options.revision_only {
+        check_cancelled()?;
         return Ok(());
     }
 
@@ -2495,6 +2474,8 @@ pub(crate) async fn status(
         current_branch,
     )
     .await?;
+    check_cancelled()?;
+    let _stored_to_its_end = no_cancel();
 
     // Emit the aggregate dirty-node summary for reconciling status runs. For
     // a scan these are the changes detected against the filesystem; for
@@ -2626,4 +2607,262 @@ pub fn status_boxed(
     options: StatusOptions,
 ) -> crate::BoxFuture<'static, Result<(), StatusError>> {
     Box::pin(status(repository, paths, options))
+}
+
+/// The revision of the parent branch last merged into the line from `start` back through first
+/// parents: the other parent of the newest merge on the line whose other parent's metadata names
+/// `parent_branch`, or `branch_point` where the walk reaches it first. Zero, for none found, where
+/// `branch_point` or `start` is zero, which walks nothing, where the line ends or a revision of the
+/// line cannot be read before a merge answers, and where the search is cancelled before a merge
+/// answers. A failed read of a merged-in revision or its metadata fails the search where no newer
+/// merge answers it.
+///
+/// The line is read with one [`find::LinePager`], so the pages it requests ahead run on past each
+/// merge, while the merged-in revisions are read, as [`merged_from_parent_on_line`] describes.
+///
+/// Not an `async fn`, which would hold a second copy of its arguments.
+#[lore_macro::test_pub]
+#[allow(clippy::manual_async_fn)]
+fn last_merged_from_parent(
+    repository: &Arc<RepositoryContext>,
+    start: Hash,
+    branch_point: Hash,
+    parent_branch: BranchId,
+) -> impl Future<Output = Result<Hash, StatusError>> + '_ {
+    async move {
+        if branch_point.is_zero() || start.is_zero() {
+            return Ok(Hash::default());
+        }
+        let mut pager: find::LinePager =
+            find::LinePager::new(repository.clone(), find::lines_ahead());
+        let found =
+            merged_from_parent_on_line(repository, &mut pager, start, branch_point, parent_branch)
+                .await;
+        pager.finish().await;
+        found
+    }
+}
+
+/// The walk of [`last_merged_from_parent`] from `start`, each revision of the line read with
+/// `pager`, while the revisions merged in at the merges it passed are read. A read starts as soon
+/// as the walk passes a merge where none is in flight; the merges passed while one is form the
+/// next batch, read once it completes, and the walk waits for it where [`MERGED_BATCH_LIMIT`] are
+/// gathered. The batches are checked in line order, and the walk stops once one answers, or where
+/// it reaches the branch point, the line ends or a revision of the line cannot be read, after
+/// which the merges gathered are read. A step of the walk and a read in flight each run to their
+/// end. A cancel the walk sees stops it and starts no read, and the search answers what the read
+/// in flight answers, or zero where it answers nothing; a read that sees a cancel before it reads
+/// answers zero.
+///
+/// Not an `async fn`, which would hold a second copy of its arguments.
+#[allow(clippy::manual_async_fn)]
+fn merged_from_parent_on_line<'a>(
+    repository: &'a Arc<RepositoryContext>,
+    pager: &'a mut find::LinePager,
+    start: Hash,
+    branch_point: Hash,
+    parent_branch: BranchId,
+) -> impl Future<Output = Result<Hash, StatusError>> + 'a {
+    async move {
+        let cancellation = CancellationCheck::current();
+        let mut gathering = MergedBatch::default();
+        let mut idle = MergedBatch::default();
+        let mut in_flight = None;
+        let mut revision = start;
+        let mut below = u64::MAX;
+        let mut end = Hash::default();
+        loop {
+            if in_flight.is_none() {
+                in_flight = read_gathered(
+                    &mut gathering,
+                    &mut idle,
+                    repository,
+                    parent_branch,
+                    &cancellation,
+                );
+            }
+            if revision.is_zero() || gathering.merged.len() >= MERGED_BATCH_LIMIT {
+                let Some(read) = in_flight.take() else {
+                    break;
+                };
+                let (batch, read) = read.await;
+                idle = batch;
+                if let Some(answer) = read.transpose() {
+                    return answer;
+                }
+                continue;
+            }
+            if cancellation.check().is_err() {
+                if let Some(read) = in_flight
+                    && let Some(answer) = read.await.1.transpose()
+                {
+                    return answer;
+                }
+                return Ok(Hash::default());
+            }
+            let walker = &mut *pager;
+            let mut step = pin!(async move {
+                walker.advance(below, 0).await;
+                walker.read_state(revision, 0).await
+            });
+            let stepped = loop {
+                let Some(read) = in_flight.as_mut() else {
+                    break step.as_mut().await;
+                };
+                tokio::select! {
+                    biased;
+                    (batch, read) = read => {
+                        idle = batch;
+                        if let Some(answer) = read.transpose() {
+                            let _ = step.as_mut().await;
+                            return answer;
+                        }
+                        in_flight = read_gathered(
+                            &mut gathering,
+                            &mut idle,
+                            repository,
+                            parent_branch,
+                            &cancellation,
+                        );
+                    }
+                    stepped = step.as_mut() => break stepped,
+                }
+            };
+            let Ok(state) = stepped else {
+                revision = Hash::default();
+                continue;
+            };
+            if revision == branch_point {
+                end = revision;
+                revision = Hash::default();
+                continue;
+            }
+            if !state.parent_other().is_zero() {
+                gathering.merged.push(state.parent_other());
+            }
+            below = state.revision_number();
+            revision = state.parent_self();
+        }
+        if end == branch_point {
+            lore_debug!("Found branch point {end} as last merged in from parent branch");
+        }
+        Ok(end)
+    }
+}
+
+/// The read of the merges `gathering` holds, where it holds any, as [`MergedBatch::read`] reads
+/// them: `gathering` takes the buffers of `idle`, and the read answers with its batch emptied, for
+/// `idle` to take. A read runs once for each batch and waits on the remote, a cold path beside the
+/// walk of [`merged_from_parent_on_line`], so its future is boxed.
+fn read_gathered<'a>(
+    gathering: &mut MergedBatch,
+    idle: &mut MergedBatch,
+    repository: &'a Arc<RepositoryContext>,
+    parent_branch: BranchId,
+    cancellation: &'a CancellationCheck,
+) -> Option<Pin<Box<impl Future<Output = MergedRead> + Send + use<'a>>>> {
+    if gathering.merged.is_empty() {
+        return None;
+    }
+    let mut batch = std::mem::replace(gathering, std::mem::take(idle));
+    Some(Box::pin(async move {
+        let read = batch.read(repository, parent_branch, cancellation).await;
+        batch.merged.clear();
+        batch.metadata.clear();
+        (batch, read)
+    }))
+}
+
+/// What the read of a [`MergedBatch`] answers, as [`read_gathered`] reads it: the batch emptied,
+/// and what [`MergedBatch::read`] answers.
+type MergedRead = (MergedBatch, Result<Option<Hash>, StatusError>);
+
+/// The most merged-in revisions a [`MergedBatch`] reads at once.
+#[lore_macro::test_pub]
+const MERGED_BATCH_LIMIT: usize = 64;
+
+/// The other parents of merges a walk of [`last_merged_from_parent`] has passed, newest first,
+/// read together. A batch of one is read as a single state and metadata read. A batch of more
+/// caches the states of its revisions with one [`immutable::cache`], and the metadata they name
+/// as [`cache_batch`] caches it; an offline or local-only call caches neither.
+#[derive(Default)]
+struct MergedBatch {
+    merged: Vec<Hash>,
+    /// The metadata hashes of the states of `merged` read, in `merged` order.
+    metadata: Vec<Hash>,
+}
+
+impl MergedBatch {
+    /// Reads the revisions gathered, and answers the newest whose metadata names `parent_branch`,
+    /// as reading them one at a time in line order would: a read that fails fails the batch only
+    /// where no newer revision answers. Answers zero, which ends the search, where `cancellation`
+    /// reports the call cancelled before the states or the metadata are read.
+    ///
+    /// Not an `async fn`, which would hold a second copy of its arguments.
+    #[allow(clippy::manual_async_fn)]
+    fn read<'a>(
+        &'a mut self,
+        repository: &'a Arc<RepositoryContext>,
+        parent_branch: BranchId,
+        cancellation: &'a CancellationCheck,
+    ) -> impl Future<Output = Result<Option<Hash>, StatusError>> + Send + 'a {
+        async move {
+            if cancellation.check().is_err() {
+                return Ok(Some(Hash::default()));
+            }
+            if self.merged.len() > 1 && !execution_context().globals().offline_or_local() {
+                let addresses = self
+                    .merged
+                    .iter()
+                    .map(|merged| Address::zero_context_hash(*merged))
+                    .collect();
+                let _ = immutable::cache(repository.clone(), addresses, false).await;
+            }
+            let mut failed = None;
+            for merged in &self.merged {
+                match State::deserialize(repository.clone(), *merged).await {
+                    Ok(state) => self.metadata.push(state.metadata_hash()),
+                    Err(err) => {
+                        failed = Some(err);
+                        break;
+                    }
+                }
+            }
+            if cancellation.check().is_err() {
+                return Ok(Some(Hash::default()));
+            }
+            cache_batch(repository, &self.metadata).await;
+            for (merged, metadata) in self.merged.iter().zip(&self.metadata) {
+                let metadata = Metadata::deserialize(repository.clone(), *metadata)
+                    .await
+                    .forward::<StatusError>("deserializing parent metadata")?;
+                if metadata
+                    .get_branch()
+                    .forward::<StatusError>("reading parent branch from metadata")?
+                    == parent_branch
+                {
+                    lore_debug!("Found revision {merged} as last merged in from parent branch");
+                    return Ok(Some(*merged));
+                }
+            }
+            if let Some(err) = failed {
+                return Err(err).forward::<StatusError>("deserializing parent state");
+            }
+            Ok(None)
+        }
+    }
+}
+
+/// Caches the metadata blobs `hashes` name, where there are more than one, with one
+/// [`immutable::cache`], which also caches the fragments of a fragmented blob, and whose gets in
+/// flight the connection's cache get permits bound. A failed cache leaves each blob to be read on
+/// its own. An offline or local-only call caches nothing.
+async fn cache_batch(repository: &Arc<RepositoryContext>, hashes: &[Hash]) {
+    if hashes.len() > 1 && !execution_context().globals().offline_or_local() {
+        let addresses = hashes
+            .iter()
+            .map(|hash| Address::zero_context_hash(*hash))
+            .collect();
+        let _ = immutable::cache(repository.clone(), addresses, true).await;
+    }
 }

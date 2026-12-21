@@ -9,6 +9,8 @@
 //! - a zero-length file → zero-hash short-circuit; the file is opened but never read.
 //! - otherwise: `write_from_file` produces a single top-level address which lands in
 //!   `PUT_ITEM_COMPLETE`.
+//! - a cancel before the next fragment of a file larger than one → `CANCELLED`; the fragments
+//!   stored stay, and neither a list naming them nor an address is stored.
 //!
 //! When `item.remote_write != 0` and the handle has a remote configured, the per-item
 //! storage session is passed through to `write_from_file` so the local write and the remote
@@ -28,6 +30,7 @@ use lore_storage::StorageError;
 use lore_storage::options::WriteOptions;
 use lore_storage::write::write_from_file;
 
+use crate::call::armed;
 use crate::call_delegation::dispatch_call;
 use crate::interface::LoreEventCallback;
 use crate::interface::LoreGlobalArgs;
@@ -36,6 +39,7 @@ use crate::storage::call::storage_call;
 use crate::storage::handle::LoreStore;
 use crate::storage::invalid_item;
 use crate::storage::store::StoreInternal;
+use crate::storage::unstarted_item;
 
 /// One `put_file` item — read the file at `path` and store it at
 /// `(partition, context)`.
@@ -163,7 +167,7 @@ async fn put_file_local(
     let handle = args.handle;
     let per_call = crate::storage::store::PerCallFlags::from_globals(&globals);
     let stats = globals.stats();
-    storage_call(
+    armed(storage_call(
         globals,
         callback,
         handle,
@@ -177,17 +181,23 @@ async fn put_file_local(
             let effective = store.effective_flags(per_call)?;
             let mut reuse = crate::storage::store::SessionReuse::default();
 
-            crate::storage::fan_out_items!(items, "put_file", stats = stats, |item| {
-                let session = reuse.session_for(
-                    &store,
-                    item.partition,
-                    item.remote_write != 0 && !effective.no_remote,
-                );
-                let store = store.clone();
-                async move { put_file_item(store, &item, session).await }
-            })
+            crate::storage::fan_out_items!(
+                items,
+                "put_file",
+                stats = stats,
+                |item| {
+                    let session = reuse.session_for(
+                        &store,
+                        item.partition,
+                        item.remote_write != 0 && !effective.no_remote,
+                    );
+                    let store = store.clone();
+                    async move { put_file_item(store, &item, session).await }
+                },
+                unstarted = |item| PutItemOutcome::emit(item.id, Err(unstarted_item())),
+            )
         },
-    )
+    ))
     .await
 }
 

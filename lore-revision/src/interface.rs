@@ -1081,22 +1081,19 @@ fn execution_initialize() {
 
         let _ = install_crypto_provider();
         lore_base::env::find_context_environment_with(|context| {
-            context
-                .downcast_ref::<ExecutionContext>()?
-                .environment
-                .as_ref()
+            ExecutionContext::of(context)?.environment.as_ref()
         });
         lore_base::cancellation::find_context_cancellation_with(|context| {
-            context.downcast_ref::<ExecutionContext>()?.cancellation()
+            match context.downcast_ref::<ExecutionContext>() {
+                Some(execution) => execution.cancellation(),
+                None => Some(&context.downcast_ref::<WorkContext>()?.cancellation),
+            }
         });
         lore_base::runtime::find_context_call_tasks_with(|context| {
-            context
-                .downcast_ref::<ExecutionContext>()?
-                .dispatcher
-                .tasks()
+            ExecutionContext::of(context)?.dispatcher.tasks()
         });
         lore_base::runtime::detach_context_with(|context| {
-            let execution = context.downcast_ref::<ExecutionContext>()?;
+            let execution = ExecutionContext::of(context)?;
             execution.dispatcher.tasks()?;
             Some(execution.detached())
         });
@@ -1141,8 +1138,12 @@ pub struct ExecutionContext {
     /// or shutdown cancels it. `None` for a call nothing can cancel, such as a client command that
     /// is not armed.
     cancellation: Option<crate::runtime::Cancellation>,
-    /// The linked repositories that refused this call's caller, which the rest of the call skips.
-    denied_repositories: parking_lot::Mutex<std::collections::HashSet<crate::lore::RepositoryId>>,
+    /// The remote's answers to the branch queries of this call, while a [`KeptRemoteBranches`] lives.
+    remote_branches: arc_swap::ArcSwapOption<crate::branch::RemoteBranches>,
+    /// Whether each linked repository this call read granted the caller access, so the rest of the
+    /// call neither skips a readable one nor asks a refusing one again.
+    repository_access:
+        parking_lot::Mutex<std::collections::HashMap<crate::lore::RepositoryId, bool>>,
     /// The context of the work this call starts that may outlive it. See [`Self::detached`].
     detached: OnceLock<Arc<Self>>,
 }
@@ -1204,6 +1205,15 @@ impl ExecutionContext {
         Self {
             environment: Some(environment),
             ..self
+        }
+    }
+
+    /// The context of the call a `LORE_CONTEXT` value serves: the value itself, or the call of a
+    /// [`WorkContext`].
+    pub(crate) fn of(context: &(dyn Any + Send + Sync)) -> Option<&Self> {
+        match context.downcast_ref::<Self>() {
+            Some(execution) => Some(execution),
+            None => context.downcast_ref::<WorkContext>()?.call.as_deref(),
         }
     }
 
@@ -1340,12 +1350,67 @@ impl ExecutionContext {
             .get_or_init(crate::branch::push::PushBudget::default)
     }
 
-    pub(crate) fn deny_repository(&self, id: crate::lore::RepositoryId) {
-        self.denied_repositories.lock().insert(id);
+    /// Keeps the remote's answers to this call's branch queries until the returned guard drops.
+    pub(crate) fn keep_remote_branches(self: &Arc<Self>) -> KeptRemoteBranches {
+        self.remote_branches.store(Some(Arc::default()));
+        KeptRemoteBranches(self.clone())
     }
 
-    pub(crate) fn repository_denied(&self, id: crate::lore::RepositoryId) -> bool {
-        self.denied_repositories.lock().contains(&id)
+    /// The remote's answers to this call's branch queries, where the call keeps them.
+    pub(crate) fn remote_branches(&self) -> Option<Arc<crate::branch::RemoteBranches>> {
+        self.remote_branches.load_full()
+    }
+
+    pub(crate) fn record_repository_access(&self, id: crate::lore::RepositoryId, granted: bool) {
+        self.repository_access.lock().insert(id, granted);
+    }
+
+    pub(crate) fn repository_access(&self, id: crate::lore::RepositoryId) -> Option<bool> {
+        self.repository_access.lock().get(&id).copied()
+    }
+}
+
+/// The context of work a call starts that also stops on a cancellation of its own: in every other
+/// respect the call's context. The work's cancellation is a child of the call's, or one that
+/// nothing else cancels where nothing can cancel the call. A task spawned under it is one of the
+/// call's tasks, which the call waits for, and sends its events to the call, while its checks and
+/// its waits for cancellation read the work's cancellation, which a `no_cancel` guard of the call
+/// does not hold back. Outside a call it carries the work's cancellation alone.
+#[lore_macro::test_pub]
+pub(crate) struct WorkContext {
+    call: Option<Arc<ExecutionContext>>,
+    cancellation: crate::runtime::Cancellation,
+}
+
+impl WorkContext {
+    /// A context for work of the current call, whose cancellation is a child of the call's, or one
+    /// that nothing else cancels where nothing can cancel the call.
+    #[lore_macro::test_pub]
+    pub(crate) fn of_current() -> Arc<Self> {
+        Arc::new(Self {
+            call: crate::runtime::try_execution_context(),
+            cancellation: crate::runtime::current_cancellation()
+                .map_or_else(crate::runtime::Cancellation::new, |call| call.child()),
+        })
+    }
+
+    /// The context of the call the work is for, `None` outside a call.
+    pub(crate) fn call(&self) -> Option<&Arc<ExecutionContext>> {
+        self.call.as_ref()
+    }
+
+    /// The work's cancellation.
+    pub(crate) fn cancellation(&self) -> &crate::runtime::Cancellation {
+        &self.cancellation
+    }
+}
+
+/// Drops the remote's answers [`ExecutionContext::keep_remote_branches`] kept.
+pub(crate) struct KeptRemoteBranches(Arc<ExecutionContext>);
+
+impl Drop for KeptRemoteBranches {
+    fn drop(&mut self) {
+        self.0.remote_branches.store(None);
     }
 }
 
@@ -1363,7 +1428,8 @@ impl Default for ExecutionContext {
             fragment_stats: OnceLock::new(),
             push_stats: OnceLock::new(),
             push_budget: OnceLock::new(),
-            denied_repositories: Default::default(),
+            remote_branches: Default::default(),
+            repository_access: Default::default(),
             environment: None,
             cancellation: None,
             detached: OnceLock::new(),

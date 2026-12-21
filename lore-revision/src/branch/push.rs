@@ -55,6 +55,7 @@ use crate::lore::RepositoryId;
 use crate::lore::execution_context;
 use crate::lore_debug;
 use crate::lore_error;
+use crate::lore_trace;
 use crate::repository;
 use crate::repository::MountKind;
 use crate::repository::RepositoryContext;
@@ -732,23 +733,15 @@ async fn check_pins_on_remote(
     for revisions in linked.chunk_by(|left, right| left.0 == right.0) {
         let repository_id = revisions[0].0;
         let link_repository = repository.to_link_context(repository_id).await;
-        let session = immutable::pooled_session(
+        let queried = query_revisions_on_remote(
             &link_repository,
-            execution_context().globals().correlation_id.as_str(),
+            revisions.iter().map(|&(_, signature)| signature),
+            max_query_batch,
         )
         .await
         .forward_with::<PushError, _>(|| {
-            format!("opening a storage session on linked repository {repository_id}")
+            format!("querying linked repository {repository_id} for the revisions linked")
         })?;
-        let addresses = revisions
-            .iter()
-            .map(|&(_, signature)| Address::zero_context_hash(signature))
-            .collect();
-        let queried = push_query(session, addresses, max_query_batch, &PushStats::new(false))
-            .await
-            .forward_with::<PushError, _>(|| {
-                format!("querying linked repository {repository_id} for the revisions linked")
-            })?;
         if let Some(missing) = absent_linked_revision(&queried) {
             return Err(PushError::from(RevisionNotFound {
                 revision: format!("{repository_id}@{missing}"),
@@ -756,6 +749,33 @@ async fn check_pins_on_remote(
         }
     }
     Ok(())
+}
+
+/// The remote's answer for which of `revisions` the repository of `repository` holds, asked
+/// through the storage sessions of that context in queries of `max_query_batch`.
+pub(crate) async fn query_revisions_on_remote(
+    repository: &Arc<RepositoryContext>,
+    revisions: impl IntoIterator<Item = Hash>,
+    max_query_batch: Option<usize>,
+) -> Result<PushQueryResult, PushError> {
+    let repository_id = repository.id;
+    let session = immutable::pooled_session(
+        repository,
+        execution_context().globals().correlation_id.as_str(),
+    )
+    .await
+    .forward_with::<PushError, _>(|| {
+        format!("opening a storage session on repository {repository_id}")
+    })?;
+    let addresses = revisions
+        .into_iter()
+        .map(Address::zero_context_hash)
+        .collect();
+    push_query(session, addresses, max_query_batch, &PushStats::new(false))
+        .await
+        .forward_with::<PushError, _>(|| {
+            format!("querying repository {repository_id} for revisions")
+        })
 }
 
 /// A linked revision the remote's answer `queried` says it doesn't hold as one, at the address of a
@@ -2895,8 +2915,8 @@ fn advanced(context: impl Into<Arc<str>>) -> PushError {
 }
 
 /// [`BranchAdvanced`] where the peer's `response` to an offer carries no revision number, the
-/// peer's refusal of the offer: with `fast_forward_merge`, the merge onto its latest conflicts;
-/// without, its latest moved on.
+/// peer's refusal of the offer: with `fast_forward_merge`, the merge onto its latest conflicts or
+/// changes a linked repository; without, its latest moved on.
 #[lore_macro::test_pub]
 fn refused_answer(
     response: &BranchPushResponse,
@@ -2907,7 +2927,8 @@ fn refused_answer(
     }
     if fast_forward_merge {
         return Err(advanced(
-            "Fast-forward merge failed due to conflicts, sync and merge locally to resolve",
+            "Fast-forward merge failed due to conflicts or a change to a linked repository, sync \
+             and merge locally to resolve",
         ));
     }
     Err(advanced(format!(
@@ -3535,7 +3556,7 @@ async fn upload_revision_fragments(
         .await
         .forward::<PushError>("deserializing parent state")?;
 
-    lore_debug!(
+    lore_trace!(
         "Calculating new fragments from {} to {}",
         state_parent.revision(),
         state.revision()
