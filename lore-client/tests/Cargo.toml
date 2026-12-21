@@ -27,6 +27,7 @@ libc = { workspace = true }
 lore = { workspace = true }
 lore-base = { workspace = true, features = ["test-util"] }
 lore-client = { workspace = true, features = ["test-util"] }
+serde_json = { workspace = true }
 tokio = { workspace = true }
 
 [lints]

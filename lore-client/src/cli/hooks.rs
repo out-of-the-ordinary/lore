@@ -413,8 +413,7 @@ pub fn run_pre_commit(globals: &LoreGlobalArgs, input: PreCommitInput<'_>) -> Re
 
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or_default();
+        .map_or(0, |d| d.as_nanos());
     let payload_path = std::env::temp_dir().join(format!(
         "lore-pre-commit-{}-{nanos}.json",
         std::process::id()

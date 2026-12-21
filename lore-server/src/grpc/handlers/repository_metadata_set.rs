@@ -9,6 +9,7 @@ use lore_base::types::KeyType;
 use lore_proto::RepositoryMetadataSetRequest;
 use lore_proto::RepositoryMetadataSetResponse;
 use lore_revision::metadata::Metadata;
+use lore_revision::metadata::MetadataType;
 use lore_revision::repository;
 use lore_revision::repository::RepositoryContext;
 use lore_revision::state::no_link_traversal;

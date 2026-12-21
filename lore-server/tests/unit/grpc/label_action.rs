@@ -142,6 +142,7 @@ async fn copy_refused() {
             streaming::<storage_v1::CopyRequest>(),
             immutable,
             authorizer(),
+            &Arc::new(HookDispatcher::empty()),
             &TestInstrumentProvider,
         )
         .await,
@@ -157,6 +158,7 @@ async fn put_resolved_refused() {
             &authorizer(),
             mutable,
             immutable,
+            &Arc::new(HookDispatcher::empty()),
             &TestInstrumentProvider,
         )
         .await,
@@ -171,6 +173,7 @@ async fn put_is_permitted() {
         streaming::<storage_v1::PutRequest>(),
         &authorizer(),
         immutable,
+        &Arc::new(HookDispatcher::empty()),
         &TestInstrumentProvider,
     )
     .await

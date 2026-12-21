@@ -138,7 +138,7 @@ fn process_congestion_algorithm() -> Result<CongestionAlgorithm, ProtocolError> 
 }
 
 /// The congestion controller a value of `LORE_QUIC_CONGESTION_ALGORITHM` names, by the names the
-/// server's `congestion_algorithm` keys take: BBRv3 (the fork's client default) when the variable is
+/// server's `congestion_algorithm` keys take: `BBRv3` (the fork's client default) when the variable is
 /// unset or blank, and refused
 /// when it names neither algorithm.
 #[lore_macro::test_pub]
