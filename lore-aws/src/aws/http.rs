@@ -27,6 +27,7 @@ use tokio::time::Instant;
 use tokio_util::task::AbortOnDropHandle;
 use url::Url;
 
+use crate::aws::dns::CachingResolver;
 use crate::aws::error::TransportError;
 use crate::aws::retry::deadline_after;
 use crate::clients::HttpClientSettings;
@@ -295,6 +296,9 @@ impl HttpClient {
     /// more than that many requests are in flight at once. A request waits for a permit for at most
     /// the settings' `connection_acquire_timeout_millis`, and never past its operation's deadline.
     ///
+    /// The endpoint's name is looked up by a [`CachingResolver`], so the connections opened together
+    /// share one lookup, which waits for no other client's.
+    ///
     /// The requests in flight are counted whether or not the settings limit them, and the limit is
     /// reported beside them, so how close a client runs to its limit can be watched.
     pub fn new(settings: &HttpClientSettings) -> Result<Self, TransportError> {
@@ -341,6 +345,7 @@ impl HttpClient {
             .tcp_nodelay(settings.nodelay)
             .http1_only()
             .no_proxy()
+            .dns_resolver(Arc::new(CachingResolver::system()))
             .redirect(reqwest::redirect::Policy::none())
             .user_agent(HeaderValue::from_static(USER_AGENT))
             .build()
