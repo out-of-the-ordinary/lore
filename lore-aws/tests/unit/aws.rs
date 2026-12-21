@@ -8,6 +8,7 @@ mod client;
 mod creds;
 mod differential;
 mod dispatch;
+mod dns;
 pub(crate) mod dynamodb;
 mod error;
 mod http;

@@ -41,6 +41,7 @@ use crate::aws::sign::payload_hash;
 use crate::aws::sign::sign_request;
 
 pub mod creds;
+pub mod dns;
 pub mod dynamodb;
 pub mod error;
 pub mod http;
