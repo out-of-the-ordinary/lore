@@ -12307,6 +12307,36 @@ async fn put_is_refused_below_min_free_bytes() {
     assert!(store.clone().get(partition, address).await.is_ok());
 }
 
+/// Payloads written past `max_size` fire a compaction pass where `min_free_bytes` is set, and none
+/// where it is off, as in a client's store.
+#[tokio::test]
+async fn writes_fire_compaction_only_with_min_free_bytes() {
+    for (min_free_bytes, fires) in [(0, 0), (1, 1)] {
+        let dir = lore_base::test_util::TempDir::new("lore-storage-write-trigger-");
+        let store = LocalImmutableStore::new(
+            Some(dir.to_path_buf()),
+            ImmutableStoreSettings {
+                min_free_bytes,
+                ..client_settings()
+            },
+        )
+        .await
+        .expect("store opens");
+        store.set_gc_caps(1000, 0, false);
+        let partition = Partition::from([0x35; 16]);
+        let context = Context::from([0x36; 16]);
+        put_payload(&store, partition, context, &[7u8; 4096], false).await;
+
+        let counters = lore_storage::immutable_store::ImmutableStore::gc_counters(&*store)
+            .expect("a local store has counters");
+        assert_eq!(
+            counters.compaction_fires(),
+            fires,
+            "min_free_bytes {min_free_bytes}"
+        );
+    }
+}
+
 /// With `min_free_bytes` set, a store holding twice its `max_size` refuses further payloads once
 /// the size reading, taken at most once per second, has caught up.
 #[tokio::test]

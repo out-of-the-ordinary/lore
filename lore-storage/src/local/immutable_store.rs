@@ -3309,7 +3309,11 @@ impl LocalImmutableStore {
             .forward::<LocalImmutableStoreError>(
                 "Failed storing immutable data, packstore write failed",
             )?;
-        self.gc_counters.note_written(payload_size);
+        // Only a store that must stay within its volume compacts as it is written. Any other, a
+        // client's among them, leaves it to its loads and its periodic pass.
+        if self.settings.min_free_bytes > 0 {
+            self.gc_counters.note_written(payload_size);
+        }
         #[cfg(feature = "test-util")]
         crate::test_util::pause_point(crate::test_util::PausePoint::Written).await;
         self.store_entry(
