@@ -77,6 +77,11 @@ pub struct AwsImmutableStorePluginConfig {
     #[serde(default)]
     pub dynamodb_max_connections: Option<NonZeroUsize>,
 
+    /// The most payloads read from S3 at once, or no limit when unset. Reads past it wait, and one
+    /// S3 sheds is sent again in its turn. Uploads and metadata reads are not counted.
+    #[serde(default)]
+    pub s3_max_concurrent_reads: Option<NonZeroUsize>,
+
     /// S3 bucket name for storing fragment payloads.
     pub s3_bucket: String,
 
@@ -397,6 +402,7 @@ impl ImmutableStorePluginFactory for AwsImmutableStorePluginFactory {
             region: plugin_config.s3_region,
             slow_operation_threshold_millis: plugin_config.s3_slow_operation_threshold_millis,
             timeout_millis: plugin_config.timeout_millis,
+            max_concurrent_reads: plugin_config.s3_max_concurrent_reads,
         };
 
         let dynamodb_settings = DynamoDbImmutableStoreSettings {

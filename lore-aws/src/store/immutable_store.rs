@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::collections::HashSet;
 use std::fmt::Debug;
 use std::fmt::Formatter;
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::LazyLock;
 use std::sync::Once;
@@ -79,6 +80,7 @@ use crate::s3::S3Error;
 use crate::store::object_metadata::ObjectMetadataError;
 use crate::store::object_metadata::from_object_metadata;
 use crate::store::object_metadata::to_object_metadata;
+use crate::store::read_limit::ReadLimit;
 use crate::store::single_flight::Role;
 use crate::store::single_flight::SingleFlight;
 use crate::store::store_failure;
@@ -230,6 +232,11 @@ pub struct S3StoreSettings {
     pub slow_operation_threshold_millis: u64,
     #[serde(default = "default_aws_timeout_millis")]
     pub timeout_millis: u64,
+    /// The most payloads read at once, or no limit when unset. A read past it waits its turn, and
+    /// one the service sheds is sent again within its turn, so a service that caps the request rate
+    /// is asked for less the more it refuses.
+    #[serde(default)]
+    pub max_concurrent_reads: Option<NonZeroUsize>,
 }
 
 impl S3StoreSettings {
@@ -240,6 +247,7 @@ impl S3StoreSettings {
             region: None,
             slow_operation_threshold_millis: u64::MAX,
             timeout_millis: default_aws_timeout_millis(),
+            max_concurrent_reads: None,
         }
     }
 
@@ -761,6 +769,7 @@ pub struct AwsImmutableStore {
     /// content, in one of its valid representations, so one upload serves them all: each takes its
     /// result, a failure included, and still writes its own association.
     uploads: SingleFlight<Hash, Result<(), StoreError>>,
+    payload_reads: ReadLimit,
 }
 
 impl AwsImmutableStore {
@@ -816,6 +825,7 @@ impl AwsImmutableStore {
             association_reads: SingleFlight::default(),
             state_reads: SingleFlight::default(),
             uploads: SingleFlight::default(),
+            payload_reads: ReadLimit::new(settings.s3.max_concurrent_reads),
         }
     }
 
@@ -1905,7 +1915,10 @@ impl AwsImmutableStore {
     /// to consult, and nothing that can be stale with respect to what was read.
     #[lore_macro::test_pub]
     pub(crate) async fn load(&self, hash: Hash) -> Result<(Fragment, Bytes), StoreError> {
-        let s3_contents = self.get_s3_object_contents(hash).await?;
+        let s3_contents = self
+            .payload_reads
+            .run(|| self.get_s3_object_contents(hash))
+            .await?;
 
         let fragment = match s3_contents.fragment {
             Ok(fragment) => fragment,

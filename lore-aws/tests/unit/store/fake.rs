@@ -122,6 +122,8 @@ pub(crate) enum Fault {
     ObjectReadChunked,
     /// A `GetObject` the service refuses, which is a misconfiguration rather than congestion.
     ObjectReadDenied,
+    /// A `GetObject` the service sheds.
+    ObjectReadShed,
 }
 
 /// An in-memory stand-in for the bucket and the two tables.
@@ -500,6 +502,14 @@ pub(crate) fn wire(fake: &Fake) -> (MockS3Impl, MockDynamoDb) {
         // Read here rather than through `failing`, which would take the lock this closure holds.
         let truncated = storage.faults.contains(&Fault::ObjectReadTruncated);
         let chunked = storage.faults.contains(&Fault::ObjectReadChunked);
+        if storage.faults.contains(&Fault::ObjectReadShed)
+            || storage.faults_once.remove(&Fault::ObjectReadShed)
+        {
+            return Err(s3_error(
+                S3ErrorCode::SlowDown,
+                StatusCode::SERVICE_UNAVAILABLE,
+            ));
+        }
         if storage.faults.contains(&Fault::ObjectReadDenied) {
             return Err(s3_error(S3ErrorCode::AccessDenied, StatusCode::FORBIDDEN));
         }
@@ -847,14 +857,38 @@ pub(crate) async fn store_retrying_association_writes(
     store_from(fake, dynamodb_settings, false).await
 }
 
+/// A store that reads at most `reads` payloads at once.
+pub(crate) async fn store_limiting_reads(fake: &Fake, reads: usize) -> Arc<AwsImmutableStore> {
+    let mut dynamodb_settings = DynamoDbImmutableStoreSettings::new(
+        FRAGMENTS_TABLE_NAME.to_string(),
+        FRAGMENT_STATE_TABLE_NAME.to_string(),
+    );
+    dynamodb_settings.timeout_millis = 1;
+    let mut s3_settings = S3StoreSettings::new(BUCKET.to_string());
+    s3_settings.max_concurrent_reads = std::num::NonZeroUsize::new(reads);
+
+    store_from_settings(fake, s3_settings, dynamodb_settings, false).await
+}
+
 async fn store_from(
     fake: &Fake,
     dynamodb_settings: DynamoDbImmutableStoreSettings,
     force_write: bool,
 ) -> Arc<AwsImmutableStore> {
+    let s3_settings = S3StoreSettings::new(BUCKET.to_string());
+
+    store_from_settings(fake, s3_settings, dynamodb_settings, force_write).await
+}
+
+async fn store_from_settings(
+    fake: &Fake,
+    s3_settings: S3StoreSettings,
+    dynamodb_settings: DynamoDbImmutableStoreSettings,
+    force_write: bool,
+) -> Arc<AwsImmutableStore> {
     let (s3, dynamodb) = wire(fake);
     let settings = AwsImmutableStoreSettings {
-        s3: S3StoreSettings::new(BUCKET.to_string()),
+        s3: s3_settings,
         dynamodb: dynamodb_settings,
         force_write,
     };

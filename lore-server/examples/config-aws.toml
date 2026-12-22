@@ -28,6 +28,9 @@ mode = "aws"
 [plugins.aws.immutable_store]
 s3_bucket = "lore-fragments"
 # s3_endpoint_url = "http://localhost:4566"
+# Most payloads read from S3 at once, for a service that limits an account's request rate. Reads
+# past it wait. Unset: no limit
+# s3_max_concurrent_reads = 64
 # s3_region = "us-east-1"
 # Path-style addressing, for S3-compatible stores behind non-AWS hostnames such as MinIO
 # s3_force_path_style = false

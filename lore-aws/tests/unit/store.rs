@@ -6,6 +6,7 @@ mod immutable_store;
 mod lock_store;
 mod mutable_store;
 mod object_metadata;
+mod read_limit;
 mod single_flight;
 
 use std::pin::Pin;

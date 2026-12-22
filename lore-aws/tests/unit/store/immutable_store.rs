@@ -1501,6 +1501,38 @@ async fn a_body_that_stops_mid_payload_asks_the_caller_to_retry() {
     );
 }
 
+/// A store that limits its reads sends a shed one again itself, and one that does not reports it.
+#[tokio::test]
+async fn a_shed_payload_read_is_sent_again_only_under_a_read_limit() {
+    let fake = Fake::default();
+    let address = Address {
+        hash: random(),
+        context: random(),
+    };
+    let partition: Partition = random();
+    let (fragment, payload) = representation(FragmentFlags::PayloadCompressedZstd, 64, 256);
+    let unlimited = store(&fake).await;
+    unlimited
+        .clone()
+        .put(partition, address, fragment, Some(payload), false)
+        .await
+        .expect("the put should succeed");
+
+    fake.fail_once(Fault::ObjectReadShed);
+    let error = unlimited
+        .get(partition, address)
+        .await
+        .expect_err("the shed read is reported");
+    assert!(error.is_slow_down());
+
+    fake.fail_once(Fault::ObjectReadShed);
+    store_limiting_reads(&fake, 1)
+        .await
+        .get(partition, address)
+        .await
+        .expect("the shed read is sent again");
+}
+
 #[tokio::test]
 async fn a_throttled_state_read_asks_the_caller_to_retry() {
     let fake = Fake::default();

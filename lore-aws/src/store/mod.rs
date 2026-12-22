@@ -6,6 +6,10 @@ pub mod lock_store;
 pub mod mutable_store;
 pub mod object_metadata;
 #[cfg(not(feature = "test-util"))]
+mod read_limit;
+#[cfg(feature = "test-util")]
+pub mod read_limit;
+#[cfg(not(feature = "test-util"))]
 mod single_flight;
 #[cfg(feature = "test-util")]
 pub mod single_flight;

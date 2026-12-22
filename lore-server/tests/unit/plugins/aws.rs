@@ -338,6 +338,25 @@ fn immutable_config(
     toml::from_str(&text).expect("the config parses")
 }
 
+/// A limit on S3 reads is optional, and zero is refused, as it would stop every read.
+#[test]
+fn s3_max_concurrent_reads_is_read_and_refuses_zero() {
+    let with = |line: &str| {
+        toml::from_str::<AwsImmutableStorePluginConfig>(&format!(
+            "s3_bucket = \"b\"\ndynamodb_fragments_table = \"f\"\n\
+             dynamodb_fragment_state_table = \"s\"\n{line}"
+        ))
+        .map(|config| config.s3_max_concurrent_reads)
+    };
+
+    assert_eq!(with("").unwrap(), None);
+    assert_eq!(
+        with("s3_max_concurrent_reads = 64").unwrap(),
+        std::num::NonZeroUsize::new(64)
+    );
+    with("s3_max_concurrent_reads = 0").expect_err("zero is refused");
+}
+
 mod s3_http {
     use std::num::NonZeroUsize;
 

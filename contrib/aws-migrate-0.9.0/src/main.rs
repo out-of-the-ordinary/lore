@@ -336,6 +336,7 @@ fn build_store(s3: S3, dynamodb: DynamoDb, args: &Args) -> AwsImmutableStore {
         region: args.region.clone(),
         slow_operation_threshold_millis: slow_operation_threshold(args),
         timeout_millis: args.timeout_millis,
+        max_concurrent_reads: None,
     };
 
     let dynamodb_settings = DynamoDbImmutableStoreSettings {
