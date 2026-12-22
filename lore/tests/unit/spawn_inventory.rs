@@ -264,6 +264,7 @@ const INVENTORY: &[(&str, &str, &str, Form, usize, Owner)] = &[
     ("lore-revision/src/store/composite.rs", "obliterate", "lore_spawn!", Form::OutsideCall, 1, Library),
     ("lore-revision/src/store/composite.rs", "put", "lore_spawn!", Form::Direct, 1, Call),
     ("lore-revision/src/store/composite.rs", "query", "lore_spawn!", Form::OutsideCall, 1, Library),
+    ("lore-revision/src/store/composite.rs", "read_and_share", "lore_spawn!", Form::OutsideCall, 1, Library),
     ("lore-revision/src/store/composite.rs", "replicate_put", "lore_spawn!", Form::Direct, 1, Call),
     ("lore-revision/src/store/composite.rs", "spawn_replica", "lore_spawn!", Form::OutsideCall, 1, Library),
     ("lore-revision/src/store/composite.rs", "start_next", "lore_spawn!", Form::OutsideCall, 1, Library),
