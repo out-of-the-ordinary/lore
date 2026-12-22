@@ -1856,6 +1856,69 @@ async fn reads_awaiting_a_fetch_get_its_content_and_reads_during_the_local_write
         .await;
 }
 
+/// **A read its caller gives up on still answers the next caller and fills the local store.** A
+/// server's handler gives up on a read at its timeout and the client asks again; a read started
+/// over each time would never answer once the durable store takes longer than that timeout.
+#[tokio::test]
+async fn a_read_its_caller_gives_up_on_serves_the_next_caller_and_the_local_store() {
+    let execution = setup_test_execution();
+    LORE_CONTEXT
+        .scope(execution.clone(), async move {
+            let get_gate = Arc::new(tokio::sync::Semaphore::new(0));
+            let local_store = Arc::new(TestStore::failing());
+            let durable_store = Arc::new(TestStore {
+                get_gate: Some(get_gate.clone()),
+                ..TestStore::succeeding()
+            });
+            let composite_store = Arc::new(
+                CompositeStoreBuilder::default()
+                    .with_durable("test-durable".to_string(), durable_store.clone())
+                    .expect("durable should have worked")
+                    .with_local("test-local".to_string(), local_store.clone())
+                    .expect("local should have worked")
+                    .build()
+                    .expect("build should have worked"),
+            );
+            let count = |store: &Arc<TestStore<'static>>, verb: &str| {
+                store
+                    .invocations
+                    .read()
+                    .unwrap()
+                    .get(verb)
+                    .copied()
+                    .unwrap_or(0)
+            };
+            let repository: Partition = random::<RepositoryId>();
+            let (_, address, _) = generate_random();
+
+            for _ in 0..3 {
+                tokio::time::timeout(
+                    tokio::time::Duration::from_millis(50),
+                    composite_store.clone().get(repository, address),
+                )
+                .await
+                .expect_err("the durable store holds the read past the caller's timeout");
+            }
+            assert_eq!(
+                count(&durable_store, "get"),
+                1,
+                "a caller asking again joins the read in flight"
+            );
+
+            // Nobody waits for the read now, and its result is still written.
+            get_gate.add_permits(1);
+            tokio::time::timeout(tokio::time::Duration::from_secs(5), async {
+                while count(&local_store, "put") == 0 {
+                    tokio::time::sleep(tokio::time::Duration::from_millis(1)).await;
+                }
+            })
+            .await
+            .expect("the result reaches the local store");
+            assert_eq!(count(&durable_store, "get"), 1);
+        })
+        .await;
+}
+
 /// A composite store passes on the content a durable store expanded where it checked a payload
 /// on receipt, so a read into a buffer through the composite places that content.
 #[tokio::test]

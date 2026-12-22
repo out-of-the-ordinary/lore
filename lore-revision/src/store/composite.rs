@@ -1598,10 +1598,41 @@ impl CompositeStore {
         Ok(())
     }
 
+    /// Makes the remote read `guard` holds, hands its result to every caller waiting on `guard` and
+    /// starts its write to the local store. See [`Self::get_from_remotes`] for `durable_confirmed`.
+    async fn read_and_share(
+        self: Arc<Self>,
+        partition: Partition,
+        address: Address,
+        durable_confirmed: bool,
+        guard: InflightGetGuard,
+    ) -> Result<CompositeGetOutput, StoreError> {
+        match self
+            .get_from_remotes(partition, address, durable_confirmed)
+            .await
+        {
+            Ok((output, Some(fill))) => {
+                let held = Ok(without_content(&output));
+                let result = Ok(output);
+                lore_base::runtime::outside_call(|| {
+                    lore_spawn!(fill.run(guard.broadcast_and_hold(&result, held)))
+                });
+                result
+            }
+            result => {
+                let result = result.map(|(output, _)| output);
+                guard.broadcast(&result);
+                result
+            }
+        }
+    }
+
     /// A read the local store misses is made once for every caller of its partition and address:
     /// callers arriving while it is in flight wait for its result, and those arriving while its
     /// result is written to the local store take that result [`without_content`]. Such a caller
-    /// gets that read's outcome, and the local copy keeps that read's durable bit. See
+    /// gets that read's outcome, and the local copy keeps that read's durable bit. The read runs in
+    /// a task of its own, so a caller that gives up on it, as a server's handler does at its
+    /// timeout, neither loses its result nor makes the next caller start it over. See
     /// [`Self::get_from_remotes`] for `durable_confirmed`.
     async fn get_implementation(
         self: Arc<Self>,
@@ -1625,25 +1656,15 @@ impl CompositeStore {
 
         match self.inflight_gets.request((partition, address)) {
             RequestRole::RequestMaker(guard) => {
-                match self
-                    .clone()
-                    .get_from_remotes(partition, address, durable_confirmed)
+                let read = self.read_and_share(partition, address, durable_confirmed, guard);
+                lore_base::runtime::outside_call(|| lore_spawn!(read))
                     .await
-                {
-                    Ok((output, Some(fill))) => {
-                        let held = Ok(without_content(&output));
-                        let result = Ok(output);
-                        lore_base::runtime::outside_call(|| {
-                            lore_spawn!(fill.run(guard.broadcast_and_hold(&result, held)))
-                        });
-                        result
-                    }
-                    result => {
-                        let result = result.map(|(output, _)| output);
-                        guard.broadcast(&result);
-                        result
-                    }
-                }
+                    .unwrap_or_else(|join_error| {
+                        Err(StoreError::internal_with_context(
+                            join_error,
+                            "Remote read task failed",
+                        ))
+                    })
             }
             RequestRole::Ready(result) => {
                 self.instruments.counter_get_inflight_receiver.add(1, &[]);
